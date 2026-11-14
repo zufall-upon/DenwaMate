@@ -454,7 +454,7 @@ impl Session {
                     self.proxy_dispatched = true;
                     return format!("proxy:sent:{}", hex_encode(&text));
                 }
-                ("RPROXYREASON", 5) if self.proxy_state == "pending" && !self.proxy_tainted => {
+                ("RPROXYREASON", 5) if self.proxy_state == "pending" => {
                     // A separate application-side interpretation has not put
                     // this instruction into the Live session. Its late result
                     // can be invalidated by the next revision.
@@ -472,7 +472,12 @@ impl Session {
                     return format!("proxy:{}:{}", self.proxy_state, self.proxy_revision);
                 }
                 ("RPROXYAPPLY", 6) if self.proxy_state == "sent" => {
-                    if p[5] == "say" && self.proxy_tainted { return "error:uncertain".into(); }
+                    // A new private interpretation may finish even while old
+                    // Live output is uncertain. Do not reopen the media gate.
+                    if p[5] == "say" && self.proxy_tainted {
+                        self.proxy_state = "waiting";
+                        return "proxy:waiting".into();
+                    }
                     self.proxy_state = match p[5] { "say" => "ready", "hold" => "holding", "clarify" => "clarify", _ => return "error:value".into() };
                     return format!("proxy:{}", self.proxy_state);
                 }
@@ -1818,6 +1823,13 @@ mod tests {
         assert_eq!(s.command(&format!("RPROXYRELEASE {id} 3")), "proxy:requested");
         assert_eq!(s.command(&format!("RPROXYCANCEL {id} 3")), "proxy:uncertain:4");
         assert!(s.proxy_tainted && s.proxy_held);
+        assert_eq!(s.command(&format!("RPROXYSET {id} 4 {}", hex_encode("新しい指示"))), "proxy:pending:5");
+        assert!(s.command(&format!("RPROXYREASON {id} 5")).starts_with("proxy:sent:"));
+        assert_eq!(s.command(&format!("RPROXYAPPLY {id} 3 say")), "error:revision");
+        assert_eq!(s.command(&format!("RPROXYAPPLY {id} 5 say")), "proxy:waiting");
+        assert!(s.proxy_held && s.proxy_tainted);
+        assert_eq!(s.command(&format!("RPROXYDISPATCH {id} 5")), "error:state");
+        assert_eq!(s.command(&format!("RPROXYRELEASE {id} 5")), "error:state");
         assert_eq!(s.command(&format!("RFREEZE {id}")), "reception:frozen");
         assert_eq!(s.command(&format!("RPROXYAPPLY {id} 3 say")), "error:frozen");
     }

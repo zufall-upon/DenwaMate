@@ -41,6 +41,79 @@ class MemoryTransport:
 
 
 class LiveContractTests(unittest.TestCase):
+    def test_private_response_journal_preserves_inflight_and_failure_as_unknown(self):
+        from voice_ai import PrivateResponsesUsage
+        journal = PrivateResponsesUsage(3)
+        first, second = journal.reserve(), journal.reserve()
+        usage = {'response_id': 'resp-one', 'usage': {'input_tokens': 7, 'output_tokens': 3}}
+        journal.settle(first, usage)
+        usage['usage']['input_tokens'] = 999
+        third = journal.reserve()
+        journal.settle(third, None)
+        snapshot = journal.snapshot(seal=True)
+        self.assertEqual(snapshot, [{'response_id': 'resp-one', 'usage': {'input_tokens': 7, 'output_tokens': 3}}, {}, {}])
+        with self.assertRaises(ValueError):
+            journal.reserve()
+        with self.assertRaises(ValueError):
+            journal.settle(first, usage)
+        # A late result cannot rewrite the already returned final snapshot.
+        journal.settle(second, {'response_id': 'resp-late', 'usage': {}})
+        self.assertEqual(snapshot[1], {})
+        for invalid in (0, -1, 65, True):
+            with self.assertRaises(ValueError):
+                PrivateResponsesUsage(invalid)
+
+    def test_private_responses_transport_reserves_and_accounts_without_network(self):
+        from voice_ai import PrivateResponsesTransport, private_proxy_request
+        request = private_proxy_request('gpt-6-luna', 2, '非公開fixture', [])
+        receipt = {'id': 'resp-fixture', 'usage': {'input_tokens': 9, 'output_tokens': 4},
+                   'status': 'completed', 'output': []}
+        connection = Mock()
+        connection.getresponse.return_value.status = 200
+        connection.getresponse.return_value.read.return_value = json.dumps(receipt).encode()
+        reserve, settle = Mock(return_value='lease'), Mock()
+        transport = PrivateResponsesTransport('test-key', reserve=reserve, settle=settle)
+        with patch('voice_ai.http.client.HTTPSConnection', return_value=connection) as factory:
+            self.assertEqual(transport(request), receipt)
+        reserve.assert_called_once_with()
+        factory.assert_called_once_with('api.openai.com', timeout=10)
+        connection.request.assert_called_once()
+        method, path = connection.request.call_args.args
+        self.assertEqual((method, path), ('POST', '/v1/responses'))
+        self.assertEqual(json.loads(connection.request.call_args.kwargs['body']), request)
+        settle.assert_called_once_with('lease', {'response_id': 'resp-fixture', 'usage': receipt['usage']})
+        connection.close.assert_called_once_with()
+
+        # An unadmitted request must not even construct a network connection.
+        denied = PrivateResponsesTransport('test-key', reserve=Mock(side_effect=ValueError('denied')),
+                                           settle=Mock())
+        with patch('voice_ai.http.client.HTTPSConnection') as factory, self.assertRaises(ValueError):
+            denied(request)
+        factory.assert_not_called()
+
+        # A timeout, HTTP failure, missing usage or unrecordable result remains
+        # unknown and is never retried or reported as a free/cancelled call.
+        for outcome in ('timeout', 'redirect', 'missing-usage', 'settle-fails'):
+            with self.subTest(outcome=outcome):
+                conn = Mock()
+                conn.getresponse.return_value.status = 302 if outcome == 'redirect' else 200
+                data = {'id': 'resp-fixture'} if outcome == 'missing-usage' else receipt
+                conn.getresponse.return_value.read.return_value = json.dumps(data).encode()
+                if outcome == 'timeout':
+                    conn.request.side_effect = TimeoutError('private fixture test-key')
+                finish = Mock(side_effect=OSError('private fixture') if outcome == 'settle-fails' else None)
+                client = PrivateResponsesTransport('test-key', reserve=Mock(return_value='lease'), settle=finish)
+                with patch('voice_ai.http.client.HTTPSConnection', return_value=conn) as factory:
+                    with self.assertRaises(RuntimeError) as raised:
+                        client(request)
+                self.assertNotIn('private fixture', str(raised.exception))
+                self.assertNotIn('test-key', str(raised.exception))
+                self.assertEqual(factory.call_count, 1)
+                finish.assert_called_once()
+                if outcome != 'settle-fails':
+                    self.assertEqual(finish.call_args.args, ('lease', None))
+                conn.close.assert_called_once_with()
+
     def test_private_proxy_application_response_is_separate_and_revision_bound(self):
         from voice_ai import private_proxy_request, private_proxy_result
         private = "理由は架空の私的事情なので言わないで"

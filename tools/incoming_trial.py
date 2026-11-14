@@ -276,7 +276,7 @@ class IncomingConsole(app.Console):
         try:
             parts = lab.send_control(call["control_port"], "RPROXYSTATUS " + self.reception_identity).split(":")
             if (len(parts) != 5 or parts[0] != "proxy" or parts[2] not in
-                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "failed", "cancelled", "uncertain", "frozen"} or
+                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "failed", "cancelled", "uncertain", "waiting", "frozen"} or
                     parts[3] not in {"0", "1"} or parts[4] not in {"0", "1"}):
                 raise ValueError("invalid proxy state")
             result.update(revision=int(parts[1]), state=parts[2], held=parts[3] == "1", uncertain=parts[4] == "1")
@@ -989,6 +989,10 @@ class IncomingConsole(app.Console):
                     return {"status": "rejected", "reason": "AI segment retired"}
                 revision = args["revision"]
                 reply = lab.send_control(control_port, f"RPROXYAPPLY {identity} {revision} {args['action']}")
+                if args["action"] == "say" and reply == "proxy:waiting":
+                    # An interpretation is not proof that old Live audio has
+                    # drained. Do not forward the text or release the gate.
+                    return {"status": "accepted", "state": "waiting-for-audio-recovery"}
                 expected = {"say": "proxy:ready", "hold": "proxy:holding", "clarify": "proxy:clarify"}[args["action"]]
                 if reply != expected:
                     return {"status": "rejected", "reason": "stale or unavailable"}

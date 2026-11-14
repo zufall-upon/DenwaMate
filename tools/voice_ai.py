@@ -10,6 +10,7 @@ import base64
 import copy
 from collections import OrderedDict, deque
 import hashlib
+import http.client
 import json
 import math
 import socket
@@ -120,6 +121,116 @@ def private_proxy_result(response, revision):
     except (ValueError, TypeError, UnicodeError):
         raise ValueError('invalid private proposal') from None
     return args
+
+
+class PrivateResponsesUsage:
+    """Bounded in-memory journal for a separately admitted Responses budget.
+
+    It must be included in the existing durable trial receipt before the
+    runner releases its budget reservation. Sealing does not assume that
+    in-flight requests were cancelled or free.
+    """
+    def __init__(self, max_calls):
+        if type(max_calls) is not int or not 1 <= max_calls <= 64:
+            raise ValueError('invalid private Responses call bound')
+        self._max_calls = max_calls
+        self._lock = threading.Lock()
+        self._attempts = {}
+        self._sealed = False
+
+    def reserve(self):
+        with self._lock:
+            if self._sealed or len(self._attempts) >= self._max_calls:
+                raise ValueError('private Responses budget unavailable')
+            token = uuid.uuid4().hex
+            self._attempts[token] = None
+            return token
+
+    def settle(self, token, usage):
+        with self._lock:
+            if token not in self._attempts or self._attempts[token] is not None:
+                raise ValueError('unknown private Responses lease')
+            # Empty records are deliberately treated as unknown by the
+            # existing budget sanitizer, including timeout and malformed use.
+            self._attempts[token] = copy.deepcopy(usage) if isinstance(usage, dict) else {}
+
+    def snapshot(self, *, seal=False):
+        with self._lock:
+            if seal:
+                self._sealed = True
+            return [copy.deepcopy(value) if value is not None else {} for value in self._attempts.values()]
+
+
+class PrivateResponsesTransport:
+    """Single-attempt Responses transport; an external budget lease is mandatory.
+
+    This is not an admission or a capability switch. The paid runner must
+    first provide a ledger-backed lease and include this call in its final
+    usage record; until then the incoming console leaves this route disabled.
+    No prompt, provider error body, credential or exception text is logged.
+    """
+    MAX_RESPONSE_BYTES = 262144
+
+    def __init__(self, api_key, *, reserve, settle, timeout=10):
+        if (not isinstance(api_key, str) or not api_key or
+                any(not 33 <= ord(c) <= 126 for c in api_key) or
+                not callable(reserve) or not callable(settle) or
+                isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or
+                not math.isfinite(timeout) or not 0 < timeout <= 30):
+            raise ValueError('invalid private Responses transport')
+        self._api_key = api_key
+        self._reserve = reserve
+        self._settle = settle
+        self._timeout = timeout
+
+    def __call__(self, request):
+        if (not isinstance(request, dict) or request.get('model') != 'gpt-6-luna' or
+                request.get('store') is not False or request.get('max_output_tokens') != OUTPUT_TOKENS):
+            raise ValueError('invalid private Responses request')
+        try:
+            payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode('utf-8')
+        except (TypeError, ValueError, UnicodeError):
+            raise ValueError('invalid private Responses request') from None
+        if len(payload) > 65536:
+            raise ValueError('private Responses request too large')
+        # Reserve before constructing a connection. A timed-out or cancelled
+        # call may still be billable, so never return its lease as unused.
+        lease = self._reserve()
+        connection, result, usage = None, None, None
+        try:
+            connection = http.client.HTTPSConnection('api.openai.com', timeout=self._timeout)
+            connection.request('POST', '/v1/responses', body=payload, headers={
+                'Authorization': 'Bearer ' + self._api_key, 'Content-Type': 'application/json',
+                'Accept': 'application/json'})
+            response = connection.getresponse()
+            raw = response.read(self.MAX_RESPONSE_BYTES + 1)
+            if response.status != 200 or len(raw) > self.MAX_RESPONSE_BYTES:
+                raise ValueError('private Responses failed')
+            result = json.loads(raw)
+            if not isinstance(result, dict):
+                raise ValueError('private Responses failed')
+            response_id, observed = result.get('id'), result.get('usage')
+            if (not isinstance(response_id, str) or not 1 <= len(response_id) <= 512 or
+                    not isinstance(observed, dict)):
+                raise ValueError('private Responses usage unavailable')
+            usage = {'response_id': response_id, 'usage': copy.deepcopy(observed)}
+        except Exception:
+            result = None
+        finally:
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+            # None means remote usage is unknown, not zero. The accounting
+            # owner must preserve that marker even when the call was retired.
+            try:
+                self._settle(lease, usage)
+            except Exception:
+                result = None
+        if result is None:
+            raise RuntimeError('private Responses failed or usage unconfirmed') from None
+        return result
 
 
 PENDING_RECEPTION_SECONDS = 1.0

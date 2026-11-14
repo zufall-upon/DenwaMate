@@ -293,7 +293,7 @@ function render(s) {
   $("private-proxy").hidden = !incoming || !proxy;
   const proxyReady = connected && !pending && proxy?.available && s.binding?.owner === "ai" && s.state === "mock-ai";
   $("private-proxy-input").disabled = !proxyReady;
-  $("private-proxy-send").disabled = !proxyReady || proxy.uncertain || (!$("private-proxy-input").value.trim() && proxy.state !== "pending");
+  $("private-proxy-send").disabled = !proxyReady || (!$("private-proxy-input").value.trim() && proxy.state !== "pending");
   $("private-proxy-stage").disabled = !proxyReady || !$("private-proxy-input").value.trim();
   $("private-proxy-hold").disabled = !proxyReady;
   $("private-proxy-cancel").disabled = !proxyReady || proxy.state === "idle";
@@ -303,6 +303,7 @@ function render(s) {
     holding: "発話を保留中です。すでに届いた音声は取り消せません。", clarify: "指示の意味を確認できません。書き直してください。",
     failed: "指示の意味判断を完了できませんでした。発話は保留中です。書き直して再試行できます。",
     cancelled: "指示を取消しました。発話は保留中です。意味判断が始まっていた場合、その処理の取消は未確認です。", uncertain: "送信済みの処理は取消を確認できません。発話の保留を維持します。",
+    waiting: "新しい指示の判断は受け取りました。以前の音声を区別できないため、発話はまだ要求していません。",
     frozen: "AI区間は停止しました。", unavailable: "実APIでは安全な音声制御が未完成のため利用できません。非課金試験のみ使用できます。"};
   $("private-proxy-status").textContent = (proxyStates[proxy?.state] || proxyStates.unavailable) + (proxy?.uncertain ? " 過去の送信の完了が不明なため、このAI区間では自動再開できません。" : "");
   const external = !!s.external_caller;

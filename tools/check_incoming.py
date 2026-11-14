@@ -2442,17 +2442,17 @@ class IncomingAcceptanceTests(unittest.TestCase):
         lab.wait_for(lambda: state("pending"), 5, "private correction not staged")
         correction = console.status()["private_proxy"]
         self.assertTrue(correction["uncertain"])
-        lab.wait_for(lambda: driver.js("return document.querySelector('#private-proxy-send').disabled"), 4,
-                     "unconfirmed old output allowed correction send")
-        messages_before = sum(c.get("item", {}).get("type") == "message" for c in commands)
-        with connect(f"ws://127.0.0.1:{port}/control", origin=f"http://127.0.0.1:{port}", proxy=None) as ws:
-            ws.send(json.dumps({"action": "proxy-send", **binding, "revision": correction["revision"], "text": ""}))
-            while True:
-                result = json.loads(ws.recv(timeout=3))
-                if result["type"] == "result": break
-            self.assertFalse(result["ok"])
-        self.assertEqual(sum(c.get("item", {}).get("type") == "message" for c in commands), messages_before)
-        self.assertEqual(console.status()["private_proxy"], correction)
+        lab.wait_for(lambda: not driver.js("return document.querySelector('#private-proxy-send').disabled"), 4,
+                     "correction interpretation unavailable while output held")
+        driver.click("#private-proxy-send")
+        lab.wait_for(lambda: state("waiting") and "発話はまだ要求していません" in driver.text("#private-proxy-status"), 5,
+                     "held correction was not interpreted")
+        waiting = console.status()["private_proxy"]
+        self.assertTrue(waiting["uncertain"] and waiting["held"])
+        self.assertEqual(waiting["revision"], correction["revision"])
+        self.assertEqual([c["content"] for c in commands if c.get("event_id", "").startswith("proxy_")], utterances)
+        self.assertFalse(any(c.get("item", {}).get("type") == "message" for c in commands))
+        screenshot("private-waiting.png")
         self.assertEqual(console.status()["fields"], original_fields)
         self.assertNotIn(private, json.dumps(peer.ai.transcript_snapshot(), ensure_ascii=False))
         return screenshot
