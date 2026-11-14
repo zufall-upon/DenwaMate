@@ -758,16 +758,16 @@ impl Session {
                     safe.iter().any(|item| item == first) && !rest.is_empty() && rest.iter().all(|part|
                         ["お願いします", "折り返しも架空の番号で構いません", "急ぎではないです"].contains(part))
                 } else { false };
-                // Trial 21's retained answer explicitly affirms the name,
+                // This synthetic form explicitly affirms the name,
                 // then separately restates urgency, callback and budget. Do
                 // not accept arbitrary continuations or infer other fields.
-                let name_with_trial21_followups = index == 0 &&
+                let name_with_comma_followups = index == 0 &&
                     affirmation.strip_prefix(&format!("はい、架空{candidate}で大丈夫です、")) ==
                     Some("急ぎではなく来月希望で折り返しは今お伝えした架空の番号で大丈夫です、予算は小さめです");
-                // The separately retained trial-22 reply has a different
+                // Another synthetic form has a different
                 // punctuation pattern and explicitly denies having a real
                 // contact. Only its complete closed run supports this form.
-                let name_with_trial22_followups = index == 0 &&
+                let name_with_sentence_followups = index == 0 &&
                     affirmation.strip_prefix(&format!("はい架空の{candidate}で大丈夫です。")) ==
                     Some("急ぎではなく、再来週くらい希望で、予算は小さめ、折り返しは今の架空の番号として扱ってもらえれば十分です。実際の連絡先はありません");
                 // A demonstrative is not a callback number. The current
@@ -790,7 +790,7 @@ impl Session {
                     self.caller_fragments.back().is_some_and(|(seq, _)| *seq > last_seq);
                 if value != *candidate || (self.output_tracking && !context_confirmed) ||
                    !(safe.iter().any(|item| item == affirmation) || name_with_followups ||
-                      (closed_confirmed && (name_with_trial21_followups || name_with_trial22_followups)) ||
+                       (closed_confirmed && (name_with_comma_followups || name_with_sentence_followups)) ||
                      (context_confirmed && natural_affirmation(&quote))) ||
                     !whole_caller_run || unresolved_callback || superseded_reply {
                     return "error:confirmation-evidence".into();
@@ -1007,7 +1007,7 @@ fn shared_recap_prefix(prefix: &str, fields: &[Field; 3], topics: &[&[&str]; 3],
 }
 
 fn recap_acknowledgement_tail(tail: &str) -> bool {
-    // A recap may be followed by courtesy/recording remarks, as in trial 17.
+    // A recap may be followed by courtesy/recording remarks.
     // Unknown follow-ups are not proof that its values still stand: a later
     // sentence or comma can retract them before the caller's affirmation.
     tail.split(['。', '.', '！', '!', '?', '？']).all(|sentence| {

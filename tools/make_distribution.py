@@ -15,16 +15,17 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Exact paths, not directory globs. The existing windows-poc.md and the large
-# regression suites are deliberately absent: some contain historical details.
+# Exact application paths, not directory globs. Personal desktop operator aids,
+# development check suites and historical documentation are not application
+# dependencies and are deliberately absent.
 SOURCE_FILES = (
     'docs/distribution.md', 'src/main.rs',
     'web/app.js', 'web/audio-worklet.js', 'web/index.html', 'web/style.css',
     'fixtures/greeting.wav', 'fixtures/speech/caller.wav', 'fixtures/speech/manifest.json',
     'fixtures/speech/operator.wav', 'fixtures/speech/prompt.wav',
     'tools/api_budget.py', 'tools/api_setup.py', 'tools/asterisk_ami.py', 'tools/budget_transfer.py',
-    'tools/check_poc.py', 'tools/desktop_dots.py', 'tools/desktop_dots_trial.py',
-    'tools/dots_nonbilling_probe.py', 'tools/external_audio.py', 'tools/external_pcm_bridge.py',
+    'tools/budget_baseline.py', 'tools/migrate_budget_baseline.py', 'tools/poc_runtime.py',
+    'tools/external_audio.py', 'tools/external_pcm_bridge.py',
     'tools/incoming_trial.py', 'tools/live_transport.py', 'tools/live_trial.py', 'tools/local_caller.py',
     'tools/media_diagnostics.py', 'tools/mobile_adapter.py', 'tools/mobile_profile.py',
     'tools/plan_browser_trial.py', 'tools/poc_server.py', 'tools/private_store.py',
@@ -33,12 +34,51 @@ SOURCE_FILES = (
     'tools/start_wsl_poc.sh', 'tools/trial_media.py', 'tools/voice_ai.py',
 )
 
-# No release approval is implied by the allowlist. Several sources contain
-# historical observations; some are part of the paid-admission fingerprint or
-# reception behavior. Until those are safely separated and the *entire*
-# allowlist is reviewed, do not populate this map. The CLI cannot override it.
+# No release approval is implied by the allowlist. This map records the
+# individually inspected, distribution-safe application blobs. It must be
+# reviewed again when any included content changes. The CLI cannot override it.
 # Each value must be the SHA-256 of its reviewed blob at the intended revision.
-REVIEWED_SHA256 = {}
+REVIEWED_SHA256 = {
+    'docs/distribution.md': 'cfbb28ab3554cffcfeb579d627878e4a4c5bcdc2bf4657591899e847cf255f32',
+    'src/main.rs': 'c12c31531df3d605c087e2aad159651067d0a62a708f2f1e4bc410dd5d06ee92',
+    'web/app.js': 'f621a2750d0dc4887634eba7812685da19d9e5a044e892f02c0405d8dd321ee8',
+    'web/audio-worklet.js': 'f05e2c16a152940c23b857754a9eaf43cc8342b9f92af2261a1a63e2bf3eeafb',
+    'web/index.html': 'dfae8b33d9b25d595816988209742ece0ccd7c9db297066ad6fdb548f9db2b26',
+    'web/style.css': '11b631d0e6b8e98625e1d833bed3bdc8fb1198ee21f614b9e4232f40e622c583',
+    'fixtures/greeting.wav': '088413610fab93e2ea3f8110ef2925d20c00e3bf07c5892144af172b783f164d',
+    'fixtures/speech/caller.wav': '95b5c0a5dac961ccd4425b4dff51a4ea1e151a735acaaab820841264fdb01872',
+    'fixtures/speech/manifest.json': 'fb4337c49c882bc86ac16adc503c091a2fe936be909aecf84e93e8e7daf0a328',
+    'fixtures/speech/operator.wav': 'ce04475c3f5c04dd3649f3363800895a19c5b713c0293b900811f212526de90d',
+    'fixtures/speech/prompt.wav': '0e179d6f3f1a640ef6d33802a81f82a0248e09b4806318f66d63a29eafdb2e78',
+    'tools/api_budget.py': '950c020aa927dff991e8e50250e0e622e298565834e0cd421d4c0283ff82417d',
+    'tools/api_setup.py': '6a9c8390f03912be70b89b1487ea75dd56f438bf11c3e5372ddfbd65f64cac36',
+    'tools/asterisk_ami.py': 'e99875a2d5d71563b71c8b6a2b9aaed9a5d34e9213b85dc6db70b2440b1baddf',
+    'tools/budget_transfer.py': 'c9a662e2a1dfb7da674094ad502d3a9e9e7198019e3c3ce4552d40d42e24d4a1',
+    'tools/budget_baseline.py': 'c47816c0058fdc07b1028786449f910cbb739c5260cab5a23e0fd055bc612ef1',
+    'tools/migrate_budget_baseline.py': '0abf599b6a8c3fdef3ec169c630a63558010cd081f98dea614a83ad2f96b2c04',
+    'tools/poc_runtime.py': '0ba06bca11ef317c371118324241abc4c465bded8c8094ce5ee8862544b95e65',
+    'tools/external_audio.py': 'b346681d60cc768ec51ed470fc11ea463a32f1423dedbf0cb8f3feaf2b507d69',
+    'tools/external_pcm_bridge.py': 'f1e8579bb6ddd6221339433c7a8ea182c32fafc8fdce2b5284ed49603839eb1a',
+    'tools/incoming_trial.py': '8f96af3dd194100047329f9d2151d686b7f4500e701058cdc23be269396dd0a4',
+    'tools/live_transport.py': '59803d5ed89888e735b1fab256d35e34496b8c5cd0bd21904f78bd1eba12407e',
+    'tools/live_trial.py': '21fc13e1f1dd5f2e38bfab845d9f1bcd047aab44e9ae47524d1a3e27ec3a6d18',
+    'tools/local_caller.py': '2986450fb0d8bb41117b75c70d2c6ae409458748cc18f49832fdbbf6e176fe43',
+    'tools/media_diagnostics.py': '9c68ebda054d8646a950c18d4e1849743154b500ac8be013f3c2ea7900f93089',
+    'tools/mobile_adapter.py': 'aef6500caba3efe9b006960fabd12d78441bd0ef98e17be460085f4ff8371fd8',
+    'tools/mobile_profile.py': '8003eb53fe8f8a398d9107a29f37b4246b3376e60f5a128b50c7b75b7e91c3b2',
+    'tools/plan_browser_trial.py': '32d59b0a1499212e3cb8e841b69b2ec7af66641580d62fb3ec291678b0c8485d',
+    'tools/poc_server.py': '674a9d24382b14ac8f5e8e75cb9c237b02c465e59b7efda85bdeb3438a4cf1b2',
+    'tools/private_store.py': '540dd08337f5f296e882942528bf1f4aad0e599a27291602879d89cbf033ea86',
+    'tools/probe_readiness.py': '1657c4cb69a384a6de8f43e792ea69bec8be0dc06d01274550ddafa70bfa2613',
+    'tools/reception_history.py': '7084ab3e168b08e3205eb969b0de8520fccb13350f51ae42cfccb3c8b1bfbca3',
+    'tools/setup_mobile.py': 'cb13f0ef2fde1604bd3d6ab80d98b4ef2d15f4fa49db890edd595ab7a9b264fd',
+    'tools/setup_poc.sh': '6d5f80469cfbb7b6427315c42b8f926f1c183e3f50810c4530738982b33b3d94',
+    'tools/sip_registration.py': '4f7ada9c24d5183f99011407be002370f66b019981c3c5a31170a48ba176c8cf',
+    'tools/speech_media.py': '9cb145297696ddd51c37e3009fb17c2fa028679d17394f11a5f511b3bea72a16',
+    'tools/start_wsl_poc.sh': '57511bf5ac868d5e18dc1628c69bca08c728ce08743de44e00957e5d6c9d2aa0',
+    'tools/trial_media.py': 'e4f29c0292d186718a59477628ed5f52932af6c6a5bb494bd9577290831cdf98',
+    'tools/voice_ai.py': 'b53aeda240edbf9f703dd9782f3707cd4054d43ec73d194be0c6f1132b084b13',
+}
 
 
 def reviewed_sources(sources, approved):

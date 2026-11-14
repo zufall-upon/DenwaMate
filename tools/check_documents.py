@@ -209,6 +209,7 @@ for number in range(1, 11):
 allowed = EXPECTED | {
     "docs/distribution.md", ".github/workflows/distribution.yml",
     "tools/make_distribution.py", "tools/check_distribution.py",
+    "tools/budget_baseline.py", "tools/migrate_budget_baseline.py", "tools/poc_runtime.py",
     "fixtures/greeting.wav", "src/main.rs",
     "tools/check_documents.py", "tools/check_poc.py", "tools/setup_poc.sh",
     "tools/voice_ai.py", "tools/live_transport.py", "tools/trial_media.py", "tools/poc_server.py", "tools/check_voice_contract.py",
@@ -232,7 +233,8 @@ allowed = EXPECTED | {
 actual = {str(path.relative_to(ROOT)) for path in ROOT.rglob("*")
           if not path.is_relative_to(ROOT / ".git") and path.is_file()
           and not (path.parent == ROOT / "tools/__pycache__" and path.suffix == ".pyc")}
-differences = (allowed - actual) | (actual - allowed - {".gitignore"})
+optional_bundles = {"packages/DenwaMate-windows.zip", "packages/DenwaMate-ubuntu.tar.gz"}
+differences = (allowed - actual) | (actual - allowed - {".gitignore"} - optional_bundles)
 if differences:
     errors.append(f"予定外／不足の成果物: {sorted(differences)}")
 

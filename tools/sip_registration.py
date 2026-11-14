@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import socket
 
-import check_poc as lab
+import poc_runtime as lab
 
 
 @dataclass(frozen=True)

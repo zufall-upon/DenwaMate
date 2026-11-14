@@ -30,7 +30,7 @@ from websockets.http11 import Response
 from websockets.datastructures import Headers
 from websockets.exceptions import ConnectionClosed
 
-import check_poc as lab
+import poc_runtime as lab
 import media_diagnostics as md
 from voice_ai import OpenAILiveAdapter, encode_ulaw, decode_ulaw
 from live_transport import BoundedWebSocketTransport

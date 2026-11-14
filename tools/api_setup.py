@@ -16,11 +16,11 @@ import api_budget
 from private_store import PrivateKeyStore, valid_key
 from voice_ai import clean_startup_diagnostic, observed_responses_reached
 
-LIVE_CAPTURE_DIRECTORY = "/home/user/_temp/DenwaMate/runs/dots-live-trial10-ready-20261112"
+LIVE_CAPTURE_DIRECTORY = api_budget._BASELINE['live_capture_directory'] if api_budget._BASELINE else None
 
 
 def valid_live_capture_directory(value):
-    if value != LIVE_CAPTURE_DIRECTORY:
+    if value is None or value != LIVE_CAPTURE_DIRECTORY:
         return False
     try:
         info = os.stat(value, follow_symlinks=False)

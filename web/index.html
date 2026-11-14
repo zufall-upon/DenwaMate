@@ -52,7 +52,7 @@
       <p>このローカル画面で今回の条件を設定します。確認だけでは通信せず、明示した開始で1回だけ試します。</p>
       <label for="api-mode">試験モード</label><select id="api-mode"><option value="mock">模擬（非課金）</option><option value="live">実API試験を設定</option></select>
       <div id="api-fields" hidden>
-        <p class="notice">LiveとResponsesを合わせて過去5回を含む合計30米ドル以内。費用の照合と試行計画が不足すると有料開始を停止します。経過時間・usageによる停止は厳密な金額上限ではありません。</p>
+        <p class="notice">LiveとResponsesを合わせて過去分を含む合計30米ドル以内。私有の過去観測・費用照合・試行計画が不足すると有料開始を停止します。経過時間・usageによる停止は厳密な金額上限ではありません。</p>
         <label>AI利用キー（APIキー） <input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label>
         <div class="buttons"><button id="api-save-key" disabled>入力したキーを保存</button><button id="api-delete-key" disabled>保存キーを削除</button></div>
         <label class="setup-check"><input id="api-use-saved" type="checkbox" disabled> 保存済みキーを今回使用（入力欄は空のまま）</label>
@@ -60,7 +60,7 @@
         <p id="api-budget" class="small" role="status">予算状態を確認中</p>
         <details id="budget-panel" class="api-technical"><summary>API利用額を照合する</summary>
           <p>1. <a href="https://platform.openai.com/usage" target="_blank" rel="noopener noreferrer">公式Usage画面を開く</a>（ログインはご本人）。公式CSVを自分で見る方法も使えます。キーはここへ入力しません。</p>
-          <p>2. 同じ組織・projectのLiveとResponsesについて、過去5回と下の追加試行が含まれる期間と金額を確認して転記します。確認できない時は進めず、開発側に相談してください。転記は提供元による検証ではありません。</p>
+          <p>2. 同じ組織・projectのLiveとResponsesについて、過去分と下の追加試行が含まれる期間と金額を確認して転記します。確認できない時は進めず、開発側に相談してください。転記は提供元による検証ではありません。</p>
           <p class="small">終了結果を残したまま観測を保存できます。観測の保存と次回の開始判定は別で、反映遅れや終了不明があれば引当の根拠も必要です。</p>
           <div class="setup-grid">
             <label>確認元 <select id="budget-source"><option value="dashboard">公式Usage画面</option><option value="csv-view">本人が確認した公式CSV</option></select></label>
@@ -71,11 +71,11 @@
             <label>取得時刻（UTC） <input id="budget-observed" type="datetime-local" step="1"></label>
             <label>対象期間の公式表示額（米ドル） <input id="budget-amount" type="number" min="0" step="any"></label>
           </div>
-          <p class="small">過去5回の個別日時は台帳にありません。記録にある範囲は2026-11-10 00:00:00 UTCから2026-11-11 16:39:38 UTCまでです。この範囲を含めるだけでは包含の証明になりません。公式画面などで5回が対象に含まれたことも確認できた場合だけ進んでください。</p>
+          <p class="small">配布物には過去の費用観測・期間・台帳は含まれません。既存の私有データを引き継ぎ、公式画面などで過去分すべてが対象期間に含まれたことを確認できた場合だけ進んでください。期間が重なるだけでは包含の証明になりません。</p>
           <p class="small">追加試行（記録された境界のみ）：</p><div id="budget-records">追加記録を確認中</div>
           <div class="setup-grid"><label>包含を確認した根拠（公式画面の項目・対象の確認方法、20文字以上） <input id="budget-coverage-evidence" maxlength="300" autocomplete="off" placeholder="確認できた内容を記入"></label></div>
           <label class="setup-check"><input id="budget-account-confirmed" type="checkbox"> 同じ組織・projectのLiveとResponsesを確認し、他の範囲と混同していません</label>
-          <label class="setup-check"><input id="budget-history-included" type="checkbox"> 過去5回と上の追加試行をすべて対象期間・集計範囲に含めて確認しました（遅れた費用の反映完了とは別です）</label>
+          <label class="setup-check"><input id="budget-history-included" type="checkbox"> 過去分と上の追加試行をすべて対象期間・集計範囲に含めて確認しました（遅れた費用の反映完了とは別です）</label>
           <div class="buttons"><button id="budget-save" disabled>3. 照合する（実APIは開始しません）</button></div>
           <p id="budget-message" class="small" role="status">入力だけでは実APIを開始しません。</p>
           <details class="api-technical"><summary>開発側の計画と参考計算</summary>

@@ -686,7 +686,7 @@ function renderBudgetRecords(records) {
   });
 }
 const budgetReasons = {unreconciled: "公式額と過去分の包含を確認して照合してください。",
-  prior_history_required: "過去の費用記録を引き継げていません。新規ゼロとして照合せず、Windows試験の手引きに従って観測を引き継いでください。",
+  prior_history_required: "過去の費用記録を引き継げていません。新規ゼロとして照合せず、配布基盤の手引き（docs/distribution.md）に従って私有の過去観測と台帳を引き継いでください。",
   pending: "未完了の試行記録があります。プロセス終了と公式費用を確認し、開発者の復旧対応が必要です。金額入力では解除できません。",
   reconciliation_unconfirmed: "照合の保存または入力を確認できません。公式の対象・包含と期間を見直し、再度照合してください。",
   unreflected_unknown: "新しい試行の未反映分が評価できません。公式額への反映と終了を確認し、全試行を再照合してください。",

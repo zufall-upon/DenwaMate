@@ -520,13 +520,39 @@ if __name__ == "__main__":
     import api_setup
     import poc_server as app
     from private_store import PrivateKeyStore
+    import budget_baseline
+
+    # Preserve the established oracle without restoring private observations
+    # into distributable source. These immutable, already-existing Git blobs
+    # are used only by the repository's development regression fixture.
+    legacy_root = Path(__file__).resolve().parents[1]
+    legacy_fixture = budget_baseline.from_legacy(*(
+        subprocess.check_output(['git', '-C', str(legacy_root), 'show', '981e484a843eba8480510d5abe2cb30746602e6b:tools/' + name])
+        for name in ('api_budget.py', 'api_setup.py')))
 
     class ApiSetupRegressionTests(unittest.TestCase):
         def setUp(self):
             # Separate from the real application-private store and old servers.
-            self.root = Path(tempfile.mkdtemp(prefix="plan-bootstrap-api-setup-", dir="/home/user/_temp/DenwaMate/runs"))
+            self.root = Path(tempfile.mkdtemp(prefix="plan-bootstrap-api-setup-"))
             self.retain_root = False
             self.addCleanup(self.cleanup_root)
+            for name, value in (('_BASELINE', legacy_fixture), ('HISTORY', tuple(legacy_fixture['seconds'])),
+                                ('HISTORY_EARLIEST', legacy_fixture['earliest']), ('HISTORY_LATEST', legacy_fixture['latest'])):
+                fixture_patch = patch.object(api_budget, name, value)
+                fixture_patch.start()
+                self.addCleanup(fixture_patch.stop)
+            fixture_patch = patch.object(budget_baseline, 'load', return_value=legacy_fixture)
+            fixture_patch.start()
+            self.addCleanup(fixture_patch.stop)
+            fingerprint_patch = patch.object(api_budget, '_LOADED_FINGERPRINT', api_budget._runtime_fingerprint())
+            fingerprint_patch.start()
+            self.addCleanup(fingerprint_patch.stop)
+            baseline_root = self.root / 'baseline-private'
+            baseline_root.mkdir(mode=0o700)
+            budget_baseline.save_new(legacy_fixture, baseline_root / 'budget-private')
+            fixture_environment = patch.dict(os.environ, {'DENWAMATE_PRIVATE': str(baseline_root)})
+            fixture_environment.start()
+            self.addCleanup(fixture_environment.stop)
             self.store = PrivateKeyStore(self.root / "app-private")
             self.addCleanup(self.store.close)
 
@@ -1660,6 +1686,20 @@ if __name__ == "__main__":
             with patch('api_budget._runtime_fingerprint', return_value='f' * 64):
                 self.assertEqual(restarted.snapshot()['reason'], 'plan_unconfirmed')
                 self.assertFalse(restarted.snapshot()['allowed'])
+            # A restarted server may read another well-formed private baseline.
+            # It must not reuse a plan made for the previous observations.
+            changed_baseline = {**legacy_fixture, 'seconds': [None if value is None else value + 1
+                                                            for value in legacy_fixture['seconds']]}
+            preserved = (restarted.directory / 'ledger.json').read_bytes()
+            with patch.object(budget_baseline, 'load', return_value=changed_baseline), \
+                    patch.object(api_budget, '_BASELINE', changed_baseline):
+                new_fingerprint = api_budget._runtime_fingerprint()
+                self.assertNotEqual(new_fingerprint, api_budget._LOADED_FINGERPRINT)
+                with patch.object(api_budget, '_LOADED_FINGERPRINT', new_fingerprint):
+                    self.assertFalse(restarted.snapshot()['allowed'])
+                    with self.assertRaises(ValueError):
+                        restarted.admit('gpt-live-1', 'harema', 'gpt-6-luna', 300, 420)
+            self.assertEqual((restarted.directory / 'ledger.json').read_bytes(), preserved)
             original_read = Path.read_bytes
             rust_source = Path(api_budget.__file__).parent.parent / 'src' / 'main.rs'
             def changed_rust(path):

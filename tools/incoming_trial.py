@@ -28,7 +28,7 @@ import time
 from types import SimpleNamespace
 import uuid
 
-import check_poc as lab
+import poc_runtime as lab
 import api_budget
 import media_diagnostics as md
 import poc_server as app
@@ -521,7 +521,7 @@ class IncomingConsole(app.Console):
                             "input_forwarded": counts["input_forwarded"], "output_forwarded": counts["output_forwarded"]}
             ai.enable_output_tracking(delivery_health)
             # Live may answer naturally without spawning a backend update (as
-            # in trial 17). Remind it once per question when a caller begins
+            # in synthetic dialogue). Remind it once per question when a caller begins
             # answering; this is not a confirmation or evidence of speech.
             # Rust still requires the original question, output and reply.
             reminded_question = [0]

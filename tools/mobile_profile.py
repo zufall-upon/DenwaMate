@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import uuid
 
-import check_poc as lab
+import poc_runtime as lab
 
 
 def validate_prepared_module():

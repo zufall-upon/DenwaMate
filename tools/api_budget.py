@@ -11,19 +11,24 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
 from private_store import PrivateKeyStore
+import budget_baseline
 
 
 LIMIT = Decimal('30')
 RESERVE = Decimal('1')
 LIVE_PER_MINUTE = Decimal('0.05')
-# Observed cumulative seconds, not verified final usage or invoice amounts.
-HISTORY = (None, 0, 54, 54, 54)
+try:
+    _BASELINE = budget_baseline.load()
+except (OSError, ValueError, UnicodeError, TypeError, RecursionError):
+    _BASELINE = None
+# The empty tuple is an unavailable sentinel, NEVER a zero-cost history.
+HISTORY = tuple(_BASELINE['seconds']) if _BASELINE else ()
 DEFAULT_DIRECTORY = Path(os.environ.get('DENWAMATE_PRIVATE', '/home/user/_temp/DenwaMate')) / 'budget-private'
 MAX_BYTES = 1024 * 1024
 MAX_RECORDS = 2000
 TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'total_tokens', 'cached_tokens', 'cache_write_tokens')
-HISTORY_EARLIEST = '2026-11-10T00:00:00Z'  # Earlier than all five recorded local trials.
-HISTORY_LATEST = '2026-11-11T16:39:38Z'    # After the five, not a provider billing cutoff.
+HISTORY_EARLIEST = _BASELINE['earliest'] if _BASELINE else None
+HISTORY_LATEST = _BASELINE['latest'] if _BASELINE else None
 OUTPUT_TOKENS = 1024
 CONVERSATION_SECONDS = 300
 CONVERSATION_USAGE_SECONDS = 420
@@ -55,12 +60,26 @@ def _runtime_fingerprint():
     digest = hashlib.sha256()
     for name in ('api_budget.py', 'api_setup.py', 'poc_server.py', 'live_trial.py', 'incoming_trial.py',
                  'voice_ai.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
-                 'external_audio.py', 'external_pcm_bridge.py', 'desktop_dots_trial.py',
-                 'dots_nonbilling_probe.py'):
+                  'external_audio.py', 'external_pcm_bridge.py', 'budget_baseline.py', 'private_store.py',
+                  'poc_runtime.py', 'mobile_profile.py', 'sip_registration.py', 'speech_media.py'):
         digest.update(name.encode('ascii') + b'\0' + (directory / name).read_bytes() + b'\0')
+    # Desktop operator aids are not application dependencies. Bind them when
+    # present, and bind their absence in source-only packages. Adding one later
+    # invalidates a plan just as changing it would; old plans never migrate.
+    for name in ('desktop_dots_trial.py', 'dots_nonbilling_probe.py'):
+        path = directory / name
+        digest.update(name.encode('ascii') + b'\0' + (path.read_bytes() if path.exists() else b'not-distributed') + b'\0')
     # IncomingConsole compiles this source for each call. A plan bound only to
     # Python could otherwise silently admit different reception/media code.
     digest.update(b'../src/main.rs\0' + (directory.parent / 'src' / 'main.rs').read_bytes() + b'\0')
+    # The old embedded observations were covered by the source fingerprint.
+    # Keep that boundary after separating private data, including on restart.
+    try:
+        baseline = budget_baseline.load()
+        encoded = json.dumps(baseline, sort_keys=True, separators=(',', ':')).encode('ascii')
+    except (OSError, ValueError, UnicodeError, TypeError, RecursionError):
+        encoded = b'unavailable'
+    digest.update(b'private-budget-baseline\0' + encoded + b'\0')
     return digest.hexdigest()
 
 
@@ -522,7 +541,7 @@ def _delayed_components(plan):
 def _observed_floor(records):
     """Known Live reference and observed response maxima, not complete billing."""
     live = sum(Decimal(value) for value in HISTORY if value is not None) * LIVE_PER_MINUTE / 60
-    max_input, max_calls = 0, 1  # The fifth historical trial observed one response.
+    max_input, max_calls = 0, _BASELINE['responses_min_calls'] if _BASELINE else 0
     for record in records:
         result = record['result']
         if result is None:
@@ -808,6 +827,10 @@ class BudgetLedger:
             raise
 
     def _locked(self, create, operation):
+        # Do not read, create, reconcile or admit a new ledger without the
+        # private pre-ledger observations. Changed metadata also fails closed.
+        if _BASELINE is None or budget_baseline.load() != _BASELINE:
+            raise PriorBudgetRequired('prior budget baseline is required')
         try:
             directory = self._directory_store._directory(create=create and not self.require_prior)
         except FileNotFoundError:
@@ -1193,6 +1216,11 @@ def _snapshot(records, active=None, data=None):
                                     'finalization': record['result']['finalization'] if record['result'] else 'unconfirmed',
                                     **data.get('times', {}).get(record['id'], {'started': None, 'finished': None})}
                                    for record in records])
+    if _BASELINE is None:
+        view.update(allowed=False, reason='prior_history_required', ledger_status='unavailable',
+                    attempts=None, live_usage_seconds=None, observed_live_estimate_usd=None,
+                    observed_responses=None, pending_attempts=None, attempt_observations=None)
+        return view
     if item is None:
         view['reason'] = 'unreconciled' if not pending else 'pending'
         return view

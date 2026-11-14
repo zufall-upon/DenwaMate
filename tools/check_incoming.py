@@ -262,6 +262,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.assertEqual(setup_probe.snapshot()["phase"], "idle")
         # Capture is a prepared per-call choice, not a later mutable UI value.
         import api_setup
+        capture_path = patch.object(api_setup, 'LIVE_CAPTURE_DIRECTORY', str(lab.PRIVATE / 'synthetic-capture'))
+        capture_path.start()
+        self.addCleanup(capture_path.stop)
         private_dir = SimpleNamespace(st_mode=0o40700, st_uid=os.getuid())
         with patch.object(api_setup.os, "stat", return_value=private_dir) as stat_capture:
             self.assertTrue(api_setup.valid_live_capture_directory(api_setup.LIVE_CAPTURE_DIRECTORY))

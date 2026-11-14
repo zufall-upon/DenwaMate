@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Non-billing checks for distribution gates, Git input and archive layout."""
+import ast
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -39,7 +41,7 @@ class DistributionTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
-    def test_real_head_cli_and_legacy_entrypoint_block_before_creating_output(self):
+    def test_real_head_cli_and_legacy_entrypoint_create_reviewed_archives(self):
         revision = subprocess.run(['git', '-C', str(distribution.ROOT), 'rev-parse', '--verify', 'HEAD^{commit}'],
                                   check=True, capture_output=True, text=True).stdout.strip()
         for target, command in (
@@ -52,16 +54,229 @@ class DistributionTests(unittest.TestCase):
                 result = subprocess.run([*command, str(output), '--revision', revision],
                                         capture_output=True, text=True,
                                         env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=10)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn('complete source privacy review is required', result.stderr)
-                self.assertFalse(output.exists())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertTrue(output.is_file())
         output = self.root / 'old-interface.zip'
         result = subprocess.run([sys.executable, str(distribution.ROOT / 'tools/make_windows_bundle.py'), str(output)],
                                 capture_output=True, text=True,
                                 env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=10)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('complete source privacy review is required', result.stderr)
-        self.assertFalse(output.exists())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(output.is_file())
+
+    def test_real_archives_have_complete_application_sources_and_safe_public_imports(self):
+        revision = subprocess.check_output(['git', '-C', str(distribution.ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+        contents = distribution.git_sources(distribution.ROOT, revision, distribution.SOURCE_FILES, distribution.REVIEWED_SHA256)
+        results = []
+        all_modules = {path.stem for path in (distribution.ROOT / 'tools').glob('*.py')}
+        shipped_modules = {Path(name).stem for name in contents if name.startswith('tools/') and name.endswith('.py')}
+        for name, raw in contents.items():
+            if name.endswith('.py'):
+                tree = ast.parse(raw, filename=name)
+                for node in ast.walk(tree):
+                    modules = ([item.name for item in node.names] if isinstance(node, ast.Import) else
+                               [node.module] if isinstance(node, ast.ImportFrom) else [])
+                    for module in modules:
+                        if module and module.split('.')[0] in all_modules:
+                            self.assertIn(module.split('.')[0], shipped_modules, (name, node.lineno, module))
+        for target in ('windows', 'ubuntu'):
+            path = self.root / (target + '.archive')
+            distribution.write_bundle(path, target, revision, contents)
+            if target == 'windows':
+                with zipfile.ZipFile(path) as archive:
+                    entries = {name.removeprefix('DenwaMate/'): archive.read(name) for name in archive.namelist()}
+            else:
+                with tarfile.open(path) as archive:
+                    entries = {member.name.removeprefix('DenwaMate/'): archive.extractfile(member).read()
+                               for member in archive.getmembers()}
+            metadata = json.loads(entries.pop('DISTRIBUTION.json'))
+            self.assertEqual(entries, contents)
+            self.assertEqual(set(entries), set(distribution.SOURCE_FILES))
+            self.assertEqual(metadata['source_commit'], revision)
+            self.assertEqual(metadata['files'], {name: digest(data) for name, data in contents.items()})
+            results.append(entries)
+            root = self.root / target
+            root.mkdir(mode=0o700)
+            for name, raw in entries.items():
+                destination = root / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes(raw)
+            private = self.root / (target + '-private')
+            private.mkdir(mode=0o700)
+            env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1', 'DENWAMATE_PRIVATE': str(private),
+                   'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1', 'PYTHONPATH': str(root / 'tools')}
+            # Public application imports must work without the development-only
+            # checks, desktop libraries, previous machine or private state.
+            command = ('import api_budget, api_setup, poc_server, incoming_trial, mobile_profile, sip_registration; '
+                       's=api_budget.snapshot(); assert not s["allowed"]; '
+                       'assert s["attempts"] is None and s["actual_total_usd"] is None; '
+                       'assert s["reason"] == "prior_history_required"')
+            result = subprocess.run([sys.executable, '-B', '-c', command], cwd=root, env=env,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            for script in ('poc_server.py', 'incoming_trial.py', 'live_trial.py', 'budget_transfer.py',
+                           'migrate_budget_baseline.py'):
+                result = subprocess.run([sys.executable, '-B', str(root / 'tools' / script), '--help'],
+                                        cwd=root, env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, (script, result.stderr))
+            self.assertFalse((private / 'budget-private').exists())
+        self.assertEqual(*results)
+        for excluded in ('tools/check_poc.py', 'tools/check_api_setup.py', 'tools/desktop_dots_trial.py',
+                         'tools/dots_nonbilling_probe.py', 'docs/windows-poc.md', '.env', '.git'):
+            self.assertNotIn(excluded, contents)
+        text = contents['tools/api_budget.py'].decode()
+        history = next(node for node in ast.parse(text).body if isinstance(node, ast.Assign) and
+                       any(isinstance(item, ast.Name) and item.id == 'HISTORY' for item in node.targets))
+        self.assertNotIsInstance(history.value, (ast.Tuple, ast.List))
+        self.assertNotRegex(contents['web/index.html'].decode(), r'過去[0-9]+回')
+
+    def test_missing_private_baseline_refuses_paid_start_without_losing_mock_opt_in(self):
+        import api_budget
+        import api_setup
+        from private_store import PrivateKeyStore
+        import threading
+        mock = SimpleNamespace(call=None, state='idle', action_lock=threading.Lock())
+        store = PrivateKeyStore(self.root / 'keys')
+        self.addCleanup(store.close)
+        ledger = api_budget.BudgetLedger(self.root / 'budget')
+        settings = {'key': 'synthetic-key', 'model': 'gpt-live-1', 'voice': 'harema', 'backend': 'responses',
+                    'backend_model': 'gpt-6-luna', 'elapsed': 300, 'usage': 420,
+                    'live_consent': True, 'backend_consent': True, 'spec_reviewed': True}
+        with patch.object(api_budget, '_BASELINE', None):
+            setup = api_setup.TrialSetup(mock, key_store=store, budget_ledger=ledger)
+            setup.prepare('owner', dict(settings))
+            with patch.object(api_setup.live_trial, 'run') as run:
+                with self.assertRaisesRegex(ValueError, 'budget is unresolved'):
+                    setup.start('owner')
+                run.assert_not_called()
+            self.assertEqual(setup.phase, 'prepared')
+            setup.cancel('owner')
+            for action in (lambda: ledger.begin('gpt-live-1', 'gpt-6-luna'),
+                           lambda: ledger.register_plan({}), lambda: ledger.reconcile({})):
+                with self.assertRaises(api_budget.PriorBudgetRequired):
+                    action()
+            self.assertFalse(ledger.directory.exists())
+            setup = api_setup.TrialSetup(mock, connector=lambda **_: None, key_store=store, budget_ledger=ledger)
+            setup.prepare('owner', dict(settings))
+            result = {'reason': 'test-stop', 'finalization': 'not-started', 'connection_attempts': 0,
+                      'backend_usage': []}
+            with patch.object(api_setup.live_trial, 'run', return_value=result) as run:
+                setup.start('owner', nonbilling=True)
+                setup.thread.join(timeout=5)
+                self.assertFalse(setup.thread.is_alive())
+                run.assert_called_once()
+            self.assertEqual(setup.result['finalization'], 'not-started')
+            self.assertFalse(ledger.directory.exists())
+
+    def test_private_baseline_permissions_changes_and_exact_legacy_migration(self):
+        import budget_baseline
+        import api_budget
+        old = {name: subprocess.check_output(['git', '-C', str(distribution.ROOT), 'show',
+                                              '981e484a843eba8480510d5abe2cb30746602e6b:' + name])
+               for name in ('tools/api_budget.py', 'tools/api_setup.py')}
+        data = budget_baseline.from_legacy(old['tools/api_budget.py'], old['tools/api_setup.py'])
+        tree = ast.parse(old['tools/api_budget.py'])
+        original = {node.targets[0].id: ast.literal_eval(node.value) for node in tree.body
+                    if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name) and
+                    node.targets[0].id in ('HISTORY', 'HISTORY_EARLIEST', 'HISTORY_LATEST')}
+        self.assertEqual(data['seconds'], list(original['HISTORY']))
+        self.assertEqual((data['earliest'], data['latest']), (original['HISTORY_EARLIEST'], original['HISTORY_LATEST']))
+        with self.assertRaisesRegex(ValueError, 'unsupported legacy'):
+            budget_baseline.from_legacy(old['tools/api_budget.py'] + b'\n', old['tools/api_setup.py'])
+        directory = self.root / 'baseline'
+        budget_baseline.save_new(data, directory)
+        self.assertEqual(budget_baseline.load(directory), data)
+        with self.assertRaises(FileExistsError):
+            budget_baseline.save_new(data, directory)
+        ledger = api_budget.BudgetLedger(self.root / 'ledger')
+        original_load = budget_baseline.load
+        with patch.object(api_budget, '_BASELINE', data), \
+                patch.object(api_budget, 'HISTORY', tuple(data['seconds'])), \
+                patch.object(api_budget, 'HISTORY_EARLIEST', data['earliest']), \
+                patch.object(api_budget, 'HISTORY_LATEST', data['latest']), \
+                patch.object(budget_baseline, 'load', side_effect=lambda: original_load(directory)):
+            ident = ledger.begin('gpt-live-1', 'gpt-6-luna')
+            ledger.finish(ident, {'connection_attempts': 0, 'finalization': 'not-started',
+                                  'usage_seconds': None, 'backend_usage': []})
+            view = ledger.snapshot()
+            self.assertEqual(view['attempts'], len(data['seconds']) + 1)
+            self.assertEqual(view['live_usage_seconds'][:-1], data['seconds'])
+            preserved = (ledger.directory / 'ledger.json').read_bytes()
+        with patch.object(api_budget, '_BASELINE', data), patch.object(budget_baseline, 'load', return_value=None):
+            with self.assertRaises(api_budget.PriorBudgetRequired):
+                ledger.begin('gpt-live-1', 'gpt-6-luna')
+        self.assertEqual((ledger.directory / 'ledger.json').read_bytes(), preserved)
+        path = directory / 'baseline.json'
+        path.chmod(0o644)
+        with self.assertRaisesRegex(ValueError, 'unsafe private'):
+            budget_baseline.load(directory)
+        path.chmod(0o600)
+        link = directory / 'retained.json'
+        path.rename(link)
+        path.symlink_to(link)
+        with self.assertRaises(OSError):
+            budget_baseline.load(directory)
+
+    def test_shared_runtime_preserves_helpers_and_development_module_identity(self):
+        import check_poc
+        import poc_runtime
+        self.assertIs(check_poc, poc_runtime)
+        old = subprocess.check_output(['git', '-C', str(distribution.ROOT), 'show', '981e484a843eba8480510d5abe2cb30746602e6b:tools/check_poc.py'])
+        before = {node.name: ast.dump(node) for node in ast.parse(old).body
+                  if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name != 'main'}
+        after = {node.name: ast.dump(node) for node in ast.parse(Path(poc_runtime.__file__).read_text()).body
+                 if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+        self.assertEqual(before, after)
+
+    def test_private_baseline_content_changes_runtime_fingerprint(self):
+        import api_budget
+        import budget_baseline
+        first = {'version': 1, 'seconds': [None, 12], 'earliest': '2025-01-01T00:00:00Z',
+                 'latest': '2025-01-02T00:00:00Z', 'responses_min_calls': 1, 'live_capture_directory': None}
+        with patch.object(budget_baseline, 'load', return_value=first):
+            before = api_budget._runtime_fingerprint()
+        for changed in ({**first, 'seconds': [None, 13]}, None):
+            with patch.object(budget_baseline, 'load', return_value=changed):
+                self.assertNotEqual(api_budget._runtime_fingerprint(), before)
+
+    def test_existing_budget_public_regressions_preserve_the_prechange_oracle(self):
+        tests = ('test_budget_unknown_boundary_and_paid_start',
+                 'test_budget_reconciliation_scope_stale_boundary_and_recovery',
+                 'test_developer_plan_rejection_failure_expiry_and_settings',
+                 'test_budget_persistent_observations_duplicates_and_incomplete_usage',
+                 'test_budget_observation_transfer_preserves_unknown_and_refuses_overwrite',
+                 'test_aggregate_new_attempt_pending_conflict_and_atomic_admission',
+                 'test_budget_new_attempt_not_covered_and_failed_save_stays_closed')
+        private = self.root / 'isolated-private'
+        private.mkdir(mode=0o700)
+        result = subprocess.run([sys.executable, '-B', str(distribution.ROOT / 'tools/check_api_setup.py'),
+                                 *('ApiSetupRegressionTests.' + name for name in tests)],
+                                env={**os.environ, 'DENWAMATE_PRIVATE': str(private), 'TMPDIR': str(self.root),
+                                     'PYTHONDONTWRITEBYTECODE': '1'}, capture_output=True, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_unreviewed_manifest_cannot_create_output(self):
+        with patch.object(distribution, 'REVIEWED_SHA256', {}):
+            with self.assertRaisesRegex(ValueError, 'privacy review'):
+                distribution.main(['ubuntu', str(self.root / 'blocked')])
+        self.assertFalse((self.root / 'blocked').exists())
+
+    def test_retained_local_bundles_if_present_match_current_source(self):
+        revision = subprocess.check_output(['git', '-C', str(distribution.ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+        expected = distribution.git_sources(distribution.ROOT, revision, distribution.SOURCE_FILES, distribution.REVIEWED_SHA256)
+        for name in ('DenwaMate-windows.zip', 'DenwaMate-ubuntu.tar.gz'):
+            path = distribution.ROOT / 'packages' / name
+            if not path.exists():
+                continue
+            if name.endswith('.zip'):
+                with zipfile.ZipFile(path) as archive:
+                    contents = {name.removeprefix('DenwaMate/'): archive.read(name) for name in archive.namelist()}
+            else:
+                with tarfile.open(path) as archive:
+                    contents = {member.name.removeprefix('DenwaMate/'): archive.extractfile(member).read()
+                                for member in archive.getmembers()}
+            metadata = json.loads(contents.pop('DISTRIBUTION.json'))
+            self.assertEqual(contents, expected)
+            self.assertEqual(metadata['source_commit'], revision)
 
     def git_response(self, *, bad_mode=False, wrong_head=False, changed_blob=False):
         ids = {name: blob_id(data) for name, data in FIXTURES.items()}
