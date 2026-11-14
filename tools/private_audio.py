@@ -284,6 +284,11 @@ class ReflectedRelay:
         with self.lock:
             if self.recovery is not state or state['slot'] is not slot or slot.get('version') != snapshot['version']:
                 return
+            now = time.monotonic()
+            if now >= slot['expires'] or now >= state['deadline']:
+                self._invalidate(state, slot['candidate'], snapshot['version'])
+                state['slot'] = None
+                return
             latest = self.collector.snapshot(slot['candidate'])
             try:
                 if action != 'allow' or latest != snapshot:
@@ -342,6 +347,10 @@ class ReflectedRelay:
                 return
             slot = {'candidate': candidate, 'expires': now + self.CANDIDATE_SECONDS}
             state['slot'] = slot
+        if slot.get('version') and not slot.get('queued') and now >= slot['expires']:
+            self._invalidate(state, slot['candidate'], slot['version'])
+            state['slot'] = None
+            return
         if slot.get('version'):
             return
         if now >= slot['expires']:

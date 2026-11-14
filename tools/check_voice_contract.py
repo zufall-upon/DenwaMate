@@ -15,6 +15,7 @@ import struct
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import Mock, patch
 from websockets.sync.server import serve
@@ -62,8 +63,9 @@ class LiveContractTests(unittest.TestCase):
                         if held: return 'proxy:uncertain:4'
                         raise TimeoutError('synthetic lost reply')
                     raise TimeoutError('synthetic lost reply')
-                slot = {'candidate': {'id': 1, 'pcm24': bytes(6)}, 'version': snapshot['version']}
-                state = {'revision': 3, 'intent': 'fixture', 'context': [], 'slot': slot,
+                slot = {'candidate': {'id': 1, 'pcm24': bytes(6)}, 'version': snapshot['version'],
+                        'expires': time.monotonic() + 3}
+                state = {'revision': 3, 'intent': 'fixture', 'context': [], 'slot': slot, 'deadline': time.monotonic() + 5,
                          'control': control, 'review': lambda *_: 'allow'}
                 relay.recovery = state
                 relay._run_review(state, slot, snapshot)
@@ -71,6 +73,47 @@ class LiveContractTests(unittest.TestCase):
                 self.assertIsNone(relay.recovery)
                 self.assertEqual(relay.stopped.is_set(), not held)
                 self.assertEqual(relay.fault.call_count, int(not held))
+
+    def test_reflected_candidate_timeout_invalidates_late_review_and_continues(self):
+        from private_audio import ReflectedRelay
+        relay = ReflectedRelay.__new__(ReflectedRelay)
+        relay.lock, relay.stopped, relay.fault = threading.RLock(), threading.Event(), Mock()
+        relay.collector = Mock()
+        candidate = {'id': 1, 'pcm24': bytes(6)}
+        version = 'a' * 64
+        slot = {'candidate': candidate, 'version': version, 'expires': 1.0}
+        commands = []
+        def control(line):
+            commands.append(line)
+            return 'candidate:invalidated'
+        state = {'revision': 3, 'intent': 'fixture', 'context': [], 'slot': slot,
+                 'control': control, 'review': lambda *_: 'allow', 'deadline': 10.0, 'enabled': True}
+        relay.recovery = state
+        relay._tick(2.0)
+        self.assertIsNone(state['slot'])
+        self.assertEqual(len(commands), 1)
+        self.assertTrue(commands[0].startswith('RPROXYINVALID '))
+        relay._run_review(state, slot, {'text': 'fixture', 'version': version})
+        self.assertFalse(any(c.startswith('RPROXYAPPROVE ') for c in commands))
+        # The overall window may expire before this candidate's own timer.
+        later = {'candidate': {'id': 3, 'pcm24': bytes(6)}, 'version': version, 'expires': time.monotonic() + 30}
+        state.update(slot=later, deadline=time.monotonic() - 1, control=control)
+        relay._run_review(state, later, {'text': 'fixture', 'version': version})
+        self.assertIsNone(state['slot'])
+        self.assertFalse(any(c.startswith('RPROXYAPPROVE ') for c in commands))
+        # A later candidate can still enter review; the timeout does not
+        # permanently stop the same call's recovery window.
+        state['deadline'] = 10.0
+        relay.collector.next_candidate.return_value = {'id': 2, 'pcm24': bytes(6)}
+        relay.collector.snapshot.return_value = {'text': '新しい発話', 'version': 'b' * 64}
+        def next_control(line):
+            commands.append(line)
+            return 'candidate:pending'
+        state['control'] = next_control
+        with patch('private_audio.threading.Thread') as review_thread:
+            relay._tick(2.1)
+        self.assertEqual(state['slot']['candidate']['id'], 2)
+        review_thread.return_value.start.assert_called_once()
 
     def test_reflected_relay_rechecks_late_text_and_has_finite_timeout(self):
         from private_audio import ReflectedRelay
