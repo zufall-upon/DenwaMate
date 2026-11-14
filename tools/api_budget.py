@@ -34,7 +34,15 @@ PRIVATE_RESPONSE_INPUT_TOKENS = 65536
 PRIVATE_RESPONSE_CONDITIONS = {'private_response_calls': PRIVATE_RESPONSE_CALLS,
                                'private_response_input_bytes': PRIVATE_RESPONSE_INPUT_BYTES,
                                'private_response_input_tokens': PRIVATE_RESPONSE_INPUT_TOKENS,
-                               'private_response_output_tokens': OUTPUT_TOKENS}
+                               'private_response_output_tokens': OUTPUT_TOKENS,
+                               # Recovery reviews share this same finite call
+                               # allowance and durable journal; the extra
+                               # socket is attached to the existing session.
+                               'private_recovery_review_shared_allowance': True,
+                               'private_sideband_attach_connections': 1,
+                               # A disclosed planning reserve, not an official
+                               # price or provider-enforced charge ceiling.
+                               'private_sideband_reserve_usd': '1'}
 CONVERSATION_SECONDS = 300
 CONVERSATION_USAGE_SECONDS = 420
 STARTUP_GRACE_SECONDS = 60
@@ -64,7 +72,7 @@ def _runtime_fingerprint():
     directory = Path(__file__).parent
     digest = hashlib.sha256()
     for name in ('api_budget.py', 'api_setup.py', 'poc_server.py', 'live_trial.py', 'incoming_trial.py',
-                 'voice_ai.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
+                 'voice_ai.py', 'private_audio.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
                  'external_audio.py', 'external_pcm_bridge.py', 'desktop_dots_trial.py',
                  'dots_nonbilling_probe.py'):
         digest.update(name.encode('ascii') + b'\0' + (directory / name).read_bytes() + b'\0')
@@ -539,7 +547,8 @@ def _projection(item):
     # Legacy plans did not capture a time setting. Their current admission
     # uses today's bounded scenario rather than an obsolete 60-second quote.
     live_seconds = item.get('conditions', {}).get('usage', CONVERSATION_USAGE_SECONDS)
-    return (live_per_second * Decimal(str(live_seconds)), per_call * item['calls'] + private_cost,
+    sideband_reserve = Decimal(private.get('private_sideband_reserve_usd', '0'))
+    return (live_per_second * Decimal(str(live_seconds)) + sideband_reserve, per_call * item['calls'] + private_cost,
             live_per_second * Decimal(str(item['delay_seconds'])) + per_call * item['delay_calls'])
 
 

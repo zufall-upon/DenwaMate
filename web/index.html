@@ -122,7 +122,7 @@
         <label class="setup-check"><input id="api-live-consent" type="checkbox"> Liveの課金利用を今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-backend-consent" type="checkbox" disabled> Responsesの別途課金利用も今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-private-proxy" type="checkbox" disabled> 私的な文字指示のための追加Responses利用も今回許可する</label>
-        <p class="small">追加分は最大4回、1回の送信データは65,536バイト以内、出力は最大1,024 token。入力は1回65,536 tokenとして別途見積もりますが、提供元の入力tokenや請求額の上限保証ではありません。受付用の許可や古い費用計画だけでは有効にならず、追加分を含む新しい計画と費用照合が必要です。取消後の音声復帰は未完成です。</p>
+        <p class="small">私的指示の判断と取消後の音声審査は合計最大4回、1回の送信データは65,536バイト以内、出力は最大1,024 token。同じLiveセッションへの観測用接続を1本追加し、計画上は追加接続の仮の余裕として1米ドルを計上します。これは公式料金や上限の保証ではありません。入力は1回65,536 tokenとして別途見積もりますが、提供元の入力tokenや請求額の上限保証ではありません。受付用の許可や古い費用計画だけでは有効にならず、追加分を含む新しい計画と費用照合が必要です。実APIでの復帰は未検証です。</p>
         <p id="api-capability" class="small"></p>
         <div class="buttons"><button id="api-check" disabled>設定を確認（通信なし）</button><button id="api-start" class="primary" disabled>今回1回だけ実API試験を開始</button><button id="api-start-test" disabled hidden>非課金のローカル試験を開始</button><button id="api-cancel" disabled>取消・試験停止</button><button id="api-reset" disabled>終了結果を確認して戻る</button></div>
         <p id="api-check-reason" class="small"></p><a id="api-details-link" href="#api-technical">モデル・音声などの詳細設定を開く</a><p id="api-start-reason" class="small" role="status"></p>
@@ -150,7 +150,7 @@
         </div>
         <section id="private-proxy" class="private-proxy" hidden aria-labelledby="private-proxy-title">
           <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開指示</h3><span class="pill">会話文字とは別</span></div>
-          <p class="small">短い意思をAIに伝える試作です。実APIの利用には、追加費用を含む計画と本人の明示許可が必要です。実APIでは指示がクラウドへ届きます。取消後の音声復帰は未完成で、AIが私的事情を話さないことや、相手が聞いたことは未検証です。</p>
+          <p class="small">短い意思をAIに伝える試作です。実APIの利用には、追加費用と観測用接続を含む計画と本人の明示許可が必要です。実APIでは指示がクラウドへ届きます。取消後の復帰、AIが私的事情を話さないことや、相手が聞いたことは実APIでは未検証です。</p>
           <label for="private-proxy-input">AIに伝えること</label>
           <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
           <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>

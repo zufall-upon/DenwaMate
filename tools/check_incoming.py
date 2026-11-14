@@ -2345,7 +2345,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 timer.join(timeout=2)
             server.close()
 
-    def exercise_private_proxy(self, driver, console, call, peer, engine, commands, port, private_requests, first_started, release_first):
+    def exercise_private_proxy(self, driver, console, call, peer, engine, commands, port, private_requests, first_started, release_first,
+                               reflection=None, review_requests=None, late_review_started=None, release_late_review=None):
         """Public UI and same call, with a scripted Responses peer, never a paid model."""
         from websockets.sync.client import connect
         from check_foolproof_ui import save_capture_exclusive
@@ -2435,6 +2436,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
         lab.wait_for(lambda: console.local_caller.received_frames > resumed_frames, 3,
                      "same-call synthetic output did not resume")
         screenshot("private-requested.png")
+        if reflection is not None:
+            # Keep the primary fixture producing while stopping only the
+            # reflected source: no primary audio may leak through on its own.
+            reflection.paused = True
+            time.sleep(.4)  # drain the existing reflected/bridge queue
+            primary_only = console.local_caller.received_frames
+            time.sleep(.3)
+            self.assertEqual(console.local_caller.received_frames, primary_only)
         driver.click("#private-proxy-hold")
         lab.wait_for(lambda: state("uncertain"), 5, "sent instruction not marked uncertain")
         fill("訂正：翌日の正午までに返事")
@@ -2445,6 +2454,46 @@ class IncomingAcceptanceTests(unittest.TestCase):
         lab.wait_for(lambda: not driver.js("return document.querySelector('#private-proxy-send').disabled"), 4,
                      "correction interpretation unavailable while output held")
         driver.click("#private-proxy-send")
+        if reflection is not None:
+            lab.wait_for(lambda: state('reviewing'), 5, 'reflected recovery did not start')
+            # These are only public wire events: no fake provider revision,
+            # cancellation acknowledgement, or audio-complete notification.
+            reflection.segment('旧内容', 6000)
+            lab.wait_for(lambda: any(r['candidate_text'] == '旧内容' for r in review_requests), 5, 'old candidate not reviewed')
+            held = console.local_caller.received_frames
+            time.sleep(.25)
+            self.assertEqual(console.local_caller.received_frames, held)
+            reflection.segment('遅着の判断', 7000)
+            self.assertTrue(late_review_started.wait(5))
+            driver.click('#private-proxy-cancel')
+            lab.wait_for(lambda: state('uncertain'), 5, 'recovery cancellation missing')
+            release_late_review.set()
+            lab.wait_for(lambda: console.proxy_slots._value == 4, 5, 'late audio review did not retire')
+            time.sleep(.25)
+            self.assertEqual(console.local_caller.received_frames, held)
+            fill('訂正：翌日の正午までに返事')
+            driver.click('#private-proxy-send')
+            lab.wait_for(lambda: state('reviewing'), 5, 'next same-call recovery did not start')
+            while True:
+                try: console.local_caller.playback.get_nowait()
+                except queue.Empty: break
+            reflection.segment('翌日の正午までにお返事します', 9000)
+            lab.wait_for(lambda: any(r['candidate_text'] == '翌日の正午までにお返事します' for r in review_requests),
+                         5, 'new candidate not reviewed')
+            reviewed_b = next(r for r in review_requests if r['candidate_text'] == '翌日の正午までにお返事します')
+            self.assertTrue(any('私的事情' in item['instruction'] and not item['current'] for item in reviewed_b['private_directives']))
+            lab.wait_for(lambda: console.local_caller.received_frames > held, 5, 'reviewed B PCM did not reach same caller')
+            lab.wait_for(lambda: console.status()['private_proxy']['media_sent'] and
+                         '媒体へ送出' in driver.text('#private-proxy-status'), 5, 'media send distinction missing')
+            with console.local_caller.playback.mutex:
+                played = list(console.local_caller.playback.queue)
+            self.assertTrue(any(frame == struct.pack('<h', 9000) * 160 for frame in played), 'B PCM missing')
+            self.assertFalse(any(frame == struct.pack('<h', 6000) * 160 or frame == struct.pack('<h', 7000) * 160
+                                 for frame in played), 'old or late PCM escaped')
+            self.assertIs(console.call, call)
+            self.assertNotIn(private, json.dumps(peer.ai.transcript_snapshot(), ensure_ascii=False))
+            screenshot('private-reviewing.png')
+            return screenshot
         lab.wait_for(lambda: state("waiting") and "発話はまだ要求していません" in driver.text("#private-proxy-status"), 5,
                      "held correction was not interpreted")
         waiting = console.status()["private_proxy"]
@@ -2505,21 +2554,77 @@ class IncomingAcceptanceTests(unittest.TestCase):
         attempts, startups, startup_timers = [], [], []
         private_requests, private_lock = [], threading.Lock()
         first_started, release_first = threading.Event(), threading.Event()
+        review_requests = []
+        late_review_started, release_late_review = threading.Event(), threading.Event()
         def private_response_create(request):
+            payload = json.loads(request["input"][0]["content"])
+            if 'candidate_id' in payload:
+                review_requests.append(payload)
+                if payload['candidate_text'] == '遅着の判断':
+                    late_review_started.set()
+                    if not release_late_review.wait(10): raise TimeoutError('late review fixture')
+                proposal = {'revision': payload['revision'], 'candidate_id': payload['candidate_id'],
+                            'text_version': payload['text_version'],
+                            'action': 'discard' if payload['candidate_text'] == '旧内容' else 'allow'}
+                return {'status': 'completed', 'output': [{'type': 'function_call', 'name': 'review_private_audio_segment',
+                                                           'arguments': json.dumps(proposal, ensure_ascii=False)}]}
             with private_lock:
                 private_requests.append(request)
                 number = len(private_requests)
-            payload = json.loads(request["input"][0]["content"])
             if number == 1:
                 first_started.set()
                 if not release_first.wait(10):
                     raise TimeoutError("private fixture")
             proposal = {"revision": payload["revision"], "action": "say",
-                        "speech": "古い内容" if number == 1 else "明日17時までにお返事いたします。"}
+                        "speech": ("古い内容" if number == 1 else "翌日の正午までにお返事します。"
+                                   if '正午' in payload['instruction'] else "明日17時までにお返事いたします。")}
             return {"status": "completed", "output": [
                 {"type": "message", "content": "余分な本文"},
                 {"type": "function_call", "name": "apply_private_proxy", "arguments": json.dumps(proposal, ensure_ascii=False)}]}
         unrelated = "browser-unrelated-" + uuid.uuid4().hex
+        reflection = None
+        if live and via_ui:
+            class FakeReflection:
+                def __init__(self):
+                    self.events = queue.Queue(maxsize=512)
+                    self.lock = threading.Lock()
+                    self.ms = 0
+                    self.paused = False
+                def put(self, event):
+                    self.events.put(json.dumps(event, ensure_ascii=False), timeout=2)
+                def primary(self, event):
+                    if event.get('type') != 'session.output_audio.delta': return
+                    pcm8 = app.decode_ulaw(base64.b64decode(event['delta']))
+                    if not pcm8: return
+                    with self.lock:
+                        if self.paused: return
+                        pcm24 = b''.join(struct.pack('<h', s) * 3 for (s,) in struct.iter_unpack('<h', pcm8))
+                        duration = len(pcm8) // 16
+                        start = self.ms
+                        self.ms += duration
+                        self.put({'type': 'session.output_audio.delta', 'start_ms': start, 'end_ms': self.ms,
+                                  'delta': base64.b64encode(pcm24).decode()})
+                def segment(self, text, sample):
+                    with self.lock:
+                        start = self.ms
+                        self.put({'type': 'session.output_transcript.delta', 'event_id': uuid.uuid4().hex,
+                                  'start_ms': start, 'end_ms': start + 60, 'delta': text})
+                        for step in range(13):
+                            pcm = struct.pack('<h', sample if step < 3 else 0) * 480
+                            self.put({'type': 'session.output_audio.delta', 'start_ms': self.ms, 'end_ms': self.ms + 20,
+                                      'delta': base64.b64encode(pcm).decode()})
+                            self.ms += 20
+                        return start
+                def recv(self, timeout):
+                    try: return self.events.get(timeout=timeout)
+                    except queue.Empty: raise TimeoutError from None
+                def close(self): pass
+            reflection = FakeReflection()
+            original_emit = live_server.engine.emit
+            def mirrored_emit(event):
+                original_emit(event)
+                reflection.primary(event)
+            live_server.engine.emit = mirrored_emit
         if live:
             send = live_server.engine.send
             def record_start(message):
@@ -2542,6 +2647,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
             ai = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{live_server.port}/v1/live/sessions")
             ai.transport = BoundedWebSocketTransport(ai.transport)
             ai.private_response_create = private_response_create
+            if reflection is not None:
+                ai.private_reflection_connect = lambda _session_id: reflection
             return ai
         manager, opened, exercised, summary = None, False, False, {}
         port = lab.reserve_port(socket.SOCK_STREAM)
@@ -2916,7 +3023,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 # Exercise the private hold after the existing playback oracle;
                 # holding deliberately gates that very same output route.
                 private_screenshot = self.exercise_private_proxy(driver, console, call, peer, engine, commands, port,
-                                                                 private_requests, first_started, release_first) if live and via_ui else None
+                                                                 private_requests, first_started, release_first, reflection,
+                                                                 review_requests, late_review_started, release_late_review) if live and via_ui else None
                 driver.click("#synthetic")
                 lab.wait_for(lambda: "準備済み" in driver.text("#audio-status"), 10, "incoming Worklet not ready")
                 if via_ui:

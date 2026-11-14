@@ -209,7 +209,7 @@ for number in range(1, 11):
 allowed = EXPECTED | {
     "fixtures/greeting.wav", "src/main.rs",
     "tools/check_documents.py", "tools/check_poc.py", "tools/setup_poc.sh",
-    "tools/voice_ai.py", "tools/live_transport.py", "tools/trial_media.py", "tools/poc_server.py", "tools/check_voice_contract.py",
+    "tools/voice_ai.py", "tools/private_audio.py", "tools/live_transport.py", "tools/trial_media.py", "tools/poc_server.py", "tools/check_voice_contract.py",
     "tools/check_console.py", "tools/check_browser.py", "tools/check_trial_media.py",
     "tools/check_foolproof_ui.py", "tools/check_pipewire_routes.py", "tools/desktop_dots.py", "tools/desktop_dots_trial.py", "tools/dots_nonbilling_probe.py", "tools/dots_output_diagnose.py",
     "tools/dots_isolated_launcher.py", "tools/media_diagnostics.py",

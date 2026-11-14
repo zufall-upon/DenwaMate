@@ -746,6 +746,14 @@ if __name__ == "__main__":
             old = self.developer_plan_fixture(calls=8)
             private = self.developer_plan_fixture(calls=8, conditions=api_budget.developer_plan_conditions(private_proxy=True))
             self.assertGreater(api_budget._projection(private)[1], api_budget._projection(old)[1])
+            self.assertEqual(api_budget._projection(private)[0] - api_budget._projection(old)[0], 1)
+            self.assertEqual(private['conditions']['private_sideband_attach_connections'], 1)
+            self.assertTrue(private['conditions']['private_recovery_review_shared_allowance'])
+            old_private_conditions = {k: v for k, v in private['conditions'].items()
+                                      if k not in {'private_sideband_attach_connections', 'private_sideband_reserve_usd',
+                                                   'private_recovery_review_shared_allowance'}}
+            with self.assertRaises(ValueError):
+                ledger.register_plan({**private, 'conditions': old_private_conditions})
             observed = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat(timespec='seconds').replace('+00:00', 'Z')
             aggregate = self.aggregate_fixture(ledger, period_end=observed, observed_at=observed)
             ledger.register_plan(old); ledger.reconcile(aggregate)
@@ -876,7 +884,7 @@ if __name__ == "__main__":
             port = app.lab.reserve_port(socket.SOCK_STREAM)
             origin = f'http://127.0.0.1:{port}'
             began_a, release_a, began_c, release_c = (threading.Event() for _ in range(4))
-            lock, calls, live_commands = threading.Lock(), [], []
+            lock, calls, live_commands, sideband_calls = threading.Lock(), [], [], []
             private_text = 'fixture非公開-秘密の事情を相手に伝えない'
             exception_text = 'fixture-exception-secret'
             log = io.StringIO()
@@ -919,6 +927,12 @@ if __name__ == "__main__":
                 def close(self): pass
 
             self_test = self
+            class SilentSideband:
+                def __init__(self): self.closed = threading.Event()
+                def recv(self, timeout):
+                    self.closed.wait(timeout)
+                    raise TimeoutError('synthetic sideband poll')
+                def close(self): self.closed.set()
             def fake_live(**options):
                 self.assertEqual(options['api_key'], 'synthetic-key')
                 transport = app.MockLiveTransport()
@@ -927,7 +941,12 @@ if __name__ == "__main__":
                     live_commands.append(json.loads(message))
                     return send(message)
                 transport.send = capture
-                return app.OpenAILiveAdapter(transport)
+                adapter = app.OpenAILiveAdapter(transport)
+                def attach(session_id):
+                    sideband_calls.append(session_id)
+                    return SilentSideband()
+                adapter.private_reflection_connect = attach
+                return adapter
 
             observed = (datetime.now(timezone.utc) - timedelta(seconds=2)).isoformat(timespec='seconds').replace('+00:00', 'Z')
             aggregate = self.aggregate_fixture(ledger, period_end=observed, observed_at=observed)
@@ -953,9 +972,11 @@ if __name__ == "__main__":
                         html = response.read().decode('utf-8')
                     finally:
                         page.close()
-                    self.assertIn('追加費用を含む計画と本人の明示許可が必要', html)
+                    self.assertIn('追加費用と観測用接続を含む計画と本人の明示許可が必要', html)
                     self.assertIn('実APIでは指示がクラウドへ届きます', html)
-                    self.assertIn('取消後の音声復帰は未完成', html)
+                    self.assertIn('取消後の復帰、AIが私的事情を話さないことや', html)
+                    self.assertIn('実APIでは未検証', html)
+                    self.assertIn('観測用接続を1本追加', html)
                     self.assertNotIn('実APIでは利用停止中です', html)
                     with connect(origin.replace('http:', 'ws:') + '/setup', origin=origin, proxy=None) as setup:
                         token = json.loads(setup.recv(timeout=3))['token']
@@ -998,6 +1019,8 @@ if __name__ == "__main__":
                                              console.status()['private_proxy']['available'],
                                              20, 'admitted private call unavailable')
                             self.assertEqual(console.connector_kind, 'authorized-live-request')
+                            self.assertTrue(console.status()['private_proxy']['recovery_capable'])
+                            self.assertEqual(sideband_calls, ['loopback-mock'])
                             with connect(origin.replace('http:', 'ws:') + '/control', origin=origin, proxy=None) as control:
                                 def action(name, text=''):
                                     status = console.status()

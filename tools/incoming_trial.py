@@ -192,6 +192,9 @@ class IncomingConsole(app.Console):
         # A cancelled interpretation may still finish; do not allow unbounded
         # background jobs or count their cancellation as a cancelled API call.
         self.proxy_slots = threading.BoundedSemaphore(4)
+        # Submitted directives only, bounded and in memory. They are never
+        # status, caller evidence, ordinary transcript, or reception history.
+        self._proxy_private_context = deque(maxlen=8)
         self.reception_snapshot = None
         self.reception_audit_enabled = reception_audit is True
         self.reception_confirmations = {}
@@ -271,16 +274,21 @@ class IncomingConsole(app.Console):
         available = bool(call and peer and peer.ai.delegation_mode == "responses" and
                          getattr(peer.ai, "private_proxy_enabled", False) and
                          callable(getattr(peer.ai, "_private_response_create", None)) and self.reception_identity)
-        result = {"available": available, "revision": None, "state": "unavailable", "held": True, "uncertain": False}
+        result = {"available": available, "revision": None, "state": "unavailable", "held": True, "uncertain": False,
+                  "media_sent": False,
+                  "recovery_capable": bool(available and getattr(peer, 'reflection_selected', False) and
+                                           getattr(peer, 'reflection', None) is not None)}
         if not available or call["bridge"].poll() is not None:
             return result
         try:
             parts = lab.send_control(call["control_port"], "RPROXYSTATUS " + self.reception_identity).split(":")
-            if (len(parts) != 5 or parts[0] != "proxy" or parts[2] not in
-                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "failed", "cancelled", "uncertain", "waiting", "frozen"} or
-                    parts[3] not in {"0", "1"} or parts[4] not in {"0", "1"}):
+            if (len(parts) not in {5, 6} or parts[0] != "proxy" or parts[2] not in
+                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "failed", "cancelled", "uncertain", "waiting", "reviewing", "not-sent", "media-sent", "frozen"} or
+                    parts[3] not in {"0", "1"} or parts[4] not in {"0", "1"} or
+                    (len(parts) == 6 and parts[5] not in {"0", "1"})):
                 raise ValueError("invalid proxy state")
-            result.update(revision=int(parts[1]), state=parts[2], held=parts[3] == "1", uncertain=parts[4] == "1")
+            result.update(revision=int(parts[1]), state=parts[2], held=parts[3] == "1", uncertain=parts[4] == "1",
+                          media_sent=len(parts) == 6 and parts[5] == '1')
         except (OSError, ValueError, UnicodeError):
             result["available"] = False
         return result
@@ -325,6 +333,8 @@ class IncomingConsole(app.Console):
                     if answer != "proxy:pending:" + str(revision + 1):
                         raise ValueError("private proxy stage rejected")
                     revision += 1
+                    if getattr(peer, 'reflection', None) is not None:
+                        peer.reflection.cancel()
                     self.proxy_busy = True
                     self.reception_finish_request = None
                     if self.reception_closing in {"pending", "announcing"}:
@@ -338,6 +348,7 @@ class IncomingConsole(app.Console):
                     if not reply.startswith("proxy:sent:"):
                         raise ValueError("private proxy send rejected")
                     instruction = bytes.fromhex(reply[len("proxy:sent:"):]).decode("utf-8")
+                    self._proxy_private_context.append({'revision': revision, 'instruction': instruction})
                     transcript = adapter.visible_transcript_view()["fragments"]
                     request = voice_ai.private_proxy_request(adapter.private_response_model, revision, instruction, transcript)
                     worker = threading.Thread(target=self._private_proxy_interpret,
@@ -355,6 +366,19 @@ class IncomingConsole(app.Console):
             answer = control(verb + prefix + str(revision))
             if not answer.startswith("proxy:"):
                 raise ValueError("private proxy operation rejected")
+            if getattr(peer, 'reflection', None) is not None:
+                peer.reflection.cancel()
+                if answer.startswith('proxy:uncertain:'):
+                    # This is context repair, not a cancellation acknowledgement
+                    # or evidence that previously sent audio was recalled.
+                    try:
+                        with adapter._transcript_lock:
+                            adapter.send({'type': 'session.instructions.append', 'event_id': 'proxy_cancel_' + uuid.uuid4().hex,
+                                'delegation_id': None, 'content':
+                                '直前の代理指示の続きをいったん止め、次の指示があればその外向け内容に従ってください。'
+                                '停止した音声は相手に届いていない場合があり、送出済みの部分は取り消せません。'})
+                    except Exception:
+                        pass  # The local Rust gate remains closed.
             self.proxy_busy = True
             self.reception_finish_request = None
 
@@ -1000,7 +1024,28 @@ class IncomingConsole(app.Console):
                 if args["action"] != "say":
                     return {"status": "accepted", "state": args["action"]}
                 dispatching = False
+                reflected = getattr(ai, 'reflection', None)
+                control = lambda command: lab.send_control(control_port, command.split(' ', 1)[0] + ' ' + identity + ' ' + command.split(' ', 1)[1])
+                if reflected is not None:
+                    status = lab.send_control(control_port, f"RPROXYSTATUS {identity}").split(':')
+                    recovering = len(status) in {5, 6} and status[4] == '1'
+                else:
+                    recovering = False
+                context = ai.ai.visible_transcript_view()['fragments'] if recovering else []
+                private_context = list(self._proxy_private_context) if recovering else []
+                def review(rev, candidate_id, text_version, intent, candidate_text, transcript):
+                    if not self.proxy_slots.acquire(blocking=False):
+                        return 'discard'
+                    try:
+                        request = voice_ai.private_audio_review_request(ai.ai.private_response_model, rev, candidate_id,
+                            text_version, intent, candidate_text, transcript, private_context)
+                        response = ai.ai._private_response_create(request)
+                        return voice_ai.private_audio_review_result(response, rev, candidate_id, text_version)
+                    finally:
+                        self.proxy_slots.release()
                 try:
+                    if recovering:
+                        reflected.begin(revision, args['speech'], context, control, review)
                     with ai.ai._transcript_lock:
                         if ai.ai._audio_gated or ai.ai.state != "active":
                             raise ValueError("AI segment retired")
@@ -1008,11 +1053,15 @@ class IncomingConsole(app.Console):
                             raise ValueError("private proxy dispatch rejected")
                         dispatching = True
                         ai.ai.send({"type": "session.commentary.append", "event_id": "proxy_" + uuid.uuid4().hex,
-                                    "delegation_id": None, "content": args["speech"]})
+                                     "delegation_id": None, "content": args["speech"]})
                         released = lab.send_control(control_port, f"RPROXYRELEASE {identity} {revision}")
-                        if released != "proxy:requested":
+                        if released != ('proxy:reviewing' if recovering else 'proxy:requested'):
                             raise ValueError("private proxy release unconfirmed")
+                    if recovering:
+                        reflected.activate(revision)
                 except Exception:
+                    if recovering:
+                        reflected.cancel()
                     if dispatching:
                         # A failed send/release may still have reached its peer.
                         # Re-hold the Rust queue rather than treating it as an
@@ -1024,14 +1073,18 @@ class IncomingConsole(app.Console):
                         except Exception:
                             self.cancel.set()  # Stop this call when the gate cannot be confirmed.
                     return {"status": "rejected", "reason": "delivery unconfirmed"}
-                self.proxy_busy = False
-                return {"status": "accepted", "state": "speech-requested"}
+                self.proxy_busy = recovering
+                return {"status": "accepted", "state": "recovery-review" if recovering else "speech-requested"}
         ai.ai.private_proxy_proposal = proxy_proposal
 
     def request_reception_finish(self, peer):
         """Only a delivered successful receipt may request an announcement."""
         with self.lock:
             call = self.call
+            if call and call.get('ai') is peer and self.proxy_busy:
+                state = self.proxy_status(call, peer)
+                if state['state'] in {'not-sent', 'media-sent'}:
+                    self.proxy_busy = False
             if (not call or call["ai"] is not peer or getattr(self, "proxy_busy", False) or not self.reception_snapshot or self.history_save != "saved" or
                     not self.reception_ready(call['control_port'])):
                 return
@@ -1224,6 +1277,7 @@ class IncomingConsole(app.Console):
     def before_ai_gate(self, call):
         lab.check(lab.send_control(call["control_port"], "RFREEZE " + self.reception_identity) == "reception:frozen",
                   "reception freeze failed")
+        self._proxy_private_context.clear()
 
     def _media_queues(self, call):
         peer = call.get('ai') if call else (self.resources or {}).get('ai')
@@ -1566,6 +1620,10 @@ permit=127.0.0.1/255.255.255.255
             lab.check(self.channel_matches(endpoint), "incoming channel identity changed during AI startup")
             lab.check(lab.send_control(control_port, "AUTHORIZE " + endpoint["audio_uuid"]) == "authorized:identity",
                       "channel/media identity authorization failed")
+            if getattr(ai, 'reflection_selected', False):
+                lab.check(ai.reflection is not None and not ai.reflection.stopped.is_set(), 'reflected Live route unavailable')
+                lab.check(lab.send_control(control_port, 'RPROXYREFLECT ' + self.reception_identity) == 'proxy:reflected',
+                          'reflected Live route binding failed')
             self.call = {**self.resources, "caller": None, "incoming": True, "endpoint": endpoint,
                          "call_record_id": self.call_record_id, "mock_transport": self.transport_mode(),
                          "scenario": scenario, "since": time.monotonic(), "observation": {},
@@ -2017,6 +2075,18 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             if private_budget is not None:
                 adapter.private_response_create = voice_ai.PrivateResponsesTransport(
                     api_key, reserve=private_budget.reserve, settle=private_budget.settle)
+                if not callable(adapter.private_reflection_connect) and connector_kind != 'injected-test':
+                    sideband_key = [api_key]
+                    def connect_reflection(session_id):
+                        if not sideband_key:
+                            raise RuntimeError('sideband already attempted')
+                        captured_key = sideband_key.pop()
+                        try:
+                            return voice_ai.OpenAILiveAdapter.connect_authorized_sideband(
+                                session_id, api_key=captured_key, allow_network=True)
+                        finally:
+                            del captured_key
+                    adapter.private_reflection_connect = connect_reflection
             del api_key
         except Exception as error:
             try:

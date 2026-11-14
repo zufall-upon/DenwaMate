@@ -13,6 +13,7 @@ import hashlib
 import http.client
 import json
 import math
+import re
 import socket
 import ssl
 import struct
@@ -76,6 +77,27 @@ PROXY_BACKEND_POLICY = (
     "apply_private_proxyの結果が拒否なら発話しない。この判断を直接の文章としてLiveへ返さない。"
 )
 
+# This review is for one reflected recovery segment, not an audit of every
+# ordinary reception utterance. Its identifier and version are app-owned;
+# neither claims that the provider generated the segment from a revision.
+PROXY_AUDIO_TOOL = {"type": "function", "name": "review_private_audio_segment",
+    "description": "現在の外向け意図と会話文脈に照らし、文字化された音声区間を送ってよいか判断する。",
+    "parameters": {"type": "object", "properties": {
+        "revision": {"type": "integer", "minimum": 0},
+        "candidate_id": {"type": "integer", "minimum": 1},
+        "text_version": {"type": "string"},
+        "action": {"type": "string", "enum": ["allow", "discard"]},
+    }, "required": ["revision", "candidate_id", "text_version", "action"],
+        "additionalProperties": False}, "strict": True}
+PROXY_AUDIO_POLICY = (
+    "本人が相手へ伝えると判断した現在の意図と会話文脈を基準に、候補音声の文字版を審査する。"
+    "private_directivesの以前の指示は取消・上書き済みとして扱い、過去の約束を復活させない。"
+    "それらの私的事情は相手に出さない情報を見分けるためだけに参照する。"
+    "取り消した約束や指示、非公開事情、創作した理由、勝手な条件変更を含む音声はdiscard。"
+    "自然な言い換えは許し、原文一致や不要な再承認を求めない。不十分・不明ならdiscard。"
+    "必ず指定されたrevision、candidate_id、text_versionをそのまま返す。"
+)
+
 
 def private_proxy_request(model, revision, instruction, transcript):
     """Build a separate Responses request, never a Live/managed input item."""
@@ -121,6 +143,57 @@ def private_proxy_result(response, revision):
     except (ValueError, TypeError, UnicodeError):
         raise ValueError('invalid private proposal') from None
     return args
+
+
+def private_audio_review_request(model, revision, candidate_id, text_version, intent, candidate_text, transcript, private_directives=()):
+    """Build an app-owned review request for one candidate, not a Live item."""
+    if (not isinstance(model, str) or not model.strip() or type(revision) is not int or revision < 0 or
+            type(candidate_id) is not int or candidate_id <= 0 or not isinstance(text_version, str) or
+            len(text_version) != 64 or any(c not in '0123456789abcdef' for c in text_version) or
+            not isinstance(intent, str) or not intent.strip() or len(intent.encode('utf-8')) > 1024 or
+            not isinstance(candidate_text, str) or not candidate_text.strip() or
+            len(candidate_text.encode('utf-8')) > 8192 or not isinstance(transcript, list) or
+            not isinstance(private_directives, (list, tuple)) or len(private_directives) > 8):
+        raise ValueError('invalid private audio review')
+    private = []
+    for entry in private_directives:
+        if (not isinstance(entry, dict) or set(entry) != {'revision', 'instruction'} or
+                type(entry['revision']) is not int or not 0 <= entry['revision'] <= revision or
+                not isinstance(entry['instruction'], str) or not entry['instruction'].strip() or
+                len(entry['instruction'].encode('utf-8')) > 1024):
+            raise ValueError('invalid private audio review')
+        private.append({'revision': entry['revision'], 'instruction': entry['instruction'],
+                        'current': entry['revision'] == revision})
+    # Reuse the same bounded/redacted conversation selection as the private
+    # interpreter, without placing the intent into the ordinary transcript.
+    context = json.loads(private_proxy_request(model, revision, intent, transcript)['input'][0]['content'])['conversation']
+    payload = {'revision': revision, 'candidate_id': candidate_id, 'text_version': text_version,
+               'outward_intent': intent, 'candidate_text': candidate_text, 'conversation': context,
+               'private_directives': private}
+    return {'model': model, 'store': False, 'max_output_tokens': OUTPUT_TOKENS,
+            'instructions': PROXY_AUDIO_POLICY, 'tools': [copy.deepcopy(PROXY_AUDIO_TOOL)],
+            'tool_choice': {'type': 'function', 'name': 'review_private_audio_segment'}, 'parallel_tool_calls': False,
+            'input': [{'role': 'user', 'content': json.dumps(payload, ensure_ascii=False)}]}
+
+
+def private_audio_review_result(response, revision, candidate_id, text_version):
+    """Ignore extra output and accept only one matching tool proposal."""
+    if (not isinstance(response, dict) or response.get('status') != 'completed' or
+            not isinstance(response.get('output'), list) or len(response['output']) > 32):
+        raise ValueError('private audio review incomplete')
+    calls = [item for item in response['output'] if isinstance(item, dict) and item.get('type') == 'function_call']
+    if len(calls) != 1 or calls[0].get('name') != 'review_private_audio_segment' or not isinstance(calls[0].get('arguments'), str):
+        raise ValueError('private audio review has no unique proposal')
+    try:
+        args = json.loads(calls[0]['arguments'])
+        if (not isinstance(args, dict) or set(args) != {'revision', 'candidate_id', 'text_version', 'action'} or
+                type(args['revision']) is not int or args['revision'] != revision or
+                type(args['candidate_id']) is not int or args['candidate_id'] != candidate_id or
+                args['text_version'] != text_version or args['action'] not in {'allow', 'discard'}):
+            raise ValueError('invalid private audio proposal')
+    except (ValueError, TypeError, UnicodeError):
+        raise ValueError('invalid private audio proposal') from None
+    return args['action']
 
 
 class PrivateResponsesUsage:
@@ -595,6 +668,10 @@ class OpenAILiveAdapter:
         # capability. The ordinary Live connector does not provide one.
         self.private_response_create = None
         self._private_response_create = None
+        # Captured together with private_proxy_enabled at call creation.
+        # Installing a factory after start cannot change this call's route.
+        self.private_reflection_connect = None
+        self._private_reflection_connect = None
         # Local successful tool-output delivery, not provider/model read proof.
         self._reception_context_delivered = None
         self.transcript_observer = None
@@ -755,6 +832,27 @@ class OpenAILiveAdapter:
             safe_error.startup_diagnostic = diagnostic.snapshot()
             raise safe_error from None
 
+    @staticmethod
+    def connect_authorized_sideband(session_id, *, api_key=None, allow_network=False, open_timeout=1.5):
+        """Attach once to an existing session; never start one or retry."""
+        if allow_network is not True:
+            raise PermissionError('sideband requires explicit authorization')
+        if (not isinstance(session_id, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', session_id) or
+                not isinstance(api_key, str) or not api_key or any(not 33 <= ord(c) <= 126 for c in api_key)):
+            raise ValueError('invalid sideband connection parameters')
+        import logging
+        from websockets.sync.client import connect
+        logger = logging.Logger('denwamate.live.sideband', level=logging.WARNING)
+        logger.addHandler(logging.NullHandler())
+        logger.propagate = False
+        try:
+            return connect(f'wss://api.openai.com/v1/live/sessions/{session_id}/attach',
+                           additional_headers={'Authorization': 'Bearer ' + api_key},
+                           ssl=ssl.create_default_context(), proxy=None, compression=None,
+                           open_timeout=open_timeout, close_timeout=1, max_size=262144, logger=logger)
+        except Exception:
+            raise RuntimeError('Live sideband connection preparation failed') from None
+
     def send(self, event, *, continuation_context=None):
         kind = event.get('type')
         generated = type(kind) is str and kind in md.LIVE_CLIENT_COMMANDS and 'event_id' not in event
@@ -802,6 +900,7 @@ class OpenAILiveAdapter:
         self.private_proxy_enabled = private_proxy_enabled
         self.private_response_model = backend_model
         self._private_response_create = self.private_response_create if private_proxy_enabled else None
+        self._private_reflection_connect = self.private_reflection_connect if private_proxy_enabled else None
         self.live_greeting = live_greeting
         reception = LIVE_RECEPTION_INSTRUCTIONS if live_greeting else RECEPTION_INSTRUCTIONS
         delegation = {"type": "client"}

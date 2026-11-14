@@ -369,6 +369,10 @@ class LiveMediaPeer:
                     self.server.close()
             raise
         self.lock = threading.RLock()
+        # Captured at startup, never switched back to primary within this AI
+        # segment. Ordinary calls without an admitted factory are unchanged.
+        self.reflection_selected = callable(self.ai._private_reflection_connect)
+        self.reflection = None
         self.packets = 0
         self.input_sent = 0
         self.active = True
@@ -418,6 +422,8 @@ class LiveMediaPeer:
                 self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 self.sock.bind(("127.0.0.1", 0))
             self.sock.settimeout(0.1)
+            if self.reflection_selected and self.ai.state == 'active':
+                self._attach_reflection()
             for thread in (self.sender, self.thread, self.receiver):
                 thread.start()
             self.initialized.set()
@@ -429,6 +435,8 @@ class LiveMediaPeer:
                     thread.join(timeout=1)
             if self.sock:
                 self.sock.close()
+            if self.reflection is not None:
+                self.reflection.close()
             try:
                 self.ai.close(timeout=0.5)
             except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError):
@@ -478,6 +486,38 @@ class LiveMediaPeer:
         if voiced:
             self.output_voice_epoch += 1
             self.last_output_voice = self.last_output_send
+
+    def _deliver_output(self, audio):
+        """Feed a single selected source into the existing bounded UDP relay."""
+        self.output_audio_bytes += len(audio)
+        if not self.first_voiced_output and any(abs(sample) >= 500 for (sample,) in struct.iter_unpack('<h', audio)):
+            self.first_voiced_output = True
+        for offset in range(0, len(audio), 4096):
+            with self.lock:
+                if not (self.active and self.address):
+                    if self.active and not self.address:
+                        if self.live_greeting:
+                            remaining = audio[offset:]
+                            if len(self.pre_address_audio) + len(remaining) > 32000:
+                                raise ValueError('Live pre-address output capacity exceeded')
+                            self.pre_address_audio.extend(remaining)
+                        else:
+                            self.pre_address_dropped_bytes += len(audio) - offset
+                    break
+                self._send_output(audio[offset:offset + 4096], self.address)
+
+    def _attach_reflection(self):
+        from private_audio import ReflectedRelay
+        connection = self.ai._private_reflection_connect(self.ai.session_id)
+        relay = ReflectedRelay(connection, self._deliver_output,
+                               lambda: self.gate('reflected Live route unavailable', fault_code='live-receive'))
+        with self.lock:
+            accepted = self.active and self.reflection is None
+            if accepted:
+                self.reflection = relay
+        if not accepted:
+            relay.close()
+            raise RuntimeError('reflected Live route retired')
 
     def completion_observation(self):
         with self.lock:
@@ -707,40 +747,31 @@ class LiveMediaPeer:
                 self.gate(description, fault_code='live-receive', fault_exception=error)
                 return
             if event.kind == "started":
+                if self.reflection_selected:
+                    try:
+                        # One factory invocation only, for this session ID. The
+                        # sideband receiver ignores duplicated tool/usage events.
+                        self._attach_reflection()
+                    except Exception:
+                        self.gate('reflected Live route unavailable', fault_code='live-receive')
+                        return
                 self.startup_ready.set()
             if event.kind == "closed":
                 self.gate("mock Live closed while audio route was active", fault_code='live-closed-active')
                 return
             if event.kind == "audio" and event.audio:
-                self.output_audio_bytes += len(event.audio)
-                if not self.first_voiced_output and any(abs(sample) >= 500 for (sample,) in struct.iter_unpack("<h", event.audio)):
-                    self.first_voiced_output = True
+                if self.reflection_selected:
+                    # Never play primary alongside or after the reflected route.
+                    continue
                 try:
-                    for offset in range(0, len(event.audio), 4096):
-                        # A Live delta isn't a UDP packet and may exceed the
-                        # UDP size limit. Preserve all even PCM bytes in order.
-                        # Release the route lock between packets so gate/stop
-                        # doesn't wait for a whole large delta to be sent.
-                        with self.lock:
-                            if not (self.active and self.address):
-                                if self.active and not self.address:
-                                    if self.live_greeting:
-                                        remaining = event.audio[offset:]
-                                        if len(self.pre_address_audio) + len(remaining) > 32000:
-                                            raise ValueError("Live pre-address output capacity exceeded")
-                                        self.pre_address_audio.extend(remaining)
-                                    else:
-                                        self.pre_address_dropped_bytes += len(event.audio) - offset
-                                break
-                            # Rust reassembles arbitrary sample-aligned deltas.
-                            # Discarded pre-address audio must not impose a
-                            # frame phase on the first deliverable delta.
-                            self._send_output(event.audio[offset:offset+4096], self.address)
+                    self._deliver_output(event.audio)
                 except (OSError, ValueError) as error:
                     self.gate(f"mock peer send: {md.exception_class(error)}", fault_code='output-udp-send', fault_exception=error)
                     return
 
     def finalize(self):
+        if self.reflection is not None:
+            self.reflection.close()
         self.sender.join(timeout=0.7)
         if self.sender.is_alive() and hasattr(self.transport, "abort"):
             self.transport.abort()
@@ -800,6 +831,8 @@ class LiveMediaPeer:
             # while the human route is already carrying media.
             self.route_error = self.error
             self.active = False
+            if self.reflection is not None:
+                self.reflection.stopped.set()
             self.pre_address_audio.clear()
             # Do not wait for a proposal callback while holding route/owner
             # locks. The receiver/finalizer retires pending results after the

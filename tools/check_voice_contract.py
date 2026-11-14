@@ -8,6 +8,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import queue
 import socket
 import ssl
 import struct
@@ -41,6 +42,211 @@ class MemoryTransport:
 
 
 class LiveContractTests(unittest.TestCase):
+    def test_reflected_audio_module_is_in_existing_source_bundle(self):
+        from make_windows_bundle import FILES
+        self.assertIn('tools/private_audio.py', FILES)
+
+    def test_reflected_lost_queue_reply_reholds_or_gates(self):
+        from private_audio import ReflectedRelay
+        for held in (True, False):
+            with self.subTest(rehold_acknowledged=held):
+                relay = ReflectedRelay.__new__(ReflectedRelay)
+                relay.lock, relay.stopped, relay.fault = threading.RLock(), threading.Event(), Mock()
+                relay.collector = Mock()
+                snapshot = {'text': 'fixture', 'version': 'a' * 64}
+                relay.collector.snapshot.return_value = snapshot
+                commands = []
+                def control(command):
+                    commands.append(command.split()[0])
+                    if command.startswith('RPROXYHOLD'):
+                        if held: return 'proxy:uncertain:4'
+                        raise TimeoutError('synthetic lost reply')
+                    raise TimeoutError('synthetic lost reply')
+                slot = {'candidate': {'id': 1, 'pcm24': bytes(6)}, 'version': snapshot['version']}
+                state = {'revision': 3, 'intent': 'fixture', 'context': [], 'slot': slot,
+                         'control': control, 'review': lambda *_: 'allow'}
+                relay.recovery = state
+                relay._run_review(state, slot, snapshot)
+                self.assertEqual(commands, ['RPROXYAPPROVE', 'RPROXYINVALID', 'RPROXYHOLD'])
+                self.assertIsNone(relay.recovery)
+                self.assertEqual(relay.stopped.is_set(), not held)
+                self.assertEqual(relay.fault.call_count, int(not held))
+
+    def test_reflected_relay_rechecks_late_text_and_has_finite_timeout(self):
+        from private_audio import ReflectedRelay
+        import time
+        class Connection:
+            def __init__(self): self.events, self.closed = queue.Queue(), threading.Event()
+            def recv(self, timeout):
+                try: return self.events.get(timeout=timeout)
+                except queue.Empty: raise TimeoutError from None
+            def close(self): self.closed.set()
+            def emit(self, event): self.events.put(json.dumps(event))
+        conn, forwarded, faults = Connection(), [], []
+        relay = ReflectedRelay(conn, forwarded.append, lambda: faults.append(True))
+        relay.RECOVERY_SECONDS = 4.0
+        controls, registered, calls = [], {}, []
+        first_started, release_first, second_done = threading.Event(), threading.Event(), threading.Event()
+        def control(line):
+            controls.append(line)
+            parts = line.split()
+            if parts[0] == 'RPROXYTIMEOUT': return 'proxy:not-sent'
+            key = tuple(parts[1:4])
+            if parts[0] == 'RPROXYCANDIDATE':
+                registered['key'] = key
+                return 'candidate:pending'
+            if parts[0] == 'RPROXYINVALID':
+                if registered.get('key') != key: return 'error:candidate'
+                registered.clear()
+                return 'candidate:invalidated'
+            if parts[0] == 'RPROXYAPPROVE':
+                if registered.get('key') != key: return 'error:candidate'
+                registered.clear()
+                second_done.set()
+                return 'candidate:queued'
+            if parts[0] == 'RPROXYQUERY': return 'candidate:missing'
+            raise AssertionError(parts[0])
+        def review(revision, candidate, version, intent, text, context):
+            calls.append((candidate, version, text))
+            if len(calls) == 1:
+                first_started.set()
+                if not release_first.wait(3): raise TimeoutError
+            return 'allow'
+        try:
+            relay.begin(3, '明日返事', [], control, review)
+            relay.activate(3)
+            conn.emit({'type': 'session.output_transcript.delta', 'event_id': 'one',
+                       'start_ms': 0, 'end_ms': 60, 'delta': '明日返事'})
+            for index in range(13):
+                pcm = struct.pack('<h', 5000 if index < 3 else 0) * 480
+                conn.emit({'type': 'session.output_audio.delta', 'start_ms': index * 20, 'end_ms': (index + 1) * 20,
+                           'delta': base64.b64encode(pcm).decode()})
+            self.assertTrue(first_started.wait(2))
+            conn.emit({'type': 'session.output_transcript.delta', 'event_id': 'two',
+                       'start_ms': 40, 'end_ms': 60, 'delta': '追加'})
+            self.assertTrue(second_done.wait(2))
+            release_first.set()
+            self.assertEqual(len(calls), 2)
+            self.assertNotEqual(calls[0][:2], calls[1][:2])
+            self.assertEqual(calls[1][2], '明日返事追加')
+            self.assertEqual(sum(line.startswith('RPROXYAPPROVE ') for line in controls), 1)
+            self.assertTrue(any(line.startswith('RPROXYINVALID ') for line in controls))
+            self.assertEqual(forwarded, [])
+            relay.cancel()
+            relay.RECOVERY_SECONDS = .1
+            relay.begin(4, '別の指示', [], control, review)
+            relay.activate(4)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and not any(c == 'RPROXYTIMEOUT 4' for c in controls):
+                threading.Event().wait(.02)
+            self.assertIn('RPROXYTIMEOUT 4', controls)
+        finally:
+            release_first.set()
+            relay.close()
+        self.assertEqual(faults, [])
+
+    def test_reflected_connection_is_explicit_and_captured_at_start(self):
+        first, later = Mock(), Mock()
+        ai = OpenAILiveAdapter(MemoryTransport([]))
+        ai.private_reflection_connect = first
+        ai.start(backend_model='gpt-6-luna', private_proxy_enabled=True)
+        ai.private_reflection_connect = later
+        self.assertIs(ai._private_reflection_connect, first)
+        ordinary = OpenAILiveAdapter(MemoryTransport([]))
+        ordinary.private_reflection_connect = first
+        ordinary.start(backend_model='gpt-6-luna', private_proxy_enabled=False)
+        self.assertIsNone(ordinary._private_reflection_connect)
+        with patch('websockets.sync.client.connect') as connect:
+            with self.assertRaises(PermissionError):
+                OpenAILiveAdapter.connect_authorized_sideband('live_123', api_key='synthetic-key')
+            connect.assert_not_called()
+            with self.assertRaises(ValueError):
+                OpenAILiveAdapter.connect_authorized_sideband('../bad', api_key='synthetic-key', allow_network=True)
+            connect.assert_not_called()
+            OpenAILiveAdapter.connect_authorized_sideband('live_123', api_key='synthetic-key', allow_network=True)
+            self.assertEqual(connect.call_count, 1)
+            self.assertEqual(connect.call_args.args[0], 'wss://api.openai.com/v1/live/sessions/live_123/attach')
+
+    def test_reflected_candidate_timestamps_coverage_replay_gap_and_text_version(self):
+        from private_audio import ReflectedCandidates, FRAME_BYTES
+        capture = ReflectedCandidates()
+        voice = struct.pack('<h', 3000) * (FRAME_BYTES // 2)
+        quiet = bytes(FRAME_BYTES)
+        def audio(start, data):
+            return {'type': 'session.output_audio.delta', 'start_ms': start, 'end_ms': start + 20,
+                    'delta': base64.b64encode(data).decode()}
+        def text(event_id, start, end, value):
+            return {'type': 'session.output_transcript.delta', 'event_id': event_id,
+                    'start_ms': start, 'end_ms': end, 'delta': value}
+        self.assertEqual(len(capture.audio(audio(0, voice), 0.0)), 320)
+        # Replayed reflected audio has no event_id and must not be played twice.
+        self.assertEqual(capture.audio(audio(0, voice), 0.0), b'')
+        with self.assertRaises(ValueError):
+            capture.audio(audio(0, quiet), 0.0)
+        # The rejected conflicting replay discards the affected partial VAD.
+        capture = ReflectedCandidates()
+        capture.audio(audio(0, voice), 0.0)
+        capture.audio(audio(20, voice), 0.0)
+        capture.audio(audio(40, voice), 0.0)
+        for at in range(60, 260, 20):
+            capture.audio(audio(at, quiet), 0.0)
+        self.assertIsNone(capture.next_candidate(0.49))
+        candidate = capture.next_candidate(0.5)
+        self.assertIsNotNone(candidate)
+        self.assertIsNone(capture.snapshot(candidate))
+        capture.transcript(text('zero', 0, 0, 'not audio evidence'))
+        capture.transcript(text('one', 0, 40, '明日'))
+        self.assertIsNone(capture.snapshot(candidate))
+        capture.transcript(text('two', 40, 60, '返事します'))
+        first = capture.snapshot(candidate)
+        self.assertEqual(first['text'], '明日返事します')
+        capture.transcript(text('two', 40, 60, '返事します'))
+        self.assertEqual(capture.snapshot(candidate), first)
+        capture.transcript(text('three', 40, 60, '追加'))
+        self.assertNotEqual(capture.snapshot(candidate)['version'], first['version'])
+        with self.assertRaises(ValueError):
+            capture.transcript(text('two', 40, 60, '別内容'))
+
+        gap = ReflectedCandidates()
+        gap.audio(audio(1000, voice), 0.0)
+        gap.audio(audio(1040, voice), 0.0)  # missing [1020,1040)
+        for at in range(1060, 1260, 20):
+            gap.audio(audio(at, quiet), 0.0)
+        self.assertIsNone(gap.next_candidate(1.0))
+        gap.audio(audio(1260, voice), 1.0)
+        for at in range(1280, 1480, 20):
+            gap.audio(audio(at, quiet), 1.0)
+        self.assertIsNotNone(gap.next_candidate(1.5))
+        with self.assertRaises(ValueError):
+            gap.audio({'type': 'session.output_audio.delta', 'start_ms': 1480, 'end_ms': 1500,
+                       'delta': base64.b64encode(b'bad').decode()}, 1.0)
+
+    def test_private_audio_review_request_and_result_bind_candidate_and_version(self):
+        from voice_ai import private_audio_review_request, private_audio_review_result
+        version = 'a' * 64
+        request = private_audio_review_request('gpt-6-luna', 3, 9, version, '明日の返事',
+            '明日お返事します', [{'speaker': 'caller', 'text': 'いつですか', 'received_after_gate': False},
+                             {'speaker': 'assistant', 'text': '非表示', 'received_after_gate': True}],
+            [{'revision': 1, 'instruction': '私的事情は伝えない'}, {'revision': 3, 'instruction': '明日返事'}])
+        payload = json.loads(request['input'][0]['content'])
+        self.assertEqual((payload['revision'], payload['candidate_id'], payload['text_version']), (3, 9, version))
+        self.assertEqual(payload['conversation'], [{'speaker': 'caller', 'text': 'いつですか'}])
+        self.assertEqual([item['current'] for item in payload['private_directives']], [False, True])
+        self.assertEqual((request['model'], request['max_output_tokens'], request['store']), ('gpt-6-luna', 1024, False))
+        proposal = {'revision': 3, 'candidate_id': 9, 'text_version': version, 'action': 'allow'}
+        response = {'status': 'completed', 'output': [{'type': 'message', 'content': 'ignored'},
+            {'type': 'function_call', 'name': 'review_private_audio_segment', 'arguments': json.dumps(proposal)}]}
+        self.assertEqual(private_audio_review_result(response, 3, 9, version), 'allow')
+        for change in ({'revision': 2}, {'candidate_id': 8}, {'text_version': 'b' * 64}, {'action': 'say'},
+                       {'revision': True}, {'action': []}):
+            item = dict(response['output'][1], arguments=json.dumps({**proposal, **change}))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                private_audio_review_result({'status': 'completed', 'output': [item]}, 3, 9, version)
+        with self.assertRaises(ValueError):
+            private_audio_review_result({'status': 'completed', 'output': response['output'] * 2}, 3, 9, version)
+        with self.assertRaises(ValueError):
+            private_audio_review_request('gpt-6-luna', 3, 9, version, '明日', '', [])
+
     def test_private_response_journal_preserves_inflight_and_failure_as_unknown(self):
         from voice_ai import PrivateResponsesUsage
         journal = PrivateResponsesUsage(3)
@@ -83,6 +289,20 @@ class LiveContractTests(unittest.TestCase):
         self.assertEqual(json.loads(connection.request.call_args.kwargs['body']), request)
         settle.assert_called_once_with('lease', {'response_id': 'resp-fixture', 'usage': receipt['usage']})
         connection.close.assert_called_once_with()
+
+        # A recovery review uses the same lease and usage path, not a second
+        # unaccounted Responses client.
+        from voice_ai import private_audio_review_request
+        review = private_audio_review_request('gpt-6-luna', 2, 1, 'a' * 64, '明日返事', '明日お返事します', [])
+        connection = Mock()
+        connection.getresponse.return_value.status = 200
+        connection.getresponse.return_value.read.return_value = json.dumps(receipt).encode()
+        review_reserve, review_settle = Mock(return_value='review-lease'), Mock()
+        client = PrivateResponsesTransport('test-key', reserve=review_reserve, settle=review_settle)
+        with patch('voice_ai.http.client.HTTPSConnection', return_value=connection):
+            self.assertEqual(client(review), receipt)
+        review_reserve.assert_called_once_with()
+        review_settle.assert_called_once_with('review-lease', {'response_id': 'resp-fixture', 'usage': receipt['usage']})
 
         # An unadmitted request must not even construct a network connection.
         denied = PrivateResponsesTransport('test-key', reserve=Mock(side_effect=ValueError('denied')),

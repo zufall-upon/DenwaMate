@@ -302,10 +302,16 @@ function render(s) {
     ready: "判断を受け取りました。発話の送出は未確認です。", requested: "伝える内容の発話を要求しました。実際の送出・聴取・相手の了承は未確認です。",
     holding: "発話を保留中です。すでに届いた音声は取り消せません。", clarify: "指示の意味を確認できません。書き直してください。",
     failed: "指示の意味判断を完了できませんでした。発話は保留中です。書き直して再試行できます。",
-    cancelled: "指示を取消しました。発話は保留中です。意味判断が始まっていた場合、その処理の取消は未確認です。", uncertain: "送信済みの処理は取消を確認できません。発話の保留を維持します。",
-    waiting: "新しい指示の判断は受け取りました。以前の音声を区別できないため、発話はまだ要求していません。",
-    frozen: "AI区間は停止しました。", unavailable: "この通話では非公開指示を利用できません。設定と費用計画を確認してください。取消後の音声復帰は未完成です。"};
-  $("private-proxy-status").textContent = (proxyStates[proxy?.state] || proxyStates.unavailable) + (proxy?.uncertain ? " 過去の送信の完了が不明なため、このAI区間では自動再開できません。" : "");
+     cancelled: "指示を取消しました。発話は保留中です。意味判断が始まっていた場合、その処理の取消は未確認です。", uncertain: "送信済みの処理は取消を確認できません。発話の保留を維持します。",
+     waiting: "新しい指示の判断は受け取りました。以前の音声を区別できないため、発話はまだ要求していません。",
+     reviewing: "新しい発話を要求し、音声区間を現在の指示と照らして審査中です。送出・聴取・了承は未確認です。",
+     "not-sent": "審査できた音声を時間内に送れませんでした。次の指示、終話、有人交代を選べます。",
+     "media-sent": "審査した音声の一部を媒体へ送出しました。続くAI音声は保留中で、次の指示を送れます。相手の聴取や了承は未確認です。",
+     frozen: "AI区間は停止しました。", unavailable: "この通話では非公開指示を利用できません。設定と費用計画を確認してください。取消後の音声復帰は未完成です。"};
+  const proxyMessage = proxy?.state === "reviewing" && proxy.media_sent
+    ? "審査した音声の一部を媒体へ送出し、続く区間を審査中です。相手の聴取や了承は未確認です。"
+    : (proxyStates[proxy?.state] || proxyStates.unavailable);
+  $("private-proxy-status").textContent = proxyMessage + (proxy?.uncertain ? (proxy.recovery_capable ? " 以前の音声の送出状況は不明で、既送出分は取り消せません。" : " 過去の送信の完了が不明なため、このAI区間では自動再開できません。") : "");
   const external = !!s.external_caller;
   $("listen-box").hidden = !s.local_caller || external;
   $("listen").disabled = !s.local_caller || external || s.binding?.owner !== "ai" || !["greeting", "mock-ai"].includes(s.state);
