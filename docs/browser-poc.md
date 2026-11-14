@@ -9,7 +9,7 @@
 
 Live送信後の保留中でも、新しい指示を入力し、非課金fixtureで意味判断へ進められる。ただし旧音声と対応づけられない間、判断結果はLiveへ渡さず、音声gateを閉じたまま「発話はまだ要求していません」と表示する。判断後の発話内容を後で自動送信する機能はまだない。これは取消後の音声復帰を実現したという意味ではない。
 
-実APIの機能は利用停止中。公式の[委譲説明](https://developers.openai.com/api/docs/guides/live-delegation)では、managed Responsesの結果はLiveへ直接戻り得る。新しいアプリ先受信はローカルfixtureのみ接続されており、単回Responses通信と未確定usageを保持する部品は準備したが、実行経路・追加費用のadmissionとusage統合は未実装。公式の[primary WebSocket仕様](https://developers.openai.com/api/reference/resources/live/primary-websocket)では音声deltaに時刻はなく、文字deltaは完了イベントを定義していない。現在の媒体gateとモデルへの指示だけでは、Liveへの送信後に取り消された処理から遅れて届く音声を安全に識別・破棄して再開できない。実利用前にこの境界と回復方式を設計・検証する必要がある。指示はクラウドへ送られ得るものであり、相手に直接送らないことをクラウド非送信や機密保護の保証と扱わない。合成fixtureでの通過は実AI・実Windows/Ubuntu・自然な受付や聴取の合格ではない。
+実API試験は停止中であり、新しい有料接続は行っていない。公式の[委譲説明](https://developers.openai.com/api/docs/guides/live-delegation)では、managed Responsesの結果はLiveへ直接戻り得る。アプリ先受信の実行経路には、追加費用を含むsource-bound計画、実行意図の保存とusageの記録を接続した。既存計画や受付backendの許可だけで追加Responsesは開始できず、実接続は本人の別途の明示許可が必要である。この経路はfake HTTPSと試験台帳でのみ検査し、実APIでは未検証。公式の[primary WebSocket仕様](https://developers.openai.com/api/reference/resources/live/primary-websocket)では音声deltaに時刻はなく、文字deltaは完了イベントを定義していない。現在の媒体gateとモデルへの指示だけでは、Liveへの送信後に取り消された処理から遅れて届く音声を安全に識別・破棄して再開できない。実利用前にこの境界と回復方式を設計・検証する必要がある。指示はクラウドへ送られ得るものであり、相手に直接送らないことをクラウド非送信や機密保護の保証と扱わない。合成fixtureでの通過は実AI・実Windows/Ubuntu・自然な受付や聴取の合格ではない。
 
 ### Trial33: parent browser recovery and an unpaid initial-page stop
 

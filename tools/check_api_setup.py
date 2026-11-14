@@ -942,6 +942,21 @@ if __name__ == "__main__":
                 server.setup.budget_ledger = ledger
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:
+                    # The public page must not claim a paid capability is
+                    # disabled once a matching plan can actually admit it.
+                    import http.client
+                    page = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                    try:
+                        page.request('GET', '/')
+                        response = page.getresponse()
+                        self.assertEqual(response.status, 200)
+                        html = response.read().decode('utf-8')
+                    finally:
+                        page.close()
+                    self.assertIn('追加費用を含む計画と本人の明示許可が必要', html)
+                    self.assertIn('実APIでは指示がクラウドへ届きます', html)
+                    self.assertIn('取消後の音声復帰は未完成', html)
+                    self.assertNotIn('実APIでは利用停止中です', html)
                     with connect(origin.replace('http:', 'ws:') + '/setup', origin=origin, proxy=None) as setup:
                         token = json.loads(setup.recv(timeout=3))['token']
                         def request(action, value=None):
