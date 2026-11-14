@@ -226,10 +226,13 @@ allowed = EXPECTED | {
     "tools/api_setup.py", "tools/check_api_setup.py", "tools/private_store.py", "tools/api_budget.py", "tools/reception_history.py", "tools/local_caller.py", "tools/external_pcm_bridge.py", "tools/external_audio.py", "docs/images/poc-api-setup-local.png", "docs/images/poc-api-setup-phone-free.png",
     "fixtures/speech/manifest.json", "fixtures/speech/caller.wav", "fixtures/speech/prompt.wav", "fixtures/speech/operator.wav",
 }
-actual = {str(path.relative_to(ROOT)) for path in ROOT.rglob("*") if path.is_file()
+# Git管理領域は成果物ではない。.gitignoreはGit管理前の配布物にはない場合もある。
+actual = {str(path.relative_to(ROOT)) for path in ROOT.rglob("*")
+          if not path.is_relative_to(ROOT / ".git") and path.is_file()
           and not (path.parent == ROOT / "tools/__pycache__" and path.suffix == ".pyc")}
-if actual != allowed:
-    errors.append(f"予定外／不足の成果物: {sorted(actual ^ allowed)}")
+differences = (allowed - actual) | (actual - allowed - {".gitignore"})
+if differences:
+    errors.append(f"予定外／不足の成果物: {sorted(differences)}")
 
 if errors:
     raise SystemExit("\n".join(errors))
