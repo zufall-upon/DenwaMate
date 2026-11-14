@@ -153,7 +153,7 @@
           <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
           <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
           <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
-          <p class="small">保留や取消はこの端末の待機音声に作用します。送信済みの処理や、すでに相手へ届いた音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
+          <p class="small">保留や取消は、この通話の未送出の待機音声を止めます。送信済みの処理の取消は確認できず、送出済みの音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
         </section>
         <ol class="steps" aria-label="通話の流れ"><li data-step="greeting">応答・挨拶</li><li id="step-ai" data-step="mock-ai">模擬AI応対</li><li data-step="preparing">交代準備</li><li id="step-human" data-step="human">模擬人間応対</li><li data-step="ended">終話</li></ol>
         <label class="scenario-label" for="scenario">お試しの音声（着信前に選択）</label><select id="scenario"><option value="tone">トーン · 媒体の経路診断</option><option value="speech">日本語合成発話 · 一貫シナリオ</option></select><p id="scenario-hint" class="small">発信者530 Hz / 模擬AI660 Hz / 合成人側900 Hz</p>

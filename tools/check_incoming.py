@@ -2394,8 +2394,12 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 if result["type"] == "result": break
             self.assertFalse(result["ok"])
         self.assertEqual(console.status()["private_proxy"], staged)
+        # A newer draft may be visible while an older instruction is staged.
+        # Cancelling the instruction must not leave that draft looking active.
+        fill("取消する未送信の修正案")
         driver.click("#private-proxy-cancel")
         lab.wait_for(lambda: state("cancelled") and "取消" in driver.text("#private-proxy-status"), 5, "private cancel missing")
+        self.assertEqual(driver.js("return document.querySelector('#private-proxy-input').value"), "")
         screenshot("private-cancelled.png")
         fill(private)
         driver.click("#private-proxy-send")

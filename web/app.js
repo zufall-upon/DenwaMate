@@ -223,7 +223,8 @@ async function observePendingAction(serial) {
 }
 function send(action, extra = {}) {
   if (!connected || pending) return;
-  pendingAction = {action, text: extra.text};
+  pendingAction = {action, text: action === "proxy-cancel" ? $("private-proxy-input").value : extra.text,
+                   binding: lastStatus?.binding && {...lastStatus.binding}};
   pending = true; render(lastStatus);
   control.send(JSON.stringify({action, ...extra, ...(lastStatus?.binding || {})}));
   // Observe actual startup before enabling stop; a separate stop must not
@@ -977,7 +978,10 @@ control.onmessage = ({data}) => {
     pending = false;
     if (!event.ok) error(event.error);
     else {
-      if (["proxy-send", "proxy-stage"].includes(pendingAction?.action) && $("private-proxy-input").value === pendingAction.text) $("private-proxy-input").value = "";
+      const binding = lastStatus?.binding, actionBinding = pendingAction?.binding;
+      if (["proxy-send", "proxy-stage", "proxy-cancel"].includes(pendingAction?.action) && actionBinding &&
+          binding?.call_record_id === actionBinding.call_record_id && binding?.connection_generation === actionBinding.connection_generation &&
+          binding?.owner === actionBinding.owner && $("private-proxy-input").value === pendingAction.text) $("private-proxy-input").value = "";
       message("操作を受け付けました。実際の発話や聴取とは別に状態を確認できます。");
     }
     pendingAction = null; render(lastStatus);
