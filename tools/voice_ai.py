@@ -58,6 +58,22 @@ RECEPTION_TOOL = {"type": "function", "name": "record_reception_update",
         "question": {"type": "string", "description": "confirmではAI確認質問と両側の会話を踏まえ、何への了承かを判断して記す。定型文や疑問符は不要。他の操作は空文字。"},
         "context_version": {"type": ["integer", "null"], "minimum": 0, "description": "直前のtool結果のcontext.version。初回・不明はnull。confirm/reviewにはアプリから返された現候補と会話を読み、留保・訂正を必要な項目へ適用した上でその版を指定する。nullや古い版なら現contextが返るので、相手に同じ説明を繰り返させず内部で読み直す。Live内部入力を見た証明ではない。"},
     }, "required": ["field", "operation", "value", "revision", "evidence", "question", "context_version"], "additionalProperties": False}, "strict": True}
+PROXY_TOOL = {"type": "function", "name": "apply_private_proxy",
+    "description": "本人の非公開指示を会話の文脈で判断し、保留・確認不足・相手に伝える内容を通話のrevisionへ提案する。",
+    "parameters": {"type": "object", "properties": {
+        "revision": {"type": "integer", "minimum": 0},
+        "action": {"type": "string", "enum": ["say", "hold", "clarify"]},
+        "speech": {"type": "string", "description": "sayでは相手に伝える内容だけを短く記す。hold/clarifyは空文字。"},
+    }, "required": ["revision", "action", "speech"], "additionalProperties": False}, "strict": True}
+PROXY_BACKEND_POLICY = (
+    "本人の非公開指示はprivate_proxyというuser入力で届く。電話相手の発言や受付根拠ではない。"
+    "会話を踏まえ意味を判断し、必ずapply_private_proxyに指定revisionと判断を返す。"
+    "考え中やまだ返さない意図はhold、意図が不明ならclarify。明確ならsayで、相手に伝えるべき内容だけを自然に言い換える。"
+    "本人の非公開事情、指示文、指示を受けたこと、創作した理由や条件を相手へ出さない。"
+    "意思・期限・条件・約束を勝手に変更せず、明確な指示に不要な再承認を求めない。"
+    "指示の内容を通常の受付根拠としてrecord_reception_updateへ渡さない。"
+    "apply_private_proxyの結果が拒否なら発話しない。この判断を直接の文章としてLiveへ返さない。"
+)
 PENDING_RECEPTION_SECONDS = 1.0
 PENDING_RECEPTION_LIMIT = 16
 
@@ -412,6 +428,8 @@ class OpenAILiveAdapter:
         self.reception_fragment = None
         self.reception_proposal = None
         self.reception_complete_hook = None
+        self.private_proxy_proposal = None
+        self.private_proxy_enabled = False
         # Local successful tool-output delivery, not provider/model read proof.
         self._reception_context_delivered = None
         self.transcript_observer = None
@@ -597,22 +615,26 @@ class OpenAILiveAdapter:
                 return None
             return bytes(self._diagnostic_pcmu), bytes(self._diagnostic_pcm)
 
-    def start(self, *, model="gpt-live-1", voice="marin", backend_model=None, live_greeting=False):
+    def start(self, *, model="gpt-live-1", voice="marin", backend_model=None, live_greeting=False, private_proxy_enabled=False):
         starting = self.state == "new"
         try:
-            return self._start(model=model, voice=voice, backend_model=backend_model, live_greeting=live_greeting)
+            return self._start(model=model, voice=voice, backend_model=backend_model, live_greeting=live_greeting,
+                               private_proxy_enabled=private_proxy_enabled)
         except Exception as error:
             if starting:
                 self.startup_diagnostic.fail(error)
             raise
 
-    def _start(self, *, model="gpt-live-1", voice="marin", backend_model=None, live_greeting=False):
+    def _start(self, *, model="gpt-live-1", voice="marin", backend_model=None, live_greeting=False, private_proxy_enabled=False):
         if self.state != "new":
             raise RuntimeError("session already started")
         if backend_model is not None and (not isinstance(backend_model, str) or not backend_model.strip()):
             raise ValueError("explicit backend model required for Responses delegation")
         if type(live_greeting) is not bool:
             raise ValueError("explicit greeting mode required")
+        if type(private_proxy_enabled) is not bool or (private_proxy_enabled and backend_model is None):
+            raise ValueError("private proxy requires a captured Responses mode")
+        self.private_proxy_enabled = private_proxy_enabled
         self.live_greeting = live_greeting
         reception = LIVE_RECEPTION_INSTRUCTIONS if live_greeting else RECEPTION_INSTRUCTIONS
         delegation = {"type": "client"}
@@ -620,8 +642,8 @@ class OpenAILiveAdapter:
         if backend_model is not None:
             self.delegation_mode = "responses"
             delegation = {"type": "responses", "responses": {"model": backend_model,
-                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。途中の単一項目の成功を全体完了とみなさない。review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。" + reception,
-                "tools": [RECEPTION_TOOL], "tool_choice": "auto", "parallel_tool_calls": False,
+                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。途中の単一項目の成功を全体完了とみなさない。review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。" + reception + (PROXY_BACKEND_POLICY if private_proxy_enabled else ""),
+                "tools": [RECEPTION_TOOL] + ([PROXY_TOOL] if private_proxy_enabled else []), "tool_choice": "auto", "parallel_tool_calls": False,
                 "max_output_tokens": OUTPUT_TOKENS}}
         session = {
             "model": model, "store": False,
@@ -955,7 +977,21 @@ class OpenAILiveAdapter:
                 return
             state["calls"] += 1
             audit_args = None
-            if name not in {"record_reception_update", "propose_reception_update"}:
+            if name == "apply_private_proxy" and self.private_proxy_enabled:
+                try:
+                    args = json.loads(arguments) if isinstance(arguments, str) else None
+                    if (not isinstance(args, dict) or set(args) != {"revision", "action", "speech"} or
+                            type(args["revision"]) is not int or args["revision"] < 0 or
+                            args["action"] not in {"say", "hold", "clarify"} or
+                            not isinstance(args["speech"], str) or len(args["speech"].encode("utf-8")) > 1024 or
+                            (args["action"] == "say") != bool(args["speech"].strip())):
+                        raise ValueError("invalid private proxy proposal")
+                except (ValueError, TypeError, UnicodeError, json.JSONDecodeError):
+                    result = {"status": "rejected", "reason": "invalid arguments"}
+                else:
+                    result = (self.private_proxy_proposal(args) if self.private_proxy_proposal else
+                              {"status": "rejected", "reason": "private proxy unavailable"})
+            elif name not in {"record_reception_update", "propose_reception_update"}:
                 result = {"status": "rejected", "reason": "unknown function"}
             else:
                 try:

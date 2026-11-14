@@ -180,9 +180,14 @@ class IncomingConsole(app.Console):
         self.live_mode = adapter_factory is not None
         self.live_greeting = self.live_mode and not fixed_test_greeting
         self.connector_kind = connector_kind or ("authorized-live-request" if self.live_mode else "mock-websocket")
+        # Managed Responses can return text directly to Live, without passing
+        # through our proposal tool. Until that output is safely controllable,
+        # admit this prototype only on the captured local test connector.
+        self._private_proxy_enabled = bool(adapter_factory is not None and self.connector_kind == "injected-test" and backend_model is not None)
         # The fixture's label isn't a real Responses model or billing consent.
         self.backend_model = backend_model if adapter_factory else "local-mock-backend"
         self.reception_identity = None
+        self.proxy_busy = False
         self.reception_snapshot = None
         self.reception_audit_enabled = reception_audit is True
         self.reception_confirmations = {}
@@ -253,10 +258,95 @@ class IncomingConsole(app.Console):
 
     def validate_browser_action(self, command):
         if (not self.browser_binding_current(command) or command.get("owner") != self.browser_owner() or
-                command.get("action") not in {"handoff", "hangup", "stop"}):
+                command.get("action") not in {"handoff", "hangup", "stop", "proxy-stage", "proxy-send", "proxy-hold", "proxy-cancel"}):
             raise ValueError("stale or unsupported incoming control binding")
-        if command.get("action") == "handoff" and self.browser_owner() != "ai":
+        if command.get("action") in {"handoff", "proxy-stage", "proxy-send", "proxy-hold", "proxy-cancel"} and self.browser_owner() != "ai":
             raise ValueError("incoming AI is not the current owner")
+
+    def proxy_status(self, call, peer):
+        available = bool(call and peer and peer.ai.delegation_mode == "responses" and
+                         getattr(peer.ai, "private_proxy_enabled", False) and self.reception_identity)
+        result = {"available": available, "revision": None, "state": "unavailable", "held": True, "uncertain": False}
+        if not available or call["bridge"].poll() is not None:
+            return result
+        try:
+            parts = lab.send_control(call["control_port"], "RPROXYSTATUS " + self.reception_identity).split(":")
+            if (len(parts) != 5 or parts[0] != "proxy" or parts[2] not in
+                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "cancelled", "uncertain", "frozen"} or
+                    parts[3] not in {"0", "1"} or parts[4] not in {"0", "1"}):
+                raise ValueError("invalid proxy state")
+            result.update(revision=int(parts[1]), state=parts[2], held=parts[3] == "1", uncertain=parts[4] == "1")
+        except (OSError, ValueError, UnicodeError):
+            result["available"] = False
+        return result
+
+    def private_proxy_action(self, command):
+        revision, action = command.get("revision"), command.get("action")
+        if type(revision) is not int or revision < 0:
+            raise ValueError("invalid private proxy revision")
+        call = self.call
+        peer = call.get("ai") if call else None
+        if not peer:
+            raise ValueError("private proxy unavailable")
+        adapter = peer.ai
+        # Same order as reception callbacks. No private text enters status,
+        # events, caller evidence, audit, or the ordinary transcript archive.
+        with adapter._pending_lock, self.lock:
+            if (self.call is not call or self.state != "mock-ai" or self.browser_owner() != "ai" or
+                    self.cancel.is_set() or not peer.active or adapter.state != "active" or adapter._audio_gated or
+                    not adapter.private_proxy_enabled or adapter.delegation_mode != "responses" or not self.reception_identity or
+                    self.reception_identity.split()[-1] != adapter.ai_segment_id):
+                raise ValueError("private proxy unavailable")
+            prefix = self.reception_identity + " "
+            control = lambda value: lab.send_control(call["control_port"], value)
+            if action in {"proxy-stage", "proxy-send"}:
+                if action == "proxy-send" and (adapter._pending_reception or
+                        any(state["response"] is not None for state in adapter.delegations.values())):
+                    raise ValueError("backend busy; private instruction not sent")
+                text = command.get("text", "")
+                if not isinstance(text, str):
+                    raise ValueError("invalid private proxy text")
+                try:
+                    encoded = text.encode("utf-8")
+                except UnicodeError:
+                    raise ValueError("invalid private proxy text") from None
+                if len(encoded) > 1024:
+                    raise ValueError("invalid private proxy text")
+                if action == "proxy-stage" or text.strip():
+                    if not text.strip():
+                        raise ValueError("empty private proxy text")
+                    answer = control("RPROXYSET " + prefix + str(revision) + " " + encoded.hex())
+                    if answer != "proxy:pending:" + str(revision + 1):
+                        raise ValueError("private proxy stage rejected")
+                    revision += 1
+                    self.proxy_busy = True
+                    self.reception_finish_request = None
+                    if self.reception_closing in {"pending", "announcing"}:
+                        self.reception_closing = "interrupted"
+                if action == "proxy-stage":
+                    return
+                reply = control("RPROXYSEND " + prefix + str(revision))
+                if not reply.startswith("proxy:sent:"):
+                    raise ValueError("private proxy send rejected")
+                try:
+                    instruction = bytes.fromhex(reply[len("proxy:sent:"):]).decode("utf-8")
+                    payload = json.dumps({"kind": "private_proxy", "revision": revision, "instruction": instruction}, ensure_ascii=False)
+                    with adapter._transcript_lock:
+                        if adapter._audio_gated or adapter.state != "active":
+                            raise ValueError("AI segment retired")
+                        adapter.send({"type": "response.item.create", "item": {"type": "message", "role": "user",
+                                      "content": [{"type": "input_text", "text": payload}]}})
+                        adapter.send({"type": "response.create"})
+                except (ValueError, UnicodeError, OSError, RuntimeError):
+                    # The remote outcome may be unknown. Rust keeps playback held.
+                    raise ValueError("private proxy delivery unconfirmed") from None
+                return
+            verb = "RPROXYHOLD " if action == "proxy-hold" else "RPROXYCANCEL "
+            answer = control(verb + prefix + str(revision))
+            if not answer.startswith("proxy:"):
+                raise ValueError("private proxy operation rejected")
+            self.proxy_busy = True
+            self.reception_finish_request = None
 
     def make_peer(self, scenario, mode, sock=None):
         # Capture the call binding before the receiver thread starts. Later UI
@@ -267,7 +357,8 @@ class IncomingConsole(app.Console):
             if self.adapter_factory:
                 return app.LiveMediaPeer(adapter_factory=self.adapter_factory, wait_started=False, model=self.model, voice=self.voice,
                                          backend_model=self.backend_model, sock=sock, live_greeting=self.live_greeting,
-                                         transcript_archive=archive)
+                                         transcript_archive=archive,
+                                         private_proxy_enabled=self._private_proxy_enabled)
             return app.LiveMediaPeer("prompt" if scenario == "speech" else None, transport_mode=mode,
                                      wait_started=False, backend_model=self.backend_model, transcript_archive=archive)
         except BaseException:
@@ -296,6 +387,7 @@ class IncomingConsole(app.Console):
             status["binding"] = {"call_record_id": self.call_record_id,
                                  "connection_generation": self.generation, "owner": self.browser_owner()}
             retained_peer = (self.resources or {}).get("ai")
+            status["private_proxy"] = self.proxy_status(call, retained_peer)
             status["reception_mode"] = (retained_peer.ai.delegation_mode if retained_peer else
                                         ("responses" if self.backend_model else "client"))
             status["delegation_observation"] = (retained_peer.ai.delegation_observation() if retained_peer else
@@ -859,12 +951,40 @@ class IncomingConsole(app.Console):
         ai.ai.reception_fragment = fragment
         ai.ai.reception_proposal = propose
         ai.ai.reception_complete_hook = lambda: self.request_reception_finish(ai)
+        def proxy_proposal(args):
+            with self.lock:
+                call = self.call
+                if (not call or call.get("ai") is not ai or self.state != "mock-ai" or
+                        self.browser_owner() != "ai" or self.cancel.is_set() or not ai.active or
+                        ai.ai._audio_gated or self.reception_identity != identity):
+                    return {"status": "rejected", "reason": "AI segment retired"}
+                revision = args["revision"]
+                reply = lab.send_control(control_port, f"RPROXYAPPLY {identity} {revision} {args['action']}")
+                expected = {"say": "proxy:ready", "hold": "proxy:holding", "clarify": "proxy:clarify"}[args["action"]]
+                if reply != expected:
+                    return {"status": "rejected", "reason": "stale or unavailable"}
+                if args["action"] != "say":
+                    return {"status": "accepted", "state": args["action"]}
+                try:
+                    with ai.ai._transcript_lock:
+                        if ai.ai._audio_gated or ai.ai.state != "active":
+                            raise ValueError("AI segment retired")
+                        ai.ai.send({"type": "session.commentary.append", "event_id": "proxy_" + uuid.uuid4().hex,
+                                    "delegation_id": None, "content": args["speech"]})
+                        released = lab.send_control(control_port, f"RPROXYRELEASE {identity} {revision}")
+                except (OSError, ValueError, RuntimeError):
+                    return {"status": "rejected", "reason": "delivery unconfirmed"}
+                if released != "proxy:requested":
+                    return {"status": "rejected", "reason": "delivery unconfirmed"}
+                self.proxy_busy = False
+                return {"status": "accepted", "state": "speech-requested"}
+        ai.ai.private_proxy_proposal = proxy_proposal
 
     def request_reception_finish(self, peer):
         """Only a delivered successful receipt may request an announcement."""
         with self.lock:
             call = self.call
-            if (not call or call["ai"] is not peer or not self.reception_snapshot or self.history_save != "saved" or
+            if (not call or call["ai"] is not peer or getattr(self, "proxy_busy", False) or not self.reception_snapshot or self.history_save != "saved" or
                     not self.reception_ready(call['control_port'])):
                 return
             self.reception_finish_serial += 1
@@ -917,7 +1037,7 @@ class IncomingConsole(app.Console):
                                 call['endpoint']['media_lost'] or not peer.active):
                             return
                         observation = peer.completion_observation()
-                        busy = busy or self.reception_finish_request is not None or self.history_save == 'failed'
+                        busy = busy or getattr(self, "proxy_busy", False) or self.reception_finish_request is not None or self.history_save == 'failed'
                         action = watch.observe(time.monotonic(), observation, busy, delivered)
                         if action in {'prompt', 'ending'}:
                             content = ('相手の応答を確認できません。もしもし、お聞こえでしょうか、と短く一度だけ呼びかけてください。'

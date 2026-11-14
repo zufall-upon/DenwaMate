@@ -2,6 +2,13 @@
 
 > この追跡版では、個別の費用・会話内容などの私的な詳細を省略しています。元の記録は私的に保全し、上限・未反映・未確定の扱いは変更していません。
 
+<a id="private-proxy-prototype"></a>
+## 非公開短文による代弁の非課金試作
+
+既存の公開着信画面、同一呼のRust受付・媒体境界、Live契約のローカルfixture、managed Responses形式の仮応答を使う。本人の指示は会話表示や発信者根拠へ直接追加せず、Rustの通話・generation・AI区間とrevisionに束縛した一件のメモリ内保留として扱う。未送信の取消、送信後の結果不明、有人交代でのfreezeを区別する。送信後の取消や訂正はprovider側の処理や既に届いた音声を取り消せないため、古い出力の可能性がある場合は同じAI区間の音声を保留し、自動再開しない。保留解除後の連続した指示にも制限があり、完成した対話体験ではない。
+
+実APIの機能は利用停止中。公式の[委譲説明](https://developers.openai.com/api/docs/guides/live-delegation)では、managed Responsesの結果はLiveへ直接戻り得る。`response.item.create`による入力送信やtool応答は、Lunaの入力可視性、私的事情を含まない発話、再生・相手の聴取・了承を保証しない。現在の媒体gateとモデルへの指示だけでは、取消された処理から遅れて届く音声や、toolを経由しない出力を安全に識別・破棄できない。実利用前にこの境界と回復方式を設計・検証する必要がある。指示はクラウドへ送られ得るものであり、相手に直接送らないことをクラウド非送信や機密保護の保証と扱わない。合成fixtureでの通過は実AI・実Windows/Ubuntu・自然な受付や聴取の合格ではない。
+
 ### Trial33: parent browser recovery and an unpaid initial-page stop
 
 - The parent recovered the browser-dependent cost observation. At `2026-11-14T07:43:07.768Z`, the ordinary dashboard displayed rounded `[非公開]` for Personal / Default project, all API sources, from 2026-10-14 through the current partial day. The raw observation and separate whole-second submission normalization are retained under `desktop-dots-automation/trial33-cost-observation*.json`. The first CSV export was interrupted by static-asset HTTP403; a normal fresh page restored the dashboard. No CSV precision or complete billing reflection is claimed.

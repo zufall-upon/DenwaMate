@@ -8,6 +8,7 @@ let callerAudio, callerContext, callerNode, callerStream, callerSource, callerSe
 let browserCallerSelected = false;
 const callerStats = {inputFrames: 0, outputFrames: 0, playedFrames: 0};
 let transcriptIdentity = null, transcriptMinimumRevision = 0, clearRequest = null;
+let proxyIdentity = null, pendingAction = null;
 const stats = {inputFrames: 0, outputFrames: 0, playedFrames: 0, resets: 0, errors: [], playedSourceFeatures: [], postGainPeak: 0};
 const listenStats = {frames: 0, played: 0, sourceFeatures: []};
 window.denwamateDiagnostics = () => ({...stats, listen: {...listenStats, audioState: listenContext?.state || "closed"}, caller: {...callerStats, audioState: callerContext?.state || "closed", tracks: callerStream?.getTracks().filter(track => track.readyState === "live").length || 0}, audioState: context?.state || "closed", status: lastStatus});
@@ -222,6 +223,7 @@ async function observePendingAction(serial) {
 }
 function send(action, extra = {}) {
   if (!connected || pending) return;
+  pendingAction = {action, text: extra.text};
   pending = true; render(lastStatus);
   control.send(JSON.stringify({action, ...extra, ...(lastStatus?.binding || {})}));
   // Observe actual startup before enabling stop; a separate stop must not
@@ -282,6 +284,25 @@ function render(s) {
     refreshReceptionHistory({preserveDrafts: true, refreshKey});
   }
   renderConversation(s);
+  const proxy = s.private_proxy, identity = s.binding && `${s.binding.call_record_id}/${s.binding.connection_generation}`;
+  if (identity !== proxyIdentity || s.binding?.owner !== "ai" || ["ended", "fault", "handoff-failed"].includes(s.state)) {
+    $("private-proxy-input").value = "";
+    proxyIdentity = identity;
+  }
+  $("private-proxy").hidden = !incoming || !proxy;
+  const proxyReady = connected && !pending && proxy?.available && s.binding?.owner === "ai" && s.state === "mock-ai";
+  $("private-proxy-input").disabled = !proxyReady;
+  $("private-proxy-send").disabled = !proxyReady || proxy.uncertain || (!$("private-proxy-input").value.trim() && proxy.state !== "pending");
+  $("private-proxy-stage").disabled = !proxyReady || !$("private-proxy-input").value.trim();
+  $("private-proxy-hold").disabled = !proxyReady;
+  $("private-proxy-cancel").disabled = !proxyReady || proxy.state === "idle";
+  const proxyStates = {idle: "指示はまだありません。", pending: "未送信の指示を保留中。送るか取消できます。",
+    sent: "Responsesへの送信を要求しました。意味判断・発話・相手の聴取は未確認です。",
+    ready: "判断を受け取りました。発話の送出は未確認です。", requested: "伝える内容の発話を要求しました。実際の送出・聴取・相手の了承は未確認です。",
+    holding: "発話を保留中です。すでに届いた音声は取り消せません。", clarify: "指示の意味を確認できません。書き直してください。",
+    cancelled: "未送信の指示を取消しました。発話は保留中です。", uncertain: "送信済みの処理は取消を確認できません。発話の保留を維持します。",
+    frozen: "AI区間は停止しました。", unavailable: "実APIでは安全な音声制御が未完成のため利用できません。非課金試験のみ使用できます。"};
+  $("private-proxy-status").textContent = (proxyStates[proxy?.state] || proxyStates.unavailable) + (proxy?.uncertain ? " 過去の送信の完了が不明なため、このAI区間では自動再開できません。" : "");
   const external = !!s.external_caller;
   $("listen-box").hidden = !s.local_caller || external;
   $("listen").disabled = !s.local_caller || external || s.binding?.owner !== "ai" || !["greeting", "mock-ai"].includes(s.state);
@@ -651,6 +672,12 @@ $("stop").onclick = () => {
 };
 $("example").onclick = () => send("reception", {scenario: "example"});
 $("correction").onclick = () => send("reception", {scenario: "correction"});
+$("private-proxy-input").oninput = () => render(lastStatus);
+for (const [id, action] of [["private-proxy-send", "proxy-send"], ["private-proxy-stage", "proxy-stage"],
+                            ["private-proxy-hold", "proxy-hold"], ["private-proxy-cancel", "proxy-cancel"]]) {
+  $(id).onclick = () => send(action, {revision: lastStatus?.private_proxy?.revision,
+                                      ...(["proxy-send", "proxy-stage"].includes(action) ? {text: $("private-proxy-input").value} : {})});
+}
 $("synthetic").onclick = () => prepareAudio("synthetic");
 $("microphone").onclick = () => prepareAudio("microphone");
 $("audio-stop").onclick = () => releaseAudio();
@@ -946,11 +973,19 @@ control.onopen = () => { connected = true; $("connection").textContent = "Python
 control.onmessage = ({data}) => {
   const event = JSON.parse(data);
   if (event.type === "status") render(event);
-  if (event.type === "result") { pending = false; if (!event.ok) error(event.error); else message("操作処理が完了しました。結果は状態と時系列で確認できます。"); render(lastStatus); }
+  if (event.type === "result") {
+    pending = false;
+    if (!event.ok) error(event.error);
+    else {
+      if (["proxy-send", "proxy-stage"].includes(pendingAction?.action) && $("private-proxy-input").value === pendingAction.text) $("private-proxy-input").value = "";
+      message("操作を受け付けました。実際の発話や聴取とは別に状態を確認できます。");
+    }
+    pendingAction = null; render(lastStatus);
+  }
 };
 control.onclose = () => {
   connected = false; pending = false; $("connection").textContent = "画面接続切断";
   ++serverHistoryRequest; serverReceptionRecords = []; serverHistoryState = "接続切断・読出し未確認";
   render(lastStatus); updateReceptionHistory(); releaseAudio(); releaseCaller();
 };
-window.addEventListener("pagehide", () => { $("api-key").value = ""; $("sip-password").value = ""; setupSocket.close(); releaseAudio(); releaseListen(); control.close(); });
+window.addEventListener("pagehide", () => { $("api-key").value = ""; $("sip-password").value = ""; $("private-proxy-input").value = ""; setupSocket.close(); releaseAudio(); releaseListen(); control.close(); });

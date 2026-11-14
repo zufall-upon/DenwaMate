@@ -80,6 +80,14 @@ struct Session {
     semantic_latest_sequence: u64,
     semantic_reviewed_sequence: u64,
     semantic_context_version: u64,
+    // A single, call-bound private directive. It is never caller evidence or
+    // reception history. A dispatched directive cannot be recalled remotely.
+    proxy_revision: u64,
+    proxy_state: &'static str,
+    proxy_text: Option<String>,
+    proxy_held: bool,
+    proxy_tainted: bool,
+    proxy_dispatched: bool,
     caller_fragments: VecDeque<(u64, String)>,
     caller_evicted_sequence: Option<u64>,
     reception_calls: HashMap<(String, String), ReceptionReceipt>,
@@ -127,6 +135,8 @@ impl Session {
             field_evidence_superseded: [false; 3],
             semantic_reception: false, semantic_latest_sequence: 0, semantic_reviewed_sequence: 0,
             semantic_context_version: 0,
+            proxy_revision: 0, proxy_state: "idle", proxy_text: None,
+            proxy_held: false, proxy_tainted: false, proxy_dispatched: false,
             caller_fragments: VecDeque::new(), caller_evicted_sequence: None, reception_calls: HashMap::new(), input: VecDeque::new(),
             output: [VecDeque::new(), VecDeque::new()], output_tags: [VecDeque::new(), VecDeque::new()],
             output_tracking: false, output_receipts: HashMap::new(), output_receipt_order: VecDeque::new(),
@@ -154,6 +164,22 @@ impl Session {
         self.early_bytes = [0, 0];
         self.output_early = [false, false];
         self.generation += 1;
+    }
+
+    fn hold_proxy_output(&mut self) {
+        self.proxy_held = true;
+        self.output_cleared_bytes += self.output[0].len() as u64;
+        self.output[0].clear();
+        for id in self.output_tags[0].drain(..) {
+            if let Some(receipt) = self.output_receipts.get_mut(&id) {
+                receipt.failure.get_or_insert("discarded:cleared");
+            }
+        }
+        self.output_at[0] = None;
+        self.output_latest[0] = None;
+        self.early_bytes[0] = 0;
+        self.output_early[0] = false;
+        self.confirmation = None;
     }
 
     fn expire_output(&mut self, index: usize) {
@@ -215,11 +241,15 @@ impl Session {
         if verb == "STOP" {
             self.stopping = true;
             self.reception_frozen = true;
+            self.proxy_text = None;
+            self.proxy_state = "frozen";
             self.clear_media();
             return "stopping".into();
         }
         if verb == "MEDIA_LOST" {
             self.reception_frozen = true;
+            self.proxy_text = None;
+            self.proxy_state = "frozen";
             if self.media_available {
                 self.media_available = false;
                 self.human_ready = false;
@@ -265,6 +295,8 @@ impl Session {
             self.clear_media();
             self.human = true;
             self.reception_frozen = true;
+            self.proxy_text = None;
+            self.proxy_state = "frozen";
             return "route:human".into();
         }
         if verb == "MEDIA" {
@@ -334,7 +366,14 @@ impl Session {
         if p[0] == "RFREEZE" && p.len() == 4 {
             self.reception_frozen = true;
             self.confirmation = None;
+            self.proxy_text = None;
+            self.proxy_state = "frozen";
+            self.hold_proxy_output();
             return "reception:frozen".into();
+        }
+        if p[0] == "RPROXYSTATUS" && p.len() == 4 {
+            return format!("proxy:{}:{}:{}:{}", self.proxy_revision, self.proxy_state,
+                u8::from(self.proxy_held), u8::from(self.proxy_tainted));
         }
         if p[0] == "RCLEAR" && p.len() == 4 {
             // Keep the accepted field state and tool IDs/results, but discard
@@ -393,6 +432,49 @@ impl Session {
         }
         if self.reception_frozen || self.human || self.stopping || !self.media_available || !self.identity_authorized {
             return "error:frozen".into();
+        }
+        if matches!(p[0], "RPROXYSET" | "RPROXYSEND" | "RPROXYHOLD" | "RPROXYCANCEL" | "RPROXYAPPLY" | "RPROXYRELEASE") {
+            let Some(revision) = p.get(4).and_then(|n| n.parse::<u64>().ok()) else { return "error:revision".into(); };
+            if revision != self.proxy_revision { return "error:revision".into(); }
+            match (p[0], p.len()) {
+                ("RPROXYSET", 6) => {
+                    let Some(text) = hex_decode(p[5]).filter(|s| !s.trim().is_empty() && s.len() <= 1024) else {
+                        return "error:value".into();
+                    };
+                    if self.proxy_dispatched { self.proxy_tainted = true; }
+                    self.proxy_revision += 1;
+                    self.proxy_text = Some(text);
+                    self.proxy_state = "pending";
+                    self.hold_proxy_output();
+                    return format!("proxy:pending:{}", self.proxy_revision);
+                }
+                ("RPROXYSEND", 5) if self.proxy_state == "pending" && !self.proxy_tainted => {
+                    let Some(text) = self.proxy_text.take() else { return "error:state".into(); };
+                    self.proxy_state = "sent";
+                    self.proxy_dispatched = true;
+                    return format!("proxy:sent:{}", hex_encode(&text));
+                }
+                ("RPROXYHOLD" | "RPROXYCANCEL", 5) => {
+                    let uncertain = self.proxy_dispatched || self.proxy_tainted;
+                    self.proxy_tainted |= uncertain;
+                    self.proxy_revision += 1;
+                    self.proxy_text = None;
+                    self.proxy_state = if uncertain { "uncertain" } else if p[0] == "RPROXYHOLD" { "holding" } else { "cancelled" };
+                    self.hold_proxy_output();
+                    return format!("proxy:{}:{}", self.proxy_state, self.proxy_revision);
+                }
+                ("RPROXYAPPLY", 6) if self.proxy_state == "sent" => {
+                    if p[5] == "say" && self.proxy_tainted { return "error:uncertain".into(); }
+                    self.proxy_state = match p[5] { "say" => "ready", "hold" => "holding", "clarify" => "clarify", _ => return "error:value".into() };
+                    return format!("proxy:{}", self.proxy_state);
+                }
+                ("RPROXYRELEASE", 5) if self.proxy_state == "ready" && !self.proxy_tainted => {
+                    self.proxy_state = "requested";
+                    self.proxy_held = false;
+                    return "proxy:requested".into();
+                }
+                _ => return "error:state".into(),
+            }
         }
         if p[0] == "RQUESTION" && (p.len() == 11 || p.len() == 12 || (p.len() == 13 && p[12] == "closed")) {
             let Some(id) = hex_decode(p[4]).filter(|s| !s.is_empty() && s.len() <= 128) else { return "error:confirmation-evidence".into(); };
@@ -1403,7 +1485,8 @@ fn bridge_with_greeting(mut stream: TcpStream, session: Arc<Mutex<Session>>, pee
                             (12, id)
                         } else { (0, 0) };
                         let size = n - start;
-                        if !s.stopping && s.media_available && s.identity_authorized && usize::from(s.human) == index {
+                        if !s.stopping && s.media_available && s.identity_authorized && usize::from(s.human) == index &&
+                            (index != 0 || !s.proxy_held) {
                             s.expire_output(index);
                             if s.output[index].len() + size <= OUTPUT_BYTES {
                                 if s.output[index].is_empty() {
@@ -1476,10 +1559,10 @@ fn bridge_with_greeting(mut stream: TcpStream, session: Arc<Mutex<Session>>, pee
                         if !s.greeting_done { s.greeting_done = true; }
                         s.expire_output(index);
                         let before = s.output[index].len();
-                        if s.output[index].len() >= FRAME_BYTES {
+                        if (index != 0 || !s.proxy_held) && s.output[index].len() >= FRAME_BYTES {
                             frame.extend(s.output[index].drain(..FRAME_BYTES));
                             frame_tags.extend(s.output_tags[index].drain(..FRAME_BYTES));
-                        } else if !s.output[index].is_empty()
+                        } else if (index != 0 || !s.proxy_held) && !s.output[index].is_empty()
                             && s.output_latest[index].is_some_and(|t| t.elapsed() >= Duration::from_millis(60)) {
                             frame.extend(s.output[index].drain(..));
                             frame_tags.extend(s.output_tags[index].drain(..));
@@ -1654,6 +1737,49 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn private_proxy_revision_gate_cancel_and_freeze_are_call_bound() {
+        let mut s = Session::new();
+        s.strict_identity = true;
+        let id = "12345678-1234-1234-1234-123456789abc 3 87654321-4321-4321-4321-cba987654321";
+        assert_eq!(s.command(&format!("RINIT {id}")), "reception:ready");
+        s.output[0].extend([7; FRAME_BYTES]);
+        s.output_tags[0].extend([7; FRAME_BYTES]);
+        s.remember_output(7, FRAME_BYTES, None);
+        let private = "理由は言わなくていい";
+        assert_eq!(s.command(&format!("RPROXYSET {id} 0 {}", hex_encode(private))), "proxy:pending:1");
+        assert!(s.proxy_held && s.output[0].is_empty());
+        assert_eq!(s.output_range(7, 7), "discarded:cleared");
+        assert_eq!(s.command(&format!("RPROXYSTATUS {id}")), "proxy:1:pending:1:0");
+        assert_eq!(s.command(&format!("RPROXYSEND {id} 0")), "error:revision");
+        assert_eq!(s.command(&format!("RPROXYCANCEL {id} 1")), "proxy:cancelled:2");
+        assert!(s.proxy_text.is_none());
+        assert_eq!(s.command(&format!("RPROXYSET {id} 2 {}", hex_encode(private))), "proxy:pending:3");
+        assert_eq!(s.command(&format!("RPROXYSEND {id} 3")), format!("proxy:sent:{}", hex_encode(private)));
+        assert!(s.proxy_text.is_none());
+        assert_eq!(s.command(&format!("RPROXYHOLD {id} 3")), "proxy:uncertain:4");
+        assert_eq!(s.command(&format!("RPROXYAPPLY {id} 3 say")), "error:revision");
+        assert_eq!(s.command(&format!("RPROXYSET {id} 4 {}", hex_encode("訂正"))), "proxy:pending:5");
+        assert_eq!(s.command(&format!("RPROXYSEND {id} 5")), "error:state");
+        assert_eq!(s.command(&format!("RPROXYAPPLY {id} 5 say")), "error:state");
+        assert_eq!(s.command(&format!("RFREEZE {id}")), "reception:frozen");
+        assert_eq!(s.command(&format!("RPROXYSEND {id} 5")), "error:frozen");
+        assert_eq!(s.command(&format!("RPROXYAPPLY {id} 5 say")), "error:frozen");
+        assert!(s.proxy_held && s.proxy_text.is_none());
+        assert_eq!(s.command("RPROXYSTATUS 12345678-1234-1234-1234-123456789abc 4 87654321-4321-4321-4321-cba987654321"), "error:identity");
+
+        let mut wait = Session::new();
+        wait.strict_identity = true;
+        assert_eq!(wait.command(&format!("RINIT {id}")), "reception:ready");
+        assert_eq!(wait.command(&format!("RPROXYSET {id} 0 {}", hex_encode("考え中、まだ返さないで"))), "proxy:pending:1");
+        assert!(wait.command(&format!("RPROXYSEND {id} 1")).starts_with("proxy:sent:"));
+        assert_eq!(wait.command(&format!("RPROXYAPPLY {id} 1 hold")), "proxy:holding");
+        assert!(wait.proxy_held);
+        assert_eq!(wait.command(&format!("RPROXYRELEASE {id} 1")), "error:state");
+        assert_eq!(wait.command(&format!("RPROXYSET {id} 1 {}", hex_encode("訂正"))), "proxy:pending:2");
+        assert!(wait.proxy_tainted);
+    }
 
     #[test]
     fn reception_requires_retained_caller_and_revision_freezes_and_deduplicates() {

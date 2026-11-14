@@ -328,7 +328,7 @@ class LiveMediaPeer:
     FINALIZATION_WAIT_SECONDS = 3.0
     def __init__(self, fixture=None, transport_mode="memory", transport_factory=None, wait_started=True,
                  adapter_factory=None, model="gpt-live-1", voice="marin", backend_model=None, sock=None,
-                 live_greeting=None, transcript_archive=None):
+                 live_greeting=None, transcript_archive=None, private_proxy_enabled=False):
         self.server = None
         self.transport = None
         self.ai = None
@@ -352,7 +352,8 @@ class LiveMediaPeer:
                 raise ValueError("unknown mock transport")
             self.ai.transcript_archive = transcript_archive
             self.live_greeting = adapter_factory is not None if live_greeting is None else live_greeting
-            self.ai.start(model=model, voice=voice, backend_model=backend_model, live_greeting=self.live_greeting)
+            self.ai.start(model=model, voice=voice, backend_model=backend_model, live_greeting=self.live_greeting,
+                          private_proxy_enabled=private_proxy_enabled)
             if wait_started and self.ai.receive().kind != "started":
                 raise RuntimeError("mock Live startup failed")
         except Exception:
@@ -1377,6 +1378,9 @@ class Console:
     def validate_browser_action(self, command):
         pass  # Ordinary mock console keeps its existing control contract.
 
+    def private_proxy_action(self, command):
+        raise ValueError("private proxy unavailable")
+
     def action(self, command, *, browser=False):
         if command.get("action") == "stop":
             if browser:
@@ -1407,6 +1411,8 @@ class Console:
                 self.request_finish("test-stop" if action == "stop" else self.local_end_reason(), 'console-action')
             elif action == "reception":
                 self.reception(command.get("scenario"))
+            elif action in {"proxy-stage", "proxy-send", "proxy-hold", "proxy-cancel"}:
+                self.private_proxy_action(command)
             else:
                 raise ValueError("unknown action")
         except InterruptedError:
@@ -1787,10 +1793,14 @@ def _serve_console(console, port, setup=None, history_store=None):
 
     # Basic local-only boundary, not a production authorization design.
     origins = [None, f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
-    logger = None
+    # Call-control frames can contain private instructions even without setup.
+    # Do not inherit ambient websocket DEBUG loggers for any local connection.
+    import logging
+    logger = logging.Logger("denwamate.local.control", level=logging.WARNING)
+    logger.addHandler(logging.NullHandler())
+    logger.propagate = False
     max_message_bytes = 8192
     if setup is not None:
-        import logging
         from api_budget import MAX_BYTES
         # Reconciliation carries evidence for all retained attempts, including
         # multibyte text. Accept any ledger-sized submission plus its command

@@ -41,6 +41,56 @@ class MemoryTransport:
 
 
 class LiveContractTests(unittest.TestCase):
+    def test_private_proxy_backend_tool_uses_revision_and_never_audits_arguments(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}}])
+        ai = OpenAILiveAdapter(t)
+        ai.start(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", private_proxy_enabled=True)
+        self.assertEqual(ai.receive().kind, "started")
+        backend = t.sent[0]["session"]["delegation"]["responses"]
+        self.assertEqual(backend["max_output_tokens"], 1024)
+        self.assertEqual(backend["tools"][1]["name"], "apply_private_proxy")
+        received = []
+        ai.private_proxy_proposal = lambda args: received.append(args.copy()) or {"status": "accepted", "state": "hold"}
+        def emit(event):
+            t.events.append(event)
+            ai.receive()
+        def response(event):
+            emit({"type": "response.event", "delegation_id": "private-d", "event": event})
+        emit({"type": "session.delegation.created", "delegation": {"id": "private-d", "target": "responses"}})
+        response({"type": "response.created", "response": {"id": "private-r"}})
+        def call(call_id, args):
+            response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": call_id,
+                      "name": "apply_private_proxy", "arguments": json.dumps(args, ensure_ascii=False)}})
+        call("good", {"revision": 7, "action": "hold", "speech": ""})
+        call("bad", {"revision": True, "action": "say", "speech": "private-fixture"})
+        self.assertEqual(received, [{"revision": 7, "action": "hold", "speech": ""}])
+        outputs = [json.loads(e["item"]["output"]) for e in t.sent if e["type"] == "response.item.create"]
+        self.assertEqual(outputs, [{"status": "accepted", "state": "hold"},
+                                   {"status": "rejected", "reason": "invalid arguments"}])
+        self.assertNotIn("private-fixture", json.dumps(list(ai.reception_audit)))
+        ai.stop_audio()
+        call("late", {"revision": 7, "action": "say", "speech": "late-fixture"})
+        self.assertEqual(len(received), 1)
+        self.assertEqual(len([e for e in t.sent if e["type"] == "response.item.create"]), 2)
+
+        # The ordinary Responses session neither advertises nor accepts the
+        # experimental tool merely because a later callback is installed.
+        ordinary = OpenAILiveAdapter(MemoryTransport([{"type": "session.started", "session": {"id": "ordinary"}}]))
+        ordinary.start(backend_model="gpt-6-luna"); ordinary.receive()
+        self.assertEqual([tool["name"] for tool in ordinary.transport.sent[0]["session"]["delegation"]["responses"]["tools"]],
+                         ["record_reception_update"])
+        ordinary.private_proxy_proposal = Mock(side_effect=AssertionError("must not run"))
+        for event in (
+            {"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}},
+            {"type": "response.event", "delegation_id": "d", "event": {"type": "response.created", "response": {"id": "r"}}},
+            {"type": "response.event", "delegation_id": "d", "event": {"type": "response.output_item.done", "item": {
+                "type": "function_call", "call_id": "c", "name": "apply_private_proxy", "arguments": '{"revision":0,"action":"hold","speech":""}'}}},
+        ):
+            ordinary.transport.events.append(event); ordinary.receive()
+        ordinary.private_proxy_proposal.assert_not_called()
+        output = json.loads(ordinary.transport.sent[-1]["item"]["output"])
+        self.assertEqual(output, {"status": "rejected", "reason": "unknown function"})
+
     def test_live_greeting_starts_once_and_silent_input_is_not_gated(self):
         from voice_ai import LIVE_GREETING
         t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}},
@@ -1269,7 +1319,7 @@ class LiveContractTests(unittest.TestCase):
         import uuid
         transport = MemoryTransport([{"type": "session.started", "session": {"id": "fixture-session"}}])
         ai = OpenAILiveAdapter(transport); ai.start(); ai.receive()
-        test_root = Path('/home/user/_temp/DenwaMate/runs/reception-handling-ui')
+        test_root = Path(os.environ.get('DENWAMATE_PRIVATE', '/home/user/_temp/DenwaMate')) / 'runs/reception-handling-ui'
         test_root.mkdir(parents=True, exist_ok=True, mode=0o700)
         temporary = tempfile.TemporaryDirectory(prefix='transcript-freeze-', dir=test_root)
         self.addCleanup(temporary.cleanup)
