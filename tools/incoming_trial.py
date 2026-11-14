@@ -32,6 +32,7 @@ import check_poc as lab
 import api_budget
 import media_diagnostics as md
 import poc_server as app
+import voice_ai
 from asterisk_ami import AMI, INCOMING_CONTEXTS, admission_dialplan, verify_owned_manager
 from voice_ai import StartupDiagnostics, clean_startup_diagnostic
 from reception_history import ReceptionHistory, TranscriptArchive
@@ -180,14 +181,16 @@ class IncomingConsole(app.Console):
         self.live_mode = adapter_factory is not None
         self.live_greeting = self.live_mode and not fixed_test_greeting
         self.connector_kind = connector_kind or ("authorized-live-request" if self.live_mode else "mock-websocket")
-        # Managed Responses can return text directly to Live, without passing
-        # through our proposal tool. Until that output is safely controllable,
-        # admit this prototype only on the captured local test connector.
+        # A real separate Responses call still needs an admitted cost plan and
+        # safe output recovery. Admit only the captured local test connector.
         self._private_proxy_enabled = bool(adapter_factory is not None and self.connector_kind == "injected-test" and backend_model is not None)
         # The fixture's label isn't a real Responses model or billing consent.
         self.backend_model = backend_model if adapter_factory else "local-mock-backend"
         self.reception_identity = None
         self.proxy_busy = False
+        # A cancelled interpretation may still finish; do not allow unbounded
+        # background jobs or count their cancellation as a cancelled API call.
+        self.proxy_slots = threading.BoundedSemaphore(4)
         self.reception_snapshot = None
         self.reception_audit_enabled = reception_audit is True
         self.reception_confirmations = {}
@@ -265,14 +268,15 @@ class IncomingConsole(app.Console):
 
     def proxy_status(self, call, peer):
         available = bool(call and peer and peer.ai.delegation_mode == "responses" and
-                         getattr(peer.ai, "private_proxy_enabled", False) and self.reception_identity)
+                         getattr(peer.ai, "private_proxy_enabled", False) and
+                         callable(getattr(peer.ai, "_private_response_create", None)) and self.reception_identity)
         result = {"available": available, "revision": None, "state": "unavailable", "held": True, "uncertain": False}
         if not available or call["bridge"].poll() is not None:
             return result
         try:
             parts = lab.send_control(call["control_port"], "RPROXYSTATUS " + self.reception_identity).split(":")
             if (len(parts) != 5 or parts[0] != "proxy" or parts[2] not in
-                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "cancelled", "uncertain", "frozen"} or
+                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "failed", "cancelled", "uncertain", "frozen"} or
                     parts[3] not in {"0", "1"} or parts[4] not in {"0", "1"}):
                 raise ValueError("invalid proxy state")
             result.update(revision=int(parts[1]), state=parts[2], held=parts[3] == "1", uncertain=parts[4] == "1")
@@ -294,7 +298,8 @@ class IncomingConsole(app.Console):
         with adapter._pending_lock, self.lock:
             if (self.call is not call or self.state != "mock-ai" or self.browser_owner() != "ai" or
                     self.cancel.is_set() or not peer.active or adapter.state != "active" or adapter._audio_gated or
-                    not adapter.private_proxy_enabled or adapter.delegation_mode != "responses" or not self.reception_identity or
+                    not adapter.private_proxy_enabled or not callable(adapter._private_response_create) or
+                    adapter.delegation_mode != "responses" or not self.reception_identity or
                     self.reception_identity.split()[-1] != adapter.ai_segment_id):
                 raise ValueError("private proxy unavailable")
             prefix = self.reception_identity + " "
@@ -325,20 +330,24 @@ class IncomingConsole(app.Console):
                         self.reception_closing = "interrupted"
                 if action == "proxy-stage":
                     return
-                reply = control("RPROXYSEND " + prefix + str(revision))
-                if not reply.startswith("proxy:sent:"):
-                    raise ValueError("private proxy send rejected")
+                if not self.proxy_slots.acquire(blocking=False):
+                    raise ValueError("private interpretation capacity unavailable")
                 try:
+                    reply = control("RPROXYREASON " + prefix + str(revision))
+                    if not reply.startswith("proxy:sent:"):
+                        raise ValueError("private proxy send rejected")
                     instruction = bytes.fromhex(reply[len("proxy:sent:"):]).decode("utf-8")
-                    payload = json.dumps({"kind": "private_proxy", "revision": revision, "instruction": instruction}, ensure_ascii=False)
-                    with adapter._transcript_lock:
-                        if adapter._audio_gated or adapter.state != "active":
-                            raise ValueError("AI segment retired")
-                        adapter.send({"type": "response.item.create", "item": {"type": "message", "role": "user",
-                                      "content": [{"type": "input_text", "text": payload}]}})
-                        adapter.send({"type": "response.create"})
-                except (ValueError, UnicodeError, OSError, RuntimeError):
-                    # The remote outcome may be unknown. Rust keeps playback held.
+                    transcript = adapter.visible_transcript_view()["fragments"]
+                    request = voice_ai.private_proxy_request(adapter.private_response_model, revision, instruction, transcript)
+                    worker = threading.Thread(target=self._private_proxy_interpret,
+                                              args=(adapter, call, self.reception_identity, revision, request), daemon=True)
+                    worker.start()
+                except Exception:
+                    self.proxy_slots.release()
+                    try:
+                        control("RPROXYFAIL " + prefix + str(revision))
+                    except (OSError, ValueError, RuntimeError):
+                        pass
                     raise ValueError("private proxy delivery unconfirmed") from None
                 return
             verb = "RPROXYHOLD " if action == "proxy-hold" else "RPROXYCANCEL "
@@ -347,6 +356,26 @@ class IncomingConsole(app.Console):
                 raise ValueError("private proxy operation rejected")
             self.proxy_busy = True
             self.reception_finish_request = None
+
+    def _private_proxy_interpret(self, adapter, call, identity, revision, request):
+        """Interpret off the Live receiver thread; Rust rejects stale revisions."""
+        try:
+            response = adapter._private_response_create(request)
+            proposal = voice_ai.private_proxy_result(response, revision)
+            with adapter._pending_lock:
+                if adapter.private_proxy_proposal is not None:
+                    adapter.private_proxy_proposal(proposal)
+        except Exception:
+            # No exception text, request, or model output is made public. This
+            # does not assert that a remote call was free or cancelled.
+            try:
+                with adapter._pending_lock, self.lock:
+                    if self.call is call and self.reception_identity == identity:
+                        lab.send_control(call['control_port'], f"RPROXYFAIL {identity} {revision}")
+            except Exception:
+                pass
+        finally:
+            self.proxy_slots.release()
 
     def make_peer(self, scenario, mode, sock=None):
         # Capture the call binding before the receiver thread starts. Later UI
@@ -965,16 +994,30 @@ class IncomingConsole(app.Console):
                     return {"status": "rejected", "reason": "stale or unavailable"}
                 if args["action"] != "say":
                     return {"status": "accepted", "state": args["action"]}
+                dispatching = False
                 try:
                     with ai.ai._transcript_lock:
                         if ai.ai._audio_gated or ai.ai.state != "active":
                             raise ValueError("AI segment retired")
+                        if lab.send_control(control_port, f"RPROXYDISPATCH {identity} {revision}") != "proxy:dispatching":
+                            raise ValueError("private proxy dispatch rejected")
+                        dispatching = True
                         ai.ai.send({"type": "session.commentary.append", "event_id": "proxy_" + uuid.uuid4().hex,
                                     "delegation_id": None, "content": args["speech"]})
                         released = lab.send_control(control_port, f"RPROXYRELEASE {identity} {revision}")
-                except (OSError, ValueError, RuntimeError):
-                    return {"status": "rejected", "reason": "delivery unconfirmed"}
-                if released != "proxy:requested":
+                        if released != "proxy:requested":
+                            raise ValueError("private proxy release unconfirmed")
+                except Exception:
+                    if dispatching:
+                        # A failed send/release may still have reached its peer.
+                        # Re-hold the Rust queue rather than treating it as an
+                        # unsent instruction or silently reopening playback.
+                        try:
+                            held = lab.send_control(control_port, f"RPROXYHOLD {identity} {revision}")
+                            if not held.startswith("proxy:uncertain:"):
+                                self.cancel.set()
+                        except Exception:
+                            self.cancel.set()  # Stop this call when the gate cannot be confirmed.
                     return {"status": "rejected", "reason": "delivery unconfirmed"}
                 self.proxy_busy = False
                 return {"status": "accepted", "state": "speech-requested"}

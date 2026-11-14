@@ -2345,7 +2345,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 timer.join(timeout=2)
             server.close()
 
-    def exercise_private_proxy(self, driver, console, call, peer, engine, commands, port):
+    def exercise_private_proxy(self, driver, console, call, peer, engine, commands, port, private_requests, first_started, release_first):
         """Public UI and same call, with a scripted Responses peer, never a paid model."""
         from websockets.sync.client import connect
         from check_foolproof_ui import save_capture_exclusive
@@ -2403,31 +2403,33 @@ class IncomingAcceptanceTests(unittest.TestCase):
         screenshot("private-cancelled.png")
         fill(private)
         driver.click("#private-proxy-send")
-        lab.wait_for(lambda: state("sent") and any(c.get("item", {}).get("type") == "message" for c in commands),
-                     5, "private backend message missing")
-        revision = console.status()["private_proxy"]["revision"]
-        message = next(c for c in commands if c.get("item", {}).get("type") == "message")
-        payload = json.loads(message["item"]["content"][0]["text"])
-        self.assertEqual(payload, {"kind": "private_proxy", "revision": revision, "instruction": private})
+        lab.wait_for(lambda: state("sent") and first_started.is_set(), 5, "private interpretation missing")
+        old_revision = console.status()["private_proxy"]["revision"]
+        self.assertEqual(private_requests[0]["model"], "chosen-backend")  # captured at call creation
+        payload = json.loads(private_requests[0]["input"][0]["content"])
+        self.assertEqual((payload["revision"], payload["instruction"]), (old_revision, private))
+        self.assertFalse(any(c.get("item", {}).get("type") == "message" for c in commands))
         self.assertIs(console.call, call)
         self.assertNotIn(private, json.dumps(console.status(), ensure_ascii=False))
         self.assertNotIn(private, json.dumps(peer.ai.transcript_snapshot(), ensure_ascii=False))
         self.assertEqual(console.status()["fields"], original_fields)
-        def emit(event): engine.emit(event)
-        def response(delegation, event): emit({"type": "response.event", "delegation_id": delegation, "event": event})
-        def decision(delegation, response_id, tool_id, proposal):
-            emit({"type": "session.delegation.created", "delegation": {"id": delegation, "target": "responses"}})
-            response(delegation, {"type": "response.created", "response": {"id": response_id}})
-            response(delegation, {"type": "response.output_item.done", "item": {"type": "function_call",
-                     "call_id": tool_id, "name": "apply_private_proxy", "arguments": json.dumps(proposal, ensure_ascii=False)}})
-            response(delegation, {"type": "response.completed", "response": {"id": response_id, "output": []}})
-        decision("private-delegation", "private-response", "private-tool",
-                 {"revision": revision, "action": "say", "speech": "明日17時までにお返事いたします。"})
+        # Cancel A while its independent response is still pending, then send B
+        # on the same call. The late A result must not enter Live.
+        driver.click("#private-proxy-cancel")
+        lab.wait_for(lambda: state("cancelled"), 5, "in-flight private cancellation missing")
+        self.assertFalse(console.status()["private_proxy"]["uncertain"])
+        fill("明日17時までに返事")
+        driver.click("#private-proxy-send")
         lab.wait_for(lambda: state("requested") and "発話を要求" in driver.text("#private-proxy-status") and
                      any(c.get("event_id", "").startswith("proxy_") for c in commands),
                      5, "private proposal not applied")
         utterances = [c["content"] for c in commands if c.get("event_id", "").startswith("proxy_")]
         self.assertEqual(utterances, ["明日17時までにお返事いたします。"])
+        release_first.set()
+        lab.wait_for(lambda: console.proxy_slots._value == 4, 5, "late interpretation did not finish")
+        self.assertEqual([c["content"] for c in commands if c.get("event_id", "").startswith("proxy_")], utterances)
+        self.assertFalse(any(c.get("item", {}).get("type") == "message" for c in commands))
+        self.assertNotIn("余分な本文", json.dumps(commands, ensure_ascii=False))
         self.assertNotIn("私的事情", json.dumps(utterances, ensure_ascii=False))
         resumed_frames = console.local_caller.received_frames
         lab.wait_for(lambda: console.local_caller.received_frames > resumed_frames, 3,
@@ -2435,11 +2437,6 @@ class IncomingAcceptanceTests(unittest.TestCase):
         screenshot("private-requested.png")
         driver.click("#private-proxy-hold")
         lab.wait_for(lambda: state("uncertain"), 5, "sent instruction not marked uncertain")
-        decision("private-late", "private-late-response", "private-late-tool",
-                 {"revision": revision, "action": "say", "speech": "古い内容"})
-        lab.wait_for(lambda: any(c.get("item", {}).get("call_id") == "private-late-tool" for c in commands),
-                     5, "stale private proposal had no receipt")
-        self.assertEqual([c["content"] for c in commands if c.get("event_id", "").startswith("proxy_")], utterances)
         fill("訂正：翌日の正午までに返事")
         driver.click("#private-proxy-stage")
         lab.wait_for(lambda: state("pending"), 5, "private correction not staged")
@@ -2506,6 +2503,22 @@ class IncomingAcceptanceTests(unittest.TestCase):
         caller = None if via_ui else RegisteredCaller() if technology == "PJSIP" else AudioCaller()
         live_server = app.LoopbackLiveServer("prompt") if live else None
         attempts, startups, startup_timers = [], [], []
+        private_requests, private_lock = [], threading.Lock()
+        first_started, release_first = threading.Event(), threading.Event()
+        def private_response_create(request):
+            with private_lock:
+                private_requests.append(request)
+                number = len(private_requests)
+            payload = json.loads(request["input"][0]["content"])
+            if number == 1:
+                first_started.set()
+                if not release_first.wait(10):
+                    raise TimeoutError("private fixture")
+            proposal = {"revision": payload["revision"], "action": "say",
+                        "speech": "古い内容" if number == 1 else "明日17時までにお返事いたします。"}
+            return {"status": "completed", "output": [
+                {"type": "message", "content": "余分な本文"},
+                {"type": "function_call", "name": "apply_private_proxy", "arguments": json.dumps(proposal, ensure_ascii=False)}]}
         unrelated = "browser-unrelated-" + uuid.uuid4().hex
         if live:
             send = live_server.engine.send
@@ -2528,6 +2541,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 time.sleep(1.5)
             ai = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{live_server.port}/v1/live/sessions")
             ai.transport = BoundedWebSocketTransport(ai.transport)
+            ai.private_response_create = private_response_create
             return ai
         manager, opened, exercised, summary = None, False, False, {}
         port = lab.reserve_port(socket.SOCK_STREAM)
@@ -2864,6 +2878,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     prior_kind = console.connector_kind
                     try:
                         console.connector_kind = "authorized-live-request"
+                        # Neither a later setting nor the mutable factory hook
+                        # changes the capability captured for this call.
+                        peer.ai.private_response_create = None
                         self.assertTrue(console.status()["private_proxy"]["available"])
                     finally:
                         console.connector_kind = prior_kind
@@ -2898,7 +2915,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         self.assertGreater(min(match_waveform(struct.unpack("<" + "h" * (len(pcm)//2), pcm), caller_frames())), 0.97)
                 # Exercise the private hold after the existing playback oracle;
                 # holding deliberately gates that very same output route.
-                private_screenshot = self.exercise_private_proxy(driver, console, call, peer, engine, commands, port) if live and via_ui else None
+                private_screenshot = self.exercise_private_proxy(driver, console, call, peer, engine, commands, port,
+                                                                 private_requests, first_started, release_first) if live and via_ui else None
                 driver.click("#synthetic")
                 lab.wait_for(lambda: "準備済み" in driver.text("#audio-status"), 10, "incoming Worklet not ready")
                 if via_ui:
@@ -3409,6 +3427,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                               "name", 2, "春野で合っています"))
             self.assertLess(receipt["start"], receipt["end"])
         finally:
+            release_first.set()
             if manager: manager.close()
             if caller and not via_ui: caller.close()
             for timer in startup_timers: timer.join(timeout=2)

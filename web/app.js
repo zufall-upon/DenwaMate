@@ -301,7 +301,8 @@ function render(s) {
     sent: "Responsesへの送信を要求しました。意味判断・発話・相手の聴取は未確認です。",
     ready: "判断を受け取りました。発話の送出は未確認です。", requested: "伝える内容の発話を要求しました。実際の送出・聴取・相手の了承は未確認です。",
     holding: "発話を保留中です。すでに届いた音声は取り消せません。", clarify: "指示の意味を確認できません。書き直してください。",
-    cancelled: "未送信の指示を取消しました。発話は保留中です。", uncertain: "送信済みの処理は取消を確認できません。発話の保留を維持します。",
+    failed: "指示の意味判断を完了できませんでした。発話は保留中です。書き直して再試行できます。",
+    cancelled: "指示を取消しました。発話は保留中です。意味判断が始まっていた場合、その処理の取消は未確認です。", uncertain: "送信済みの処理は取消を確認できません。発話の保留を維持します。",
     frozen: "AI区間は停止しました。", unavailable: "実APIでは安全な音声制御が未完成のため利用できません。非課金試験のみ使用できます。"};
   $("private-proxy-status").textContent = (proxyStates[proxy?.state] || proxyStates.unavailable) + (proxy?.uncertain ? " 過去の送信の完了が不明なため、このAI区間では自動再開できません。" : "");
   const external = !!s.external_caller;

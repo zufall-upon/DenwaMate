@@ -41,16 +41,39 @@ class MemoryTransport:
 
 
 class LiveContractTests(unittest.TestCase):
-    def test_private_proxy_backend_tool_uses_revision_and_never_audits_arguments(self):
+    def test_private_proxy_application_response_is_separate_and_revision_bound(self):
+        from voice_ai import private_proxy_request, private_proxy_result
+        private = "理由は架空の私的事情なので言わないで"
+        request = private_proxy_request("gpt-6-luna", 7, private,
+            [{"speaker": "caller", "text": "いつ返事できますか", "received_after_gate": False},
+             {"speaker": "assistant", "text": "後で確認します", "received_after_gate": True}])
+        payload = json.loads(request["input"][0]["content"])
+        self.assertEqual(payload["instruction"], private)
+        self.assertEqual(payload["conversation"], [{"speaker": "caller", "text": "いつ返事できますか"}])
+        self.assertFalse(request["store"])
+        self.assertEqual(request["max_output_tokens"], 1024)
+        self.assertEqual(request["tools"][0]["name"], "apply_private_proxy")
+        proposal = {"revision": 7, "action": "say", "speech": "明日お返事します。"}
+        response = {"status": "completed", "output": [{"type": "message", "content": private},
+            {"type": "function_call", "name": "apply_private_proxy", "arguments": json.dumps(proposal)}]}
+        self.assertEqual(private_proxy_result(response, 7), proposal)
+        for bad in ({**response, "status": "incomplete"}, {**response, "output": response["output"] * 2},
+                    {**response, "output": [{"type": "message", "content": private}]},
+                    {**response, "output": [{"type": "function_call", "name": "apply_private_proxy",
+                                              "arguments": '{"revision":true,"action":"say","speech":"x"}'}]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                private_proxy_result(bad, 7)
+        with self.assertRaises(ValueError):
+            private_proxy_result(response, 8)
+
         t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}}])
         ai = OpenAILiveAdapter(t)
         ai.start(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", private_proxy_enabled=True)
         self.assertEqual(ai.receive().kind, "started")
         backend = t.sent[0]["session"]["delegation"]["responses"]
         self.assertEqual(backend["max_output_tokens"], 1024)
-        self.assertEqual(backend["tools"][1]["name"], "apply_private_proxy")
-        received = []
-        ai.private_proxy_proposal = lambda args: received.append(args.copy()) or {"status": "accepted", "state": "hold"}
+        self.assertEqual([tool["name"] for tool in backend["tools"]], ["record_reception_update"])
+        ai.private_proxy_proposal = Mock(side_effect=AssertionError("managed output must not reach private callback"))
         def emit(event):
             t.events.append(event)
             ai.receive()
@@ -58,20 +81,12 @@ class LiveContractTests(unittest.TestCase):
             emit({"type": "response.event", "delegation_id": "private-d", "event": event})
         emit({"type": "session.delegation.created", "delegation": {"id": "private-d", "target": "responses"}})
         response({"type": "response.created", "response": {"id": "private-r"}})
-        def call(call_id, args):
-            response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": call_id,
-                      "name": "apply_private_proxy", "arguments": json.dumps(args, ensure_ascii=False)}})
-        call("good", {"revision": 7, "action": "hold", "speech": ""})
-        call("bad", {"revision": True, "action": "say", "speech": "private-fixture"})
-        self.assertEqual(received, [{"revision": 7, "action": "hold", "speech": ""}])
+        response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "unexpected",
+                  "name": "apply_private_proxy", "arguments": json.dumps(proposal, ensure_ascii=False)}})
         outputs = [json.loads(e["item"]["output"]) for e in t.sent if e["type"] == "response.item.create"]
-        self.assertEqual(outputs, [{"status": "accepted", "state": "hold"},
-                                   {"status": "rejected", "reason": "invalid arguments"}])
-        self.assertNotIn("private-fixture", json.dumps(list(ai.reception_audit)))
-        ai.stop_audio()
-        call("late", {"revision": 7, "action": "say", "speech": "late-fixture"})
-        self.assertEqual(len(received), 1)
-        self.assertEqual(len([e for e in t.sent if e["type"] == "response.item.create"]), 2)
+        self.assertEqual(outputs, [{"status": "rejected", "reason": "unknown function"}])
+        ai.private_proxy_proposal.assert_not_called()
+        self.assertNotIn(private, json.dumps(t.sent, ensure_ascii=False))
 
         # The ordinary Responses session neither advertises nor accepts the
         # experimental tool merely because a later callback is installed.
@@ -90,6 +105,71 @@ class LiveContractTests(unittest.TestCase):
         ordinary.private_proxy_proposal.assert_not_called()
         output = json.loads(ordinary.transport.sent[-1]["item"]["output"])
         self.assertEqual(output, {"status": "rejected", "reason": "unknown function"})
+
+    def test_private_proxy_unconfirmed_dispatch_reholds_or_stops_call(self):
+        from types import SimpleNamespace
+        import incoming_trial as trial
+        for failure, hold_reply in ((TypeError("local transport"), "proxy:uncertain:8"),
+                                    (TimeoutError("release reply"), "error:frozen")):
+            with self.subTest(failure=type(failure).__name__):
+                adapter = OpenAILiveAdapter(MemoryTransport([]))
+                adapter.state = "active"
+                peer = SimpleNamespace(ai=adapter, active=True)
+                console = trial.IncomingConsole.__new__(trial.IncomingConsole)
+                console.lock = threading.RLock()
+                console.cancel = threading.Event()
+                console.call_record_id = "12345678-1234-1234-1234-123456789abc"
+                console.generation = 3
+                console.reception_audit_enabled = False
+                console.endpoint = {"owner": "ai"}
+                console.state = "mock-ai"
+                console.proxy_busy = True
+                console.call = {"ai": peer, "control_port": 1}
+                commands = []
+                def control(_port, command):
+                    verb = command.split()[0]
+                    commands.append(verb)
+                    if verb == "RINIT": return "reception:ready"
+                    if verb == "RPROXYAPPLY": return "proxy:ready"
+                    if verb == "RPROXYDISPATCH": return "proxy:dispatching"
+                    if verb == "RPROXYRELEASE": raise failure
+                    if verb == "RPROXYHOLD": return hold_reply
+                    raise AssertionError(verb)
+                with patch.object(trial.lab, "send_control", side_effect=control):
+                    console.setup_reception(peer, 1)
+                    adapter.send = Mock(side_effect=failure if isinstance(failure, TypeError) else None)
+                    result = adapter.private_proxy_proposal({"revision": 7, "action": "say", "speech": "fixture"})
+                self.assertEqual(result, {"status": "rejected", "reason": "delivery unconfirmed"})
+                self.assertIn("RPROXYHOLD", commands)
+                self.assertEqual(console.cancel.is_set(), hold_reply != "proxy:uncertain:8")
+
+    def test_private_proxy_capability_is_not_enabled_by_paid_connector_label(self):
+        import incoming_trial as trial
+        with patch.object(trial.app.Console, "__init__", return_value=None):
+            paid = trial.IncomingConsole(Path('.'), adapter_factory=lambda: None, connector_kind="authorized-live-request",
+                                         backend_model="gpt-6-luna", history_store=object())
+            fixture = trial.IncomingConsole(Path('.'), adapter_factory=lambda: None, connector_kind="injected-test",
+                                            backend_model="gpt-6-luna", history_store=object())
+        self.assertFalse(paid._private_proxy_enabled)
+        self.assertTrue(fixture._private_proxy_enabled)
+
+    def test_private_proxy_interpretation_failure_is_not_a_live_message(self):
+        import incoming_trial as trial
+        console = trial.IncomingConsole.__new__(trial.IncomingConsole)
+        console.lock = threading.RLock()
+        console.proxy_slots = threading.BoundedSemaphore(4)
+        self.assertTrue(console.proxy_slots.acquire(blocking=False))
+        console.reception_identity = "call 1 segment"
+        console.call = {"control_port": 1}
+        adapter = OpenAILiveAdapter(MemoryTransport([]))
+        adapter._private_response_create = Mock(side_effect=RuntimeError("private fixture"))
+        with patch.object(trial.lab, "send_control", return_value="proxy:failed") as control:
+            console._private_proxy_interpret(adapter, console.call, console.reception_identity, 5,
+                                             {"input": "private fixture"})
+        control.assert_called_once_with(1, "RPROXYFAIL call 1 segment 5")
+        self.assertEqual(adapter.transport.sent, [])
+        self.assertTrue(console.proxy_slots.acquire(blocking=False))
+        console.proxy_slots.release()
 
     def test_live_greeting_starts_once_and_silent_input_is_not_gated(self):
         from voice_ai import LIVE_GREETING
