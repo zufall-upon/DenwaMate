@@ -82,6 +82,8 @@ python3 _dev/DenwaMate/tools/check_documents.py
 
 ## ローカルPoCを再現する
 
+両OS向けの配布設計、対象版、プライバシー確認による現在のビルド保留と未検証範囲は[配布基盤](docs/distribution.md)を参照。
+
 本人がWindows/WSL2で試すための準備、過去費用観測の引継ぎ手順と、まだ実行できない実電話・実AIの境界は[Windows試験の手引き](docs/windows-poc.md)を参照。引継ぎは有料開始の許可ではなく、製品インストーラーや実機合格でもない。
 
 Ubuntu 26.04 amd64では、未導入なら私有領域に依存物を展開し、`/home/user`から検査する。既存の私有runtimeは再利用する。詳細・停止方法・制約・実測は[ローカルPoC](docs/poc-local.md)。
