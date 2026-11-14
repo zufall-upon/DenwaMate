@@ -1,0 +1,41 @@
+{
+  "synthetic": true,
+  "language": "ja",
+  "sample_rate": 8000,
+  "channels": 1,
+  "encoding": "PCM16LE",
+  "tts": "eSpeak NG text-to-speech: 1.52.0  Data at: /usr/lib/x86_64-linux-gnu/espeak-ng-data",
+  "tts_args": [
+    "-v",
+    "ja",
+    "-s",
+    "275"
+  ],
+  "ffmpeg": "ffmpeg version 8.0.1-3ubuntu2 Copyright (c) 2000-2025 the FFmpeg developers",
+  "clips": {
+    "caller": {
+      "file": "caller.wav",
+      "text": "架空の青木です。見積もりの相談です。名前は春野に訂正します。番号は控えます。",
+      "reading": "かくうの あおきです。みつもりの そうだんです。なまえは はるのに ていせいします。ばんごうは ひかえます。",
+      "frames": 31520,
+      "duration_seconds": 3.94,
+      "sha256": "95b5c0a5dac961ccd4425b4dff51a4ea1e151a735acaaab820841264fdb01872"
+    },
+    "prompt": {
+      "file": "prompt.wav",
+      "text": "お名前とご用件を教えてください。折り返しの番号は任意です。",
+      "reading": "おなまえと ごようけんを おしえてください。おりかえしの ばんごうは にんいです。",
+      "frames": 21600,
+      "duration_seconds": 2.7,
+      "sha256": "0e179d6f3f1a640ef6d33802a81f82a0248e09b4806318f66d63a29eafdb2e78"
+    },
+    "operator": {
+      "file": "operator.wav",
+      "text": "お電話かわりました。春野さまですね。ご用件をうかがいます。",
+      "reading": "おでんわ かわりました。はるのさまですね。ごようけんを うかがいます。",
+      "frames": 20800,
+      "duration_seconds": 2.6,
+      "sha256": "ce04475c3f5c04dd3649f3363800895a19c5b713c0293b900811f212526de90d"
+    }
+  }
+}

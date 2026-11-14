@@ -1,0 +1,1858 @@
+#!/usr/bin/env python3
+"""Local GPT-Live contract checks; never contacts OpenAI or reads a key."""
+import sys
+sys.dont_write_bytecode = True
+import base64
+import io
+import json
+import logging
+import os
+from pathlib import Path
+import socket
+import ssl
+import struct
+import subprocess
+import tempfile
+import threading
+import unittest
+from unittest.mock import Mock, patch
+from websockets.sync.server import serve
+from websockets.exceptions import InvalidStatus
+from websockets.http11 import Response
+from voice_ai import OpenAILiveAdapter, MockVoiceAI, encode_ulaw, decode_ulaw
+
+
+class MemoryTransport:
+    def __init__(self, events):
+        self.events = list(events)
+        self.sent = []
+        self.closed = False
+
+    def send(self, message):
+        self.sent.append(json.loads(message))
+
+    def recv(self, timeout):
+        if not self.events:
+            raise TimeoutError("no session.closed")
+        return json.dumps(self.events.pop(0))
+
+    def close(self):
+        self.closed = True
+
+
+class LiveContractTests(unittest.TestCase):
+    def test_live_greeting_starts_once_and_silent_input_is_not_gated(self):
+        from voice_ai import LIVE_GREETING
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}},
+                             {"type": "session.commentary.appended", "client_event_id": "ignored"},
+                             {"type": "session.output_audio.delta", "delta": base64.b64encode(b'\x80\x00').decode()},
+                             {"type": "session.output_audio.delta", "delta": base64.b64encode(bytes([0xff]) * 65000).decode()},
+                             {"type": "session.started", "session": {"id": "duplicate"}}])
+        ai = OpenAILiveAdapter(t)
+        ai.enable_short_output_capture()
+        ai.start(model="gpt-live-1", voice="harema", backend_model="fixture", live_greeting=True)
+        session = t.sent[0]["session"]
+        self.assertEqual(session["input"], [{"type": "message", "role": "developer",
+                                             "content": [{"type": "input_text", "text": LIVE_GREETING}]}])
+        self.assertNotIn("固定挨拶", session["instructions"])
+        self.assertFalse(ai.append_audio(bytes(320)))
+        self.assertEqual([e["type"] for e in t.sent], ["session.start"])
+        self.assertEqual(ai.receive().kind, "started")
+        commentary = t.sent[1]
+        self.assertEqual((commentary["type"], commentary["content"], commentary["delegation_id"]),
+                         ("session.commentary.append", LIVE_GREETING, None))
+        self.assertTrue(commentary["event_id"])
+        self.assertTrue(ai.append_audio(bytes(320)))
+        self.assertEqual(base64.b64decode(t.sent[-1]["audio"]), bytes([0xff]) * 160)
+        self.assertNotEqual(ai.receive().kind, "audio")  # acknowledgement is not playback
+        self.assertEqual(ai.receive().audio, struct.pack("<hh", 32124, -32124))
+        self.assertEqual(ai.short_output_capture(), (b'\x80\x00', struct.pack("<hh", 32124, -32124)))
+        ai.receive()
+        self.assertEqual(tuple(map(len, ai.short_output_capture())), (64000, 128000))
+        with self.assertRaisesRegex(RuntimeError, "unexpected session.started"):
+            ai.receive()
+        self.assertEqual(sum(e["type"] == "session.commentary.append" for e in t.sent), 1)
+        other = OpenAILiveAdapter(MemoryTransport([{"type": "session.started", "session": {"id": "other"}}]))
+        other.start(live_greeting=True); other.receive()
+        self.assertNotEqual(commentary["event_id"], other.transport.sent[1]["event_id"])
+        ai.stop_audio()
+        self.assertFalse(ai.append_audio(bytes(320)))
+        # ITU G.711 reference code words, independent of our encoder.
+        self.assertEqual(struct.unpack("<hhhh", decode_ulaw(bytes([0xff, 0x7f, 0x80, 0x00]))),
+                         (0, 0, 32124, -32124))
+
+    def test_delegation_policy_is_responses_only_and_keeps_backend_guards(self):
+        from voice_ai import RECEPTION_INSTRUCTIONS
+        client = OpenAILiveAdapter(MemoryTransport([]))
+        client.start()
+        client_session = client.transport.sent[0]["session"]
+        conversation = ("落ち着いて自然に応対し、相手が話しているときや割り込んだときは遮らず聞き役に戻る。"
+                        "質問は原則一度に一つ、不明な部分だけ聞き返す。")
+        self.assertEqual(client_session["instructions"], "日本語で短く電話受付をする。" + conversation + RECEPTION_INSTRUCTIONS)
+        self.assertEqual(client_session["delegation"], {"type": "client"})
+        ai = OpenAILiveAdapter(MemoryTransport([]))
+        ai.start(backend_model="backend-fixture")
+        session = ai.transport.sent[0]["session"]
+        self.assertIn(conversation + RECEPTION_INSTRUCTIONS, session["instructions"])
+        for text in ("Backend tools:", "Generate <|SpawnThinking|> when:", "Do not generate <|SpawnThinking|> when:",
+                     "まとまった新情報、訂正、明示確認または辞退", "挨拶、単なる相槌、AIの復唱、不足項目を尋ねるだけ",
+                     "結果を得る前に受付完了を断言しない"):
+            self.assertIn(text, session["instructions"])
+        backend = session["delegation"]["responses"]
+        tool = backend["tools"][0]
+        self.assertIn("question", tool["parameters"]["required"])
+        self.assertIn("AI確認質問", tool["parameters"]["properties"]["question"]["description"])
+        self.assertNotIn(conversation, backend["instructions"])
+        self.assertEqual(backend["max_output_tokens"], 1024)
+        for text in ("発信者の実際の根拠", "根拠なしでは提案しない", "返却されたrevisionと状態", "結果前に受付完了を断言しない"):
+            self.assertIn(text, backend["instructions"])
+        self.assertEqual((backend["tool_choice"], backend["parallel_tool_calls"]), ("auto", False))
+        self.assertEqual([event["type"] for event in ai.transport.sent], ["session.start"])
+
+        # The actual paid mode uses Live's greeting, not the fixed-WAV mode.
+        live = OpenAILiveAdapter(MemoryTransport([]))
+        live.start(backend_model="gpt-6-luna", live_greeting=True)
+        paid = live.transport.sent[0]["session"]
+        for instructions in (paid["instructions"], paid["delegation"]["responses"]["instructions"]):
+            self.assertIn("同じ質問の反復は避ける", instructions)
+            self.assertIn("確認できなければ未確認のまま", instructions)
+            self.assertIn("実際の発信番号が渡されていない場合", instructions)
+        self.assertEqual(paid["delegation"]["responses"]["max_output_tokens"], 1024)
+        self.assertIn("input", paid)
+
+    def test_responses_async_validation_failure_after_started_is_not_success(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}},
+                             {"type": "error", "error": {"code": "responses_validation_failed"}}])
+        ai = OpenAILiveAdapter(t)
+        ai.start(backend_model="gpt-6-luna")
+        self.assertEqual(ai.receive().kind, "started")
+        with self.assertRaisesRegex(RuntimeError, "responses_validation_failed"):
+            ai.receive()
+        # The actual media consumer must gate the route, not just surface the
+        # error from a direct adapter call after session.started.
+        import time
+        from poc_server import LiveMediaPeer
+        transport = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}},
+                                     {"type": "error", "error": {"code": "responses_validation_failed"}}])
+        peer = LiveMediaPeer(transport_factory=lambda: transport, backend_model="gpt-6-luna")
+        try:
+            deadline = time.monotonic() + 3
+            while peer.active and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(peer.active)
+            self.assertFalse(peer.ai.audio_enabled)
+            self.assertIn('responses_validation_failed', peer.route_error)
+            self.assertEqual(peer.first_route_fault['live_receive']['branch'], 'server_error')
+            self.assertEqual(peer.first_route_fault['live_receive']['server_code'], 'responses_validation_failed')
+            self.assertEqual(peer.first_route_fault['live_receive']['state'], 'active')
+        finally:
+            peer.close()
+
+    def test_receive_fault_branches_are_safe_and_unknown_callback_stays_unknown(self):
+        import media_diagnostics as md
+        private = 'synthetic-private-provider-payload'
+        started = {"type": "session.started", "session": {"id": "fixture"}}
+        cases = [
+            ('known-server', {'type': 'error', 'error': {'code': 'responses_validation_failed', 'message': private}},
+             'server_error', 'responses_validation_failed', 'active'),
+            ('unknown-server', {'type': 'error', 'error': {'code': private, 'message': private}},
+             'server_error', 'other', 'active'),
+            ('non-string-code', {'type': 'error', 'error': {'code': [private]}},
+             'server_error', 'other', 'active'),
+            ('missing-code', {'type': 'error', 'error': {'message': private}},
+             'server_error', 'missing', 'active'),
+            ('null-code', {'type': 'error', 'error': {'code': None}},
+             'server_error', 'missing', 'active'),
+            ('legacy-label-not-a-code', {'type': 'error', 'error': {'code': 'unknown'}},
+             'server_error', 'other', 'active'),
+            ('documented-continuation', {'type': 'error', 'error': {'code': 'function_call_outputs_required'}},
+             'server_error', 'function_call_outputs_required', 'active'),
+            ('duplicate-started', started, 'unexpected_session_started', 'not_applicable', 'active'),
+            ('callback', {'type': 'session.input_transcript.delta', 'delta': 'fixture', 'start_ms': 0, 'end_ms': 1},
+             'unknown', 'not_applicable', 'active'),
+            ('early-audio', {'type': 'session.output_audio.delta', 'delta': ''},
+             'audio_before_started', 'not_applicable', 'starting'),
+            ('early-delegation', {'type': 'session.delegation.created'},
+             'delegation_before_started', 'not_applicable', 'starting'),
+            ('early-response', {'type': 'response.event'}, 'response_before_started', 'not_applicable', 'starting'),
+            ('unknown-startup-event', {'type': private}, 'unexpected_startup_event', 'not_applicable', 'starting'),
+        ]
+        for name, event, branch, code, state in cases:
+            with self.subTest(case=name):
+                t = MemoryTransport(([started] if state == 'active' else []) + [event])
+                ai = OpenAILiveAdapter(t); ai.start(backend_model='fixture')
+                if state == 'active': ai.receive()
+                if name == 'callback':
+                    def fail(_seq, _text): raise RuntimeError(private)
+                    ai.reception_fragment = fail
+                with self.assertRaises(RuntimeError) as caught: ai.receive()
+                error = caught.exception
+                self.assertIs(type(error), RuntimeError)
+                detail = error._denwamate_receive_diagnostic
+                expected = {'branch': branch, 'server_code': code,
+                    'client_command': 'unknown' if branch == 'server_error' else 'not_applicable', 'state': state,
+                    'delegation_mode': 'responses', 'audio_enabled': state == 'active',
+                    'audio_gated': False, 'pending_count': 0}
+                if branch == 'server_error': expected['client_reference'] = 'missing'
+                self.assertEqual(detail, expected)
+                fault = md.fault('live-peer', 'live-receive', error)
+                self.assertEqual(fault['error_class'], 'RuntimeError')
+                self.assertEqual(fault['live_receive'], detail)
+                self.assertNotIn(private, json.dumps(fault))
+                if name != 'callback': self.assertNotIn(private, str(error))
+
+        # A RuntimeError from a receive callback has the same native type, but
+        # is not a provider rejection and its text must not reach peer status.
+        import time
+        from poc_server import LiveMediaPeer
+        t = MemoryTransport([started])
+        peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='fixture')
+        try:
+            def fail(_seq, _text): raise RuntimeError(private)
+            peer.ai.reception_fragment = fail
+            t.events.append({'type': 'session.input_transcript.delta', 'delta': 'fixture',
+                             'start_ms': 0, 'end_ms': 1})
+            deadline = time.monotonic() + 3
+            while peer.active and time.monotonic() < deadline: time.sleep(.01)
+            self.assertFalse(peer.active)
+            self.assertFalse(peer.ai.audio_enabled)
+            self.assertEqual(peer.first_route_fault['live_receive']['branch'], 'unknown')
+            self.assertEqual(peer.first_route_fault['live_receive']['server_code'], 'not_applicable')
+            self.assertNotIn(private, peer.route_error)
+            self.assertNotIn(private, json.dumps(peer.first_route_fault))
+        finally:
+            peer.close()
+
+    def test_live_error_client_event_correlation_is_bounded_and_connection_local(self):
+        import media_diagnostics as md
+        from voice_ai import SentLiveCommands
+        private = 'synthetic-private-id-and-body'
+        started = {'type': 'session.started', 'session': {'id': 'fixture'}}
+        t = MemoryTransport([started]); ai = OpenAILiveAdapter(t)
+        ai.start(backend_model='fixture'); self.assertEqual(ai.receive().kind, 'started')
+        # Exercise the same send paths as the adapter and incoming runner. New
+        # IDs on previously uncorrelatable audio/continuation are optional Live
+        # protocol fields; they don't change the command payloads or contents.
+        self.assertTrue(ai.append_audio(bytes(320)))
+        ai.append_instructions('fixture', private)
+        ai.send({'type': 'session.commentary.append', 'event_id': 'fixture-commentary',
+                 'delegation_id': None, 'content': 'fixture'})
+        ai.send({'type': 'response.item.create', 'item': {'type': 'function_call_output',
+                'call_id': 'fixture', 'output': '{}'}})
+        ai.send({'type': 'response.create'})
+        ai.send({'type': 'session.close'})
+        sent = {event['type']: event['event_id'] for event in t.sent}
+        self.assertEqual(set(sent), md.LIVE_CLIENT_COMMANDS)
+        self.assertEqual(len(set(sent.values())), len(sent))
+
+        def receive_error(error, **extra):
+            t.events.append({'type': 'error', 'event_id': private, 'error': error, **extra})
+            with self.assertRaises(RuntimeError) as caught: ai.receive()
+            observation = caught.exception._denwamate_receive_diagnostic
+            self.assertNotIn(private, json.dumps(md.fault('live-peer', 'live-receive', caught.exception)))
+            self.assertNotIn(private, str(caught.exception))
+            return observation
+
+        for kind, event_id in sent.items():
+            with self.subTest(command=kind):
+                observation = receive_error({'code': 'unknown_parameter', 'message': private,
+                                             'param': private, 'client_event_id': event_id})
+                self.assertEqual((observation['server_code'], observation['client_command']),
+                                 ('unknown_parameter', kind))
+                self.assertEqual(observation['client_reference'], 'matched')
+                self.assertEqual((ai.state, ai.audio_enabled), ('active', True))
+        for detail, extra, reference in [({'code': 'immutable_field_update'}, {}, 'missing'),
+                              ({'code': None, 'client_event_id': []}, {}, 'invalid'),
+                              ({'code': private, 'client_event_id': 'not-sent'}, {}, 'untracked'),
+                              ({'code': private}, {'client_event_id': sent['session.start']}, 'missing'),
+                              ({'code': private, 'client_event_id': sent['session.start']},
+                               {'client_event_id': private}, 'conflicting')]:
+            with self.subTest(detail=detail, extra=extra):
+                observation = receive_error(detail, **extra)
+                self.assertEqual((observation['client_command'], observation['client_reference']), ('unknown', reference))
+
+        # Another connection has not sent this generated ID. Duplicate caller
+        # IDs, failed sends, saturation, and evicted audio are never guessed.
+        other = OpenAILiveAdapter(MemoryTransport([]))
+        self.assertEqual(other._sent_commands.command(sent['session.input_audio.append']), 'unknown')
+        ai.append_instructions('fixture', private)
+        duplicate = receive_error({'client_event_id': private})
+        self.assertEqual((duplicate['client_command'], duplicate['client_reference']), ('unknown', 'ambiguous'))
+        failed = []
+        def fail_send(message):
+            failed.append(json.loads(message)['event_id'])
+            raise OSError('synthetic write failure')
+        with patch.object(t, 'send', side_effect=fail_send):
+            with self.assertRaises(OSError): ai.send({'type': 'response.create'})
+        failed_observation = receive_error({'client_event_id': failed[0]})
+        self.assertEqual((failed_observation['client_command'], failed_observation['client_reference']),
+                         ('unknown', 'ambiguous'))
+        index = SentLiveCommands()
+        index.CONTROL_LIMIT = 2; index.AUDIO_LIMIT = 2
+        index.record('one', 'session.start'); index.record('two', 'response.create')
+        index.record('three', 'session.close')
+        self.assertEqual(index.command('three'), 'unknown')
+        index.record('one', 'session.close')
+        self.assertEqual(index.command('one'), 'unknown')
+        token = index.record('two', 'response.create'); index.failed(token)
+        self.assertEqual(index.command('two'), 'unknown')
+        auto = [SentLiveCommands.GENERATED_PREFIX + str(n) for n in range(3)]
+        for event_id in auto:
+            index.record(event_id, 'session.input_audio.append', generated=True)
+        self.assertEqual(index.command(auto[0]), 'unknown')
+        self.assertEqual(index.correlate(auto[0]), ('unknown', 'untracked'))
+        self.assertEqual(index.command(auto[-1]), 'session.input_audio.append')
+        index.record(auto[-1], 'session.close')
+        self.assertEqual(index.command(auto[-1]), 'unknown')
+        controls = SentLiveCommands(); controls.AUDIO_LIMIT = 2
+        control_id = SentLiveCommands.GENERATED_PREFIX + 'control'
+        controls.record(control_id, 'response.create', generated=True)
+        for event_id in auto:
+            controls.record(event_id, 'session.input_audio.append', generated=True)
+        self.assertEqual(controls.command(control_id), 'response.create')
+        self.assertNotIn(private.encode(), repr((ai._sent_commands._control,
+                                                  ai._sent_commands._audio)).encode())
+
+        # Historic v1 diagnostics remain readable; no missing information is
+        # retroactively assigned a code or command.
+        old = {'branch': 'server_error', 'server_code': 'unknown', 'state': 'active',
+               'delegation_mode': 'responses', 'audio_enabled': True, 'audio_gated': False,
+               'pending_count': 0}
+        self.assertTrue(md.valid_live_receive(old))
+        self.assertFalse(md.valid_live_receive({**old, 'client_command': private}))
+        self.assertFalse(md.valid_live_receive({**old, 'server_code': private}))
+        self.assertFalse(md.valid_live_receive({**old, 'client_command': 'not_applicable'}))
+        self.assertFalse(md.valid_live_receive({**old, 'client_command': 'unknown', 'client_reference': private}))
+        self.assertFalse(md.valid_live_receive({**old, 'client_command': 'unknown', 'client_reference': 'matched'}))
+        self.assertFalse(md.valid_live_receive({**old, 'branch': 'unknown',
+                                                'server_code': 'not_applicable',
+                                                'client_command': 'session.start'}))
+
+    def test_matched_continuation_captures_send_time_context_without_payloads(self):
+        import media_diagnostics as md
+        from voice_ai import SentLiveCommands
+        private = 'synthetic-private-provider-message-and-id'
+        started = {'type': 'session.started', 'session': {'id': 'fixture'}}
+        t = MemoryTransport([started]); ai = OpenAILiveAdapter(t)
+        ai.start(backend_model='fixture'); ai.receive()
+        ai.reception_proposal = lambda _d, call, _a: {'status': 'rejected' if call == 'a-call' else 'applied'}
+        def emit(event):
+            t.events.append(event); return ai.receive()
+        def response(delegation, event):
+            return emit({'type': 'response.event', 'delegation_id': delegation, 'event': event})
+        for delegation in ('a', 'b'):
+            emit({'type': 'session.delegation.created', 'delegation': {'id': delegation, 'target': 'responses'}})
+            response(delegation, {'type': 'response.created', 'response': {'id': delegation + '-response'}})
+        args = json.dumps({'field': 'name', 'operation': 'set', 'value': 'A', 'revision': 0, 'evidence': 'A'})
+        for delegation in ('a', 'b'):
+            response(delegation, {'type': 'response.output_item.done', 'item': {'type': 'function_call',
+                     'call_id': delegation + '-call', 'name': 'propose_reception_update', 'arguments': args}})
+            response(delegation, {'type': 'response.completed', 'response': {'id': delegation + '-response'}})
+        commands = [event for event in t.sent if event['type'] in ('response.item.create', 'response.create')]
+        self.assertEqual([event['type'] for event in commands],
+                         ['response.item.create', 'response.create', 'response.item.create', 'response.create'])
+        ids = [event['event_id'] for event in commands if event['type'] == 'response.create']
+        self.assertEqual(len(ids), 2)
+
+        def fault(event_id, **outer):
+            t.events.append({'type': 'error', 'event_id': private,
+                'error': {'code': private, 'message': private, 'client_event_id': event_id}, **outer})
+            with self.assertRaises(RuntimeError) as caught: ai.receive()
+            self.assertNotIn(private, str(caught.exception))
+            result = md.fault('live-peer', 'live-receive', caught.exception)
+            self.assertNotIn(private, json.dumps(result))
+            self.assertTrue(md.valid_live_receive(result['live_receive']))
+            return result['live_receive']
+
+        # By error time neither original response is active. The first ID
+        # still identifies its own earlier snapshot, not the current state.
+        first, second = fault(ids[0]), fault(ids[1])
+        self.assertEqual(first['continuation_context'], {'trigger': 'response_completed', 'calls': 'one',
+            'local_results': 'all_sent', 'result_classes': 'rejected', 'other_observed_responses': 'one',
+            'pending_outputs': 'none', 'prior_continuations': 'none'})
+        self.assertEqual(second['continuation_context'], {'trigger': 'response_completed', 'calls': 'one',
+            'local_results': 'all_sent', 'result_classes': 'applied', 'other_observed_responses': 'none',
+            'pending_outputs': 'none', 'prior_continuations': 'one'})
+        self.assertNotIn('continuation_context', fault('not-sent'))
+        self.assertNotIn('continuation_context', fault(ids[0], client_event_id=private))
+        for invalid in ({**first['continuation_context'], 'result_classes': private},
+                        {**first['continuation_context'], 'extra': private}, None):
+            self.assertFalse(md.valid_live_receive({**first, 'continuation_context': invalid}))
+        self.assertFalse(md.valid_live_receive({**first, 'client_command': 'session.start'}))
+        first['continuation_context']['result_classes'] = 'other'
+        self.assertEqual(fault(ids[0])['continuation_context']['result_classes'], 'rejected')
+
+        # A failed or duplicate write loses attribution, including its context;
+        # callers cannot mutate a snapshot after it has been recorded.
+        index = SentLiveCommands()
+        context = dict(second['continuation_context'])
+        token = index.record('fixture-id', 'response.create', continuation_context=context)
+        context['result_classes'] = 'other'
+        self.assertEqual(index.correlate_detail('fixture-id')[2]['result_classes'], 'applied')
+        index.failed(token)
+        self.assertEqual(index.correlate_detail('fixture-id'), ('unknown', 'ambiguous', None))
+        index.record('duplicate-id', 'response.create', continuation_context=context)
+        index.record('duplicate-id', 'response.create', continuation_context=context)
+        self.assertEqual(index.correlate_detail('duplicate-id'), ('unknown', 'ambiguous', None))
+
+        # A client-mode/direct command has no fabricated Responses snapshot.
+        client = OpenAILiveAdapter(MemoryTransport([started])); client.start(); client.receive()
+        client.send({'type': 'response.create'}, continuation_context=second['continuation_context'])
+        event_id = client.transport.sent[-1]['event_id']
+        client.transport.events.append({'type': 'error', 'error': {'client_event_id': event_id}})
+        with self.assertRaises(RuntimeError) as caught: client.receive()
+        self.assertNotIn('continuation_context', caught.exception._denwamate_receive_diagnostic)
+
+    def test_function_call_capacity_gates_before_unreturned_output_can_be_overtaken(self):
+        import time
+        import api_budget
+        from poc_server import LiveMediaPeer
+        started = {'type': 'session.started', 'session': {'id': 'fixture'}}
+        args = json.dumps({'field': 'name', 'operation': 'set', 'value': 'A', 'revision': 0, 'evidence': 'A'})
+        def events():
+            values = []
+            for delegation in ('a', 'b'):
+                values.extend([{'type': 'session.delegation.created', 'delegation': {'id': delegation, 'target': 'responses'}},
+                    {'type': 'response.event', 'delegation_id': delegation,
+                     'event': {'type': 'response.created', 'response': {'id': 'r' + delegation}}}])
+            for delegation in ('a', 'b'):
+                values.append({'type': 'response.event', 'delegation_id': delegation,
+                    'event': {'type': 'response.output_item.done', 'item': {'type': 'function_call',
+                        'call_id': 'call-' + delegation, 'name': 'propose_reception_update', 'arguments': args}}})
+            values.append({'type': 'response.event', 'delegation_id': 'a',
+                           'event': {'type': 'response.completed', 'response': {'id': 'ra'}}})
+            return values
+
+        # At 510 prior calls both outputs are locally sent before continuation.
+        t = MemoryTransport([started]); ai = OpenAILiveAdapter(t); ai.start(backend_model='fixture'); ai.receive()
+        ai.reception_proposal = lambda *_: {'status': 'applied'}
+        ai.tool_calls.update({f'older-{i}': ('past', 'past-response') for i in range(510)})
+        for event in events(): t.events.append(event); ai.receive()
+        self.assertEqual([x['type'] for x in t.sent if x['type'] in ('response.item.create', 'response.create')],
+                         ['response.item.create', 'response.item.create', 'response.create'])
+        self.assertTrue(ai.audio_enabled)
+
+        # At 511 prior calls the second valid call cannot be tracked. The
+        # public owner gates instead of leaving it unreturned and continuing.
+        t = MemoryTransport([started]); peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='fixture')
+        try:
+            peer.ai.reception_proposal = lambda *_: {'status': 'applied'}
+            peer.ai.tool_calls.update({f'older-{i}': ('past', 'past-response') for i in range(511)})
+            t.events.extend(events())
+            deadline = time.monotonic() + 3
+            while peer.active and time.monotonic() < deadline: time.sleep(.01)
+            self.assertFalse(peer.active)
+            self.assertFalse(peer.ai.audio_enabled)
+            self.assertEqual(peer.first_route_fault['live_receive']['branch'], 'backend_call_capacity')
+            self.assertEqual(sum(event['type'] == 'response.item.create' for event in t.sent), 1)
+            self.assertFalse(any(event['type'] == 'response.create' for event in t.sent))
+            self.assertTrue(api_budget._safe_result({'backend_usage': peer.ai.backend_usage})['responses_invalid_or_missing'])
+        finally:
+            peer.close()
+        self.assertFalse(any(event['type'] == 'response.create' for event in t.sent))
+
+    def test_untracked_function_call_gates_before_another_continuation(self):
+        import time
+        import api_budget
+        from poc_server import LiveMediaPeer
+        started = {'type': 'session.started', 'session': {'id': 'fixture'}}
+        args = json.dumps({'field': 'name', 'operation': 'set', 'value': 'A', 'revision': 0, 'evidence': 'A'})
+        def response(delegation, event):
+            return {'type': 'response.event', 'delegation_id': delegation, 'event': event}
+        def call(delegation, call_id):
+            return response(delegation, {'type': 'response.output_item.done', 'item': {'type': 'function_call',
+                'call_id': call_id, 'name': 'propose_reception_update', 'arguments': args}})
+        for case in ('missing_response', 'unknown_delegation', 'quarantined', 'missing_call_id'):
+            with self.subTest(case=case):
+                t = MemoryTransport([started]); peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='fixture')
+                calls = []
+                try:
+                    peer.ai.reception_proposal = lambda d, c, a: calls.append((d, c)) or {'status': 'applied'}
+                    events = [
+                        {'type': 'session.delegation.created', 'delegation': {'id': 'a', 'target': 'responses'}},
+                        response('a', {'type': 'response.created', 'response': {'id': 'ra'}}),
+                        call('a', 'call-a'),
+                    ]
+                    if case != 'unknown_delegation':
+                        events.append({'type': 'session.delegation.created',
+                                       'delegation': {'id': 'b', 'target': 'responses'}})
+                        if case != 'missing_response':
+                            events.append(response('b', {'type': 'response.created', 'response': {'id': 'rb'}}))
+                        if case == 'quarantined':
+                            events.append(response('b', {'type': 'response.created', 'response': {'id': 'overlap'}}))
+                    bad = call('b', '' if case == 'missing_call_id' else 'call-b')
+                    # A second late invalid call must not prevent draining
+                    # already observable usage and session.closed after gate.
+                    events.extend([bad, bad,
+                        response('a', {'type': 'response.completed', 'response': {'id': 'ra', 'usage': {'input_tokens': 7}}}),
+                        {'type': 'session.closed', 'usage': {'seconds': 16}}])
+                    t.events.extend(events)
+                    deadline = time.monotonic() + 3
+                    while peer.active and time.monotonic() < deadline: time.sleep(.01)
+                    self.assertFalse(peer.active)
+                    self.assertFalse(peer.ai.audio_enabled)
+                    self.assertEqual(peer.first_route_fault['live_receive']['branch'], 'backend_call_untracked')
+                    self.assertEqual(calls, [('a', 'call-a')])
+                    self.assertEqual(sum(event['type'] == 'response.item.create' for event in t.sent), 1)
+                    self.assertFalse(any(event['type'] == 'response.create' for event in t.sent))
+                finally:
+                    peer.close()
+                self.assertTrue(peer.ai.finalized)
+                self.assertEqual(peer.ai.usage_seconds, 16)
+                budget = api_budget._safe_result({'backend_usage': peer.ai.backend_usage,
+                                                  'finalization': peer.ai.state, 'usage_seconds': peer.ai.usage_seconds})
+                self.assertTrue(budget['responses_invalid_or_missing'])
+                self.assertEqual([item['input_tokens'] for item in budget['responses']], [7])
+                self.assertFalse(any(event['type'] == 'response.create' for event in t.sent))
+
+    def test_function_call_id_reuse_outside_original_response_gates_without_reapplication(self):
+        import time
+        import api_budget
+        from poc_server import LiveMediaPeer
+        args = json.dumps({'field': 'name', 'operation': 'set', 'value': 'A', 'revision': 0, 'evidence': 'A'})
+        def response(delegation, event):
+            return {'type': 'response.event', 'delegation_id': delegation, 'event': event}
+        def created(delegation, response_id):
+            return response(delegation, {'type': 'response.created', 'response': {'id': response_id}})
+        def completed(delegation, response_id, tokens):
+            return response(delegation, {'type': 'response.completed',
+                'response': {'id': response_id, 'usage': {'input_tokens': tokens}}})
+        def call(delegation, call_id):
+            return response(delegation, {'type': 'response.output_item.done', 'item': {'type': 'function_call',
+                'call_id': call_id, 'name': 'propose_reception_update', 'arguments': args}})
+        for same_delegation in (False, True):
+            with self.subTest(same_delegation=same_delegation):
+                t = MemoryTransport([{'type': 'session.started', 'session': {'id': 'fixture'}}])
+                peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='fixture')
+                applied = []
+                try:
+                    peer.ai.reception_proposal = lambda d, c, a: applied.append((d, c)) or {'status': 'applied'}
+                    events = []
+                    for delegation in ('a', 'b'):
+                        events.extend([{'type': 'session.delegation.created',
+                            'delegation': {'id': delegation, 'target': 'responses'}},
+                            created(delegation, 'r' + delegation)])
+                    # A repeat in the original Response is still harmless.
+                    events.extend([call('a', 'shared-call'), call('a', 'shared-call')])
+                    expected_applied = [('a', 'shared-call')]
+                    if same_delegation:
+                        events.extend([completed('a', 'ra', 7), created('a', 'ra-next'), call('b', 'other-call')])
+                        expected_applied.append(('b', 'other-call'))
+                    conflict = call('a' if same_delegation else 'b', 'shared-call')
+                    events.extend([conflict, conflict])
+                    if not same_delegation:
+                        events.append(completed('a', 'ra', 7))
+                    events.append(completed('b', 'rb', 11))
+                    if same_delegation:
+                        events.append(completed('a', 'ra-next', 13))
+                    events.append({'type': 'session.closed', 'usage': {'seconds': 16}})
+                    t.events.extend(events)
+                    deadline = time.monotonic() + 3
+                    while (peer.finalizer is None or peer.finalizer.is_alive()) and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertFalse(peer.active)
+                    self.assertFalse(peer.ai.audio_enabled)
+                    self.assertEqual(peer.first_route_fault['code'], 'live-receive')
+                    self.assertEqual(peer.first_route_fault['live_receive']['branch'], 'backend_call_untracked')
+                    self.assertEqual(applied, expected_applied)
+                    self.assertEqual(sum(event['type'] == 'response.item.create' for event in t.sent), len(expected_applied))
+                    # Only the old, already completed Response may have continued.
+                    self.assertEqual(sum(event['type'] == 'response.create' for event in t.sent), int(same_delegation))
+                    self.assertTrue(peer.ai.finalized)
+                    self.assertEqual((peer.ai.state, peer.ai.usage_seconds), ('closed', 16))
+                    self.assertEqual(t.events, [])
+                    safe = api_budget._safe_result({'backend_usage': peer.ai.backend_usage})
+                    self.assertTrue(safe['responses_invalid_or_missing'])
+                    self.assertEqual([item['input_tokens'] for item in safe['responses']],
+                                     [7, 11, 13] if same_delegation else [7, 11])
+                finally:
+                    peer.close()
+
+    def test_live_backend_terminal_failure_is_not_completion_or_zero_usage(self):
+        import api_budget
+        import media_diagnostics as md
+        from poc_server import LiveMediaPeer
+        import time
+        private = 'synthetic-private-response-and-message'
+        started = {'type': 'session.started', 'session': {'id': 'fixture'}}
+        for kind, response, reference, branch in (
+            ('response.failed', {'id': 'r', 'error': {'message': private}}, 'matched', 'backend_response_failed'),
+            ('response.incomplete', {'id': 'not-r'}, 'unmatched', 'backend_response_incomplete'),
+            ('error', None, 'missing', 'backend_error'),
+        ):
+            with self.subTest(kind=kind):
+                t = MemoryTransport([started]); ai = OpenAILiveAdapter(t)
+                ai.start(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna', live_greeting=True)
+                self.assertEqual(ai.receive().kind, 'started')
+                def emit(event):
+                    t.events.append(event)
+                    return ai.receive()
+                def nested(event):
+                    return emit({'type': 'response.event', 'delegation_id': 'd', 'event': event})
+                emit({'type': 'session.delegation.created', 'delegation': {'id': 'd', 'target': 'responses'}})
+                nested({'type': 'response.created', 'response': {'id': 'r'}})
+                # The original invalid arguments were not retained; this is a
+                # synthetic invalid result on the same recorded delivery path.
+                nested({'type': 'response.output_item.done', 'item': {'type': 'function_call',
+                    'call_id': 'c', 'name': 'propose_reception_update', 'arguments': '{'}})
+                self.assertEqual(ai.delegation_observation()['counts']['receipt_sent'], 1)
+                with self.assertRaises(RuntimeError) as caught:
+                    nested({'type': kind, 'response': response, 'message': private})
+                detail = caught.exception._denwamate_receive_diagnostic
+                self.assertEqual((detail['branch'], detail['response_reference']), (branch, reference))
+                self.assertTrue(md.valid_live_receive(detail))
+                self.assertFalse(md.valid_live_receive({**detail, 'response_reference': private}))
+                self.assertFalse(any(e['type'] == 'response.create' for e in t.sent))
+                self.assertEqual(ai.delegation_observation()['counts']['response_completed'], 0)
+                self.assertTrue(api_budget._safe_result({'backend_usage': ai.backend_usage})['responses_invalid_or_missing'])
+                self.assertNotIn(private, str(caught.exception))
+                self.assertNotIn(private, json.dumps(md.fault('live-peer', 'live-receive', caught.exception)))
+
+        # A pending proposal is retired by the owner's gate, not applied or
+        # continued after the failed backend response.
+        t = MemoryTransport([started]); ai = OpenAILiveAdapter(t)
+        ai.reception_proposal = Mock(return_value={'status': 'pending', 'reason': 'caller evidence pending'})
+        ai.start(backend_model='gpt-6-luna'); ai.receive()
+        def emit(event):
+            t.events.append(event)
+            return ai.receive()
+        def nested(event):
+            return emit({'type': 'response.event', 'delegation_id': 'd', 'event': event})
+        emit({'type': 'session.delegation.created', 'delegation': {'id': 'd', 'target': 'responses'}})
+        nested({'type': 'response.created', 'response': {'id': 'r'}})
+        args = {'field': 'name', 'operation': 'set', 'value': 'A', 'revision': 0, 'evidence': 'A'}
+        nested({'type': 'response.output_item.done', 'item': {'type': 'function_call',
+            'call_id': 'c', 'name': 'propose_reception_update', 'arguments': json.dumps(args)}})
+        with self.assertRaises(RuntimeError):
+            nested({'type': 'response.failed', 'response': {'id': 'r'}})
+        calls_before_gate = ai.reception_proposal.call_count
+        ai.stop_audio()
+        self.assertEqual(ai.reception_proposal.call_count, calls_before_gate)
+        output = [e for e in t.sent if e['type'] == 'response.item.create']
+        self.assertEqual(len(output), 1)
+        self.assertEqual(json.loads(output[0]['item']['output'])['reason'], 'AI segment retired')
+        self.assertFalse(any(e['type'] == 'response.create' for e in t.sent))
+
+        # The actual media owner gates on the classified error, not merely an
+        # exception observed by a direct caller of receive().
+        t = MemoryTransport([started]); peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='gpt-6-luna')
+        try:
+            t.events.append({'type': 'response.event', 'event': {'type': 'error', 'message': private}})
+            deadline = time.monotonic() + 3
+            while peer.active and time.monotonic() < deadline: time.sleep(.01)
+            self.assertFalse(peer.active)
+            self.assertFalse(peer.ai.audio_enabled)
+            self.assertEqual((peer.first_route_fault['live_receive']['branch'],
+                              peer.first_route_fault['live_receive']['response_reference']), ('backend_error', 'missing'))
+            self.assertNotIn(private, json.dumps(peer.first_route_fault))
+        finally:
+            peer.close()
+
+        # A backend failure must not make later valid usage or session.closed
+        # unreadable during the owner's finalization. Both completion paths use
+        # the same usage deduplication, including quarantined Responses.
+        for quarantined in (False, True):
+            with self.subTest(late_usage_quarantined=quarantined):
+                def response(delegation, kind, value):
+                    return {'type': 'response.event', 'delegation_id': delegation,
+                            'event': {'type': kind, 'response': value}}
+                events = [started, {'type': 'session.usage.updated', 'usage': {'seconds': 12}}]
+                for delegation in ('known', 'failed', 'failed-too', 'late'):
+                    events.extend([
+                        {'type': 'session.delegation.created',
+                         'delegation': {'id': delegation, 'target': 'responses'}},
+                        response(delegation, 'response.created', {'id': delegation + '-r'})])
+                events.append(response('known', 'response.completed',
+                                       {'id': 'known-r', 'usage': {'input_tokens': 7}}))
+                if quarantined:
+                    events.append(response('late', 'response.created', {'id': 'overlapping-r'}))
+                events.append(response('failed', 'response.failed',
+                                        {'id': 'failed-r', 'error': {'message': private}}))
+                # Another outstanding Response may fail while the owner is
+                # already closing. It must not hide the later valid events.
+                events.append(response('failed-too', 'response.incomplete', {'id': 'failed-too-r'}))
+                events.append({'type': 'response.event', 'event': {'type': 'error', 'message': private}})
+                late = response('late', 'response.completed',
+                                {'id': 'late-r', 'usage': {'input_tokens': 11}})
+                events.extend([late, late, {'type': 'session.closed', 'usage': {'seconds': 16}}])
+                t = MemoryTransport(events)
+                peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='gpt-6-luna')
+                try:
+                    deadline = time.monotonic() + 3
+                    while (peer.finalizer is None or peer.finalizer.is_alive()) and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertFalse(peer.active)
+                    self.assertFalse(peer.ai.audio_enabled)
+                    self.assertEqual(peer.first_route_fault['live_receive']['branch'], 'backend_response_failed')
+                    self.assertTrue(peer.ai.finalized)
+                    self.assertEqual((peer.ai.state, peer.ai.usage_seconds), ('closed', 16))
+                    self.assertTrue(t.closed)
+                    self.assertEqual(t.events, [])
+                    self.assertEqual(peer.ai.backend_usage,
+                        [{'delegation_id': 'known', 'response_id': 'known-r', 'usage': {'input_tokens': 7}},
+                         {},
+                         {'delegation_id': 'late', 'response_id': 'late-r', 'usage': {'input_tokens': 11}}])
+                    safe = api_budget._safe_result({'backend_usage': peer.ai.backend_usage,
+                                                   'finalization': peer.ai.state,
+                                                   'usage_seconds': peer.ai.usage_seconds})
+                    self.assertTrue(safe['responses_invalid_or_missing'])
+                    self.assertEqual([item['input_tokens'] for item in safe['responses']], [7, 11])
+                    self.assertEqual((safe['finalization'], safe['live_seconds']), ('closed', 16))
+                    self.assertNotIn(private, json.dumps(peer.ai.backend_usage))
+                    self.assertFalse(any(event['type'] == 'response.create' for event in t.sent))
+                finally:
+                    peer.close()
+
+        # A client-delegated session doesn't process Responses envelopes.
+        client = OpenAILiveAdapter(MemoryTransport([started])); client.start(); client.receive()
+        client.transport.events.append({'type': 'response.event', 'event': {'type': 'error', 'message': private}})
+        self.assertEqual(client.receive().kind, 'control')
+        self.assertEqual(client.backend_usage, [])
+
+    def test_live_websocket_error_matches_sent_audio_without_exposing_wire_content(self):
+        import media_diagnostics as md
+        private = 'synthetic-private-websocket-error'
+        failures = []
+        def handler(ws):
+            try:
+                start = json.loads(ws.recv())
+                self.assertEqual(start['type'], 'session.start')
+                ws.send(json.dumps({'type': 'session.started', 'session': {'id': 'fixture'}}))
+                audio = json.loads(ws.recv())
+                self.assertEqual(audio['type'], 'session.input_audio.append')
+                self.assertTrue(audio['event_id'])
+                ws.send(json.dumps({'type': 'session.input_transcript.delta', 'delta': 'fixture',
+                                    'start_ms': 0, 'end_ms': 1}))
+                ws.send(json.dumps({'type': 'error', 'event_id': private,
+                    'error': {'type': private, 'code': 'tool_outputs_required', 'message': private,
+                              'param': private, 'client_event_id': audio['event_id']}}))
+            except Exception as error:
+                failures.append(error)
+        sock = socket.socket(); sock.bind(('127.0.0.1', 0)); sock.listen()
+        port = sock.getsockname()[1]
+        with serve(handler, sock=sock, close_timeout=1) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            ai = OpenAILiveAdapter.connect_local(f'ws://127.0.0.1:{port}/v1/live/sessions')
+            try:
+                ai.start(backend_model='fixture'); self.assertEqual(ai.receive().kind, 'started')
+                self.assertTrue(ai.append_audio(bytes(320)))
+                self.assertEqual(ai.receive().kind, 'caller_text')
+                with self.assertRaises(RuntimeError) as caught: ai.receive()
+                diagnostic = md.fault('live-peer', 'live-receive', caught.exception)
+                self.assertEqual((diagnostic['live_receive']['server_code'],
+                                  diagnostic['live_receive']['client_command']),
+                                 ('tool_outputs_required', 'session.input_audio.append'))
+                self.assertNotIn(private, json.dumps(diagnostic))
+                self.assertNotIn(private, str(caught.exception))
+            finally:
+                ai.transport.close(); server.shutdown(); thread.join(timeout=3)
+        if failures: raise failures[0]
+
+    def test_delegation_observation_separates_local_stages_and_never_copies_payloads(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}}])
+        ai = OpenAILiveAdapter(t)
+        ai.start(backend_model="fixture")
+        self.assertEqual(ai.delegation_observation()["availability"], "not_observed")
+        self.assertIsNone(ai.delegation_observation()["counts"])
+        ai.receive()
+        snapshot = ai.delegation_observation()
+        self.assertEqual(snapshot["availability"], "observed")
+        self.assertEqual(snapshot["stages"]["delegation"], "not_observed")
+        self.assertEqual(snapshot["stages"]["responses"], "not_reached")
+        self.assertTrue(all(value == 0 for value in snapshot["counts"].values()))
+        def put(event): t.events.append(event); ai.receive()
+        def response(event): put({"type": "response.event", "delegation_id": "d", "event": event})
+        put({"type": "session.input_transcript.delta", "delta": "private-fragment", "start_ms": 0, "end_ms": 1})
+        self.assertEqual(ai.delegation_observation()["counts"]["delegation_created"], 0)
+        delegation = {"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}}
+        put(delegation); put(delegation)
+        self.assertEqual(ai.delegation_observation()["stages"]["responses"], "not_observed")
+        response({"type": "response.created", "response": {"id": "r"}})
+        response({"type": "response.function_call_arguments.done", "arguments": "secret-argument"})
+        self.assertEqual(ai.delegation_observation()["stages"]["function_call"], "not_observed")
+        ai.reception_proposal = lambda *_: {"status": "rejected", "reason": "secret-reason", "result": "secret-result"}
+        args = dict(field="name", operation="set", value="secret-value", revision=0, evidence="secret-evidence")
+        item = {"type": "function_call", "call_id": "c", "name": "propose_reception_update", "arguments": json.dumps(args)}
+        response({"type": "response.output_item.done", "item": item})
+        response({"type": "response.output_item.done", "item": item})
+        response({"type": "response.completed", "response": {"id": "r"}})
+        snapshot = ai.delegation_observation(); counts = snapshot["counts"]
+        self.assertEqual((counts["delegation_created"], counts["duplicate_delegation"]), (2, 1))
+        self.assertEqual((counts["response_events"], counts["response_created"], counts["response_completed"]), (5, 1, 1))
+        self.assertEqual((counts["function_call_completed"], counts["duplicate_function_call"]), (2, 1))
+        self.assertEqual((counts["proposal_rejected"], counts["receipt_sent"], counts["continuation_sent"]), (1, 1, 1))
+        self.assertEqual(snapshot["rejections"]["other"], 1)
+        self.assertEqual(snapshot["stages"]["rust"], "not_reached")
+        self.assertNotIn("secret", json.dumps(snapshot))
+        self.assertNotIn("private-fragment", json.dumps(snapshot))
+        snapshot["counts"]["receipt_sent"] = -1
+        self.assertEqual(ai.delegation_observation()["counts"]["receipt_sent"], 1)
+        from voice_ai import DELEGATION_COUNT_LIMIT
+        ai._observation_counts["response_events"] = DELEGATION_COUNT_LIMIT
+        ai._observe("response_events")
+        self.assertEqual(ai.delegation_observation()["counts"]["response_events"], DELEGATION_COUNT_LIMIT)
+        self.assertTrue(ai.delegation_observation()["saturated"])
+        client = OpenAILiveAdapter(MemoryTransport([{"type": "session.started", "session": {"id": "client"}}]))
+        client.start(); client.receive()
+        self.assertEqual(client.delegation_observation()["availability"], "not_applicable")
+        self.assertIsNone(client.delegation_observation()["counts"])
+
+    def test_delegation_observation_reports_local_send_failures_not_acknowledgements(self):
+        class FailingTransport(MemoryTransport):
+            fail_type = None
+            def send(self, message):
+                if json.loads(message)["type"] == self.fail_type:
+                    raise OSError("private-transport-error")
+                super().send(message)
+        t = FailingTransport([{"type": "session.started", "session": {"id": "mock"}}])
+        ai = OpenAILiveAdapter(t); ai.start(backend_model="fixture"); ai.receive()
+        ai.reception_proposal = lambda *_: {"status": "applied"}
+        def put(event): t.events.append(event); ai.receive()
+        def response(event): put({"type": "response.event", "delegation_id": "d", "event": event})
+        put({"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}})
+        response({"type": "response.created", "response": {"id": "r"}})
+        args = dict(field="name", operation="set", value="A", revision=0, evidence="A")
+        t.fail_type = "response.item.create"
+        with self.assertRaises(OSError):
+            response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "c",
+                     "name": "propose_reception_update", "arguments": json.dumps(args)}})
+        t.fail_type = "response.create"
+        with self.assertRaises(OSError):
+            response({"type": "response.completed", "response": {"id": "r"}})
+        snapshot = ai.delegation_observation(); counts = snapshot["counts"]
+        self.assertEqual((counts["receipt_sent"], counts["receipt_send_failed"]), (0, 1))
+        self.assertEqual((counts["continuation_sent"], counts["continuation_send_failed"]), (0, 1))
+        self.assertNotIn("private-transport-error", json.dumps(snapshot))
+
+    def test_pending_deadline_rejects_before_late_match_can_apply(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}}])
+        ai = OpenAILiveAdapter(t)
+        now, ready, calls = [100.0], [False], []
+        def proposal(d, c, a):
+            calls.append(c)
+            return {"status": "applied" if ready[0] else "pending", "revision": 0, "fields": {}, "candidates": []}
+        ai.reception_proposal = proposal
+        with patch("voice_ai.time.monotonic", side_effect=lambda: now[0]):
+            ai.start(backend_model="backend-fixture"); ai.receive()
+            def put(event): t.events.append(event); ai.receive()
+            def response(event): put({"type": "response.event", "delegation_id": "d", "event": event})
+            put({"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}})
+            response({"type": "response.created", "response": {"id": "r"}})
+            args = {"field": "name", "operation": "set", "value": "青木", "revision": 0, "evidence": "青木です"}
+            response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "c",
+                      "name": "propose_reception_update", "arguments": json.dumps(args)}})
+            response({"type": "response.completed", "response": {"id": "r"}})
+            before = len(calls)
+            ready[0], now[0] = True, 102.0
+            with self.assertRaises(TimeoutError): ai.receive()
+            self.assertEqual(len(calls), before)
+            output = next(x for x in t.sent if x["type"] == "response.item.create")
+            self.assertEqual(json.loads(output["item"]["output"])["reason"], "caller evidence timeout")
+            self.assertEqual([x["type"] for x in t.sent].count("response.create"), 1)
+            self.assertEqual(ai.delegation_observation()["rejections"]["evidence_missing"], 1)
+
+    def test_all_delegations_wait_for_pending_before_continuation(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}}])
+        ai = OpenAILiveAdapter(t)
+        ready = [False]
+        ai.reception_proposal = lambda d, c, a: {"status": "applied" if c == "immediate" or ready[0] else "pending"}
+        ai.start(backend_model="backend-fixture"); ai.receive()
+        def put(event): t.events.append(event); ai.receive()
+        def response(d, event): put({"type": "response.event", "delegation_id": d, "event": event})
+        args = {"field": "name", "operation": "set", "value": "青木", "revision": 0, "evidence": "青木です"}
+        for d, call in (("a", "pending"), ("b", "immediate")):
+            put({"type": "session.delegation.created", "delegation": {"id": d, "target": "responses"}})
+            response(d, {"type": "response.created", "response": {"id": "r" + d}})
+            response(d, {"type": "response.output_item.done", "item": {"type": "function_call", "call_id": call,
+                         "name": "propose_reception_update", "arguments": json.dumps(args)}})
+            response(d, {"type": "response.completed", "response": {"id": "r" + d}})
+        self.assertFalse(any(event["type"] == "response.create" for event in t.sent))
+        ready[0] = True
+        put({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\xff").decode()})
+        types = [event["type"] for event in t.sent]
+        self.assertEqual(types.count("response.item.create"), 2)
+        self.assertEqual(types.count("response.create"), 2)
+        self.assertLess(max(i for i, kind in enumerate(types) if kind == "response.item.create"),
+                        min(i for i, kind in enumerate(types) if kind == "response.create"))
+        continuations = [event for event in t.sent if event['type'] == 'response.create']
+        for index, other in enumerate(('one', 'none')):
+            t.events.append({'type': 'error', 'error': {'client_event_id': continuations[index]['event_id']}})
+            with self.assertRaises(RuntimeError) as caught: ai.receive()
+            context = caught.exception._denwamate_receive_diagnostic['continuation_context']
+            self.assertEqual((context['trigger'], context['local_results'], context['result_classes'],
+                              context['other_observed_responses'], context['pending_outputs'],
+                              context['prior_continuations']),
+                             ('pending_retry', 'all_sent', 'applied', other, 'none', 'none' if index == 0 else 'one'))
+
+    def test_pending_tool_capacity_and_gate_resolve_once_without_continuation(self):
+        from voice_ai import PENDING_RECEPTION_LIMIT
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}}])
+        ai = OpenAILiveAdapter(t)
+        ai.reception_proposal = lambda d, c, a: {"status": "pending", "revision": a["revision"], "fields": {}, "candidates": []}
+        ai.start(backend_model="backend-fixture"); ai.receive()
+        def put(event): t.events.append(event); ai.receive()
+        def response(event): put({"type": "response.event", "delegation_id": "d", "event": event})
+        put({"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}})
+        response({"type": "response.created", "response": {"id": "r"}})
+        args = {"field": "name", "operation": "set", "value": "青木", "revision": 0, "evidence": "青木です"}
+        for i in range(PENDING_RECEPTION_LIMIT + 1):
+            response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": f"c{i}",
+                      "name": "propose_reception_update", "arguments": json.dumps(args)}})
+        response({"type": "response.completed", "response": {"id": "r", "output": []}})
+        output = [x for x in t.sent if x["type"] == "response.item.create"]
+        self.assertEqual(len(output), 1)
+        self.assertEqual(json.loads(output[0]["item"]["output"])["reason"], "pending capacity exceeded")
+        self.assertEqual(len(ai._pending_reception), PENDING_RECEPTION_LIMIT)
+        self.assertFalse(any(x["type"] == "response.create" for x in t.sent))
+        ai.stop_audio(); ai.stop_audio()
+        output = [x for x in t.sent if x["type"] == "response.item.create"]
+        self.assertEqual(len(output), PENDING_RECEPTION_LIMIT + 1)
+        self.assertEqual(len({x["item"]["call_id"] for x in output}), len(output))
+        self.assertTrue(all(json.loads(x["item"]["output"])["status"] == "rejected" for x in output))
+        self.assertFalse(ai._pending_reception)
+        self.assertFalse(any(x["type"] == "response.create" for x in t.sent))
+
+    def test_deferred_media_gate_retires_pending_before_session_close(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}}])
+        ai = OpenAILiveAdapter(t)
+        ai.reception_proposal = lambda d, c, a: {"status": "pending", "revision": 0, "fields": {}, "candidates": []}
+        ai.start(backend_model="backend-fixture"); ai.receive()
+        def put(event): t.events.append(event); ai.receive()
+        def response(event): put({"type": "response.event", "delegation_id": "deferred-gate", "event": event})
+        put({"type": "session.delegation.created", "delegation": {"id": "deferred-gate", "target": "responses"}})
+        response({"type": "response.created", "response": {"id": "deferred-response"}})
+        args = dict(field="name", operation="set", value="青木", revision=0, evidence="青木です")
+        response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "deferred-call",
+                  "name": "propose_reception_update", "arguments": json.dumps(args)}})
+        response({"type": "response.completed", "response": {"id": "deferred-response"}})
+        sent_before_gate = list(t.sent)
+        ai.stop_audio(resolve_pending=False)
+        self.assertFalse(ai.audio_enabled)
+        self.assertFalse(ai.append_audio(bytes(320)))
+        self.assertEqual(t.sent, sent_before_gate)  # No callback, result send or close under the route lock.
+        self.assertEqual(len(ai._pending_reception), 1)
+        t.events.append({"type": "session.closed"})
+        self.assertTrue(ai.close())
+        self.assertFalse(ai._pending_reception)
+        outputs = [event for event in t.sent if event["type"] == "response.item.create"]
+        self.assertEqual(len(outputs), 1)
+        self.assertEqual(json.loads(outputs[0]["item"]["output"])["reason"], "AI segment retired")
+        self.assertEqual([event["type"] for event in t.sent[-2:]], ["response.item.create", "session.close"])
+        self.assertFalse(any(event["type"] == "response.create" for event in t.sent))
+        self.assertTrue(t.closed)
+
+    def test_responses_completed_items_only_duplicate_parallel_and_invalid_boundaries(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}}])
+        ai = OpenAILiveAdapter(t)
+        calls = []
+        ai.reception_proposal = lambda d, c, a: calls.append((d, c, a)) or {"status": "applied", "revision": 1}
+        ai.start(model="voice-fixture", backend_model="backend-fixture")
+        ai.receive()
+        self.assertEqual(t.sent[0]["session"]["delegation"]["responses"]["model"], "backend-fixture")
+        self.assertNotEqual(t.sent[0]["session"]["model"], t.sent[0]["session"]["delegation"]["responses"]["model"])
+        def put(event): t.events.append(event); ai.receive()
+        def response(d, item): put({"type": "response.event", "delegation_id": d, "event": item})
+        for d in ("d1", "d2"):
+            put({"type": "session.delegation.created", "delegation": {"id": d, "target": "responses"}})
+            response(d, {"type": "response.created", "response": {"id": "r" + d}})
+        args = {"field": "name", "operation": "set", "value": "青木", "revision": 0, "evidence": "青木です"}
+        item = {"type": "function_call", "call_id": "c1", "name": "propose_reception_update", "arguments": json.dumps(args)}
+        response("d1", {"type": "response.function_call_arguments.done", "arguments": json.dumps(args)})
+        self.assertEqual(calls, [])
+        response("d1", {"type": "response.output_item.done", "item": item})
+        response("d1", {"type": "response.output_item.done", "item": item})
+        response("d2", {"type": "response.output_item.done", "item": {**item, "call_id": "c2", "arguments": "{"}})
+        response("d2", {"type": "response.output_item.done", "item": {**item, "call_id": "c3", "name": "other"}})
+        self.assertEqual(len(calls), 1)
+        outputs = [e for e in t.sent if e["type"] == "response.item.create"]
+        self.assertEqual([x["item"]["call_id"] for x in outputs], ["c1", "c2", "c3"])
+        self.assertEqual(json.loads(outputs[1]["item"]["output"])["status"], "rejected")
+        self.assertEqual(json.loads(outputs[2]["item"]["output"])["reason"], "unknown function")
+        response("d1", {"type": "response.completed", "response": {"id": "rd1", "output": [], "usage": {"input_tokens": 7}}})
+        response("d2", {"type": "response.completed", "response": {"id": "rd2", "output": []}})
+        self.assertEqual([e["type"] for e in t.sent].count("response.create"), 2)
+        self.assertEqual(ai.backend_usage[0]["usage"], {"input_tokens": 7})
+        # A completed empty response never manufactures a call or continuation.
+        response("d1", {"type": "response.created", "response": {"id": "empty"}})
+        response("d1", {"type": "response.completed", "response": {"id": "empty", "output": []}})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([e["type"] for e in t.sent].count("response.create"), 2)
+        put({"type": "session.delegation.created", "delegation": {"id": "ambiguous", "target": "responses"}})
+        response("ambiguous", {"type": "response.created", "response": {"id": "overlap-a"}})
+        response("ambiguous", {"type": "response.created", "response": {"id": "overlap-b"}})
+        with self.assertRaises(RuntimeError) as caught:
+            response("ambiguous", {"type": "response.output_item.done", "item": {**item, "call_id": "overlap-call"}})
+        self.assertEqual(caught.exception._denwamate_receive_diagnostic['branch'], 'backend_call_untracked')
+        ai.stop_audio()
+        response("ambiguous", {"type": "response.completed", "response": {"id": "overlap-a", "usage": {"output_tokens": 2}}})
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([e["type"] for e in t.sent].count("response.create"), 2)
+        self.assertIn("quarantined ambiguous delegation", ai.delegation_diagnostics)
+        self.assertEqual(ai.backend_usage[-1]["usage"], {"output_tokens": 2})
+        response("d1", {"type": "response.created", "response": {"id": "late"}})
+        ai.stop_audio()
+        response("d1", {"type": "response.output_item.done", "item": {**item, "call_id": "late-call"}})
+        self.assertEqual(len(calls), 1)
+        self.assertIn("late function call from retired AI segment", ai.delegation_diagnostics)
+
+    def test_invalid_reception_arguments_then_corrected_response_recovers(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}}])
+        ai = OpenAILiveAdapter(t)
+        calls = []
+        ai.reception_proposal = lambda d, c, a: calls.append((d, c, a)) or {"status": "applied", "revision": 1}
+        ai.start(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", live_greeting=True)
+        ai.receive()
+        def put(event): t.events.append(event); ai.receive()
+        def response(event): put({"type": "response.event", "delegation_id": "d", "event": event})
+        put({"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}})
+        response({"type": "response.created", "response": {"id": "invalid"}})
+        response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "bad",
+                  "name": "propose_reception_update", "arguments": "{"}})
+        self.assertEqual(calls, [])
+        response({"type": "response.completed", "response": {"id": "invalid", "output": []}})
+        # A syntactically valid JSON string may contain an escaped lone
+        # surrogate, which the Rust UTF-8 protocol cannot represent.
+        for field in ("value", "evidence", "question"):
+            response_id, call_id = "invalid-unicode-" + field, "bad-unicode-" + field
+            response({"type": "response.created", "response": {"id": response_id}})
+            malformed = dict(field="name", operation="set", value="青木", revision=0, evidence="青木です", question="")
+            malformed[field] = "\ud800"
+            response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": call_id,
+                      "name": "propose_reception_update", "arguments": json.dumps(malformed)}})
+            self.assertEqual(calls, [])
+            response({"type": "response.completed", "response": {"id": response_id, "output": []}})
+        response({"type": "response.created", "response": {"id": "retry"}})
+        args = dict(field="name", operation="set", value="青木", revision=0, evidence="青木です", question="")
+        response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "good",
+                  "name": "propose_reception_update", "arguments": json.dumps(args, ensure_ascii=False)}})
+        response({"type": "response.completed", "response": {"id": "retry", "output": []}})
+        outputs = [event["item"] for event in t.sent if event["type"] == "response.item.create"]
+        invalid = {"status": "rejected", "reason": "invalid arguments"}
+        self.assertEqual([(item["call_id"], json.loads(item["output"])) for item in outputs],
+                         [("bad", invalid)] + [("bad-unicode-" + field, invalid) for field in ("value", "evidence", "question")] +
+                         [("good", {"status": "applied", "revision": 1})])
+        self.assertEqual(calls, [("d", "good", args)])
+        self.assertEqual(sum(event["type"] == "response.create" for event in t.sent), 5)
+        observation = ai.delegation_observation()
+        self.assertEqual(observation["rejections"]["invalid_arguments"], 4)
+        self.assertEqual((observation["counts"]["proposal_applied"], observation["counts"]["receipt_sent"]), (1, 5))
+
+    def test_reception_callback_decode_failure_gates_media_without_false_rejection(self):
+        import time
+        from poc_server import LiveMediaPeer
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}}])
+        peer = LiveMediaPeer(transport_factory=lambda: t, backend_model="gpt-6-luna")
+        try:
+            def fail(*_):
+                raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "synthetic reply")
+            peer.ai.reception_proposal = fail
+            args = dict(field="name", operation="set", value="青木", revision=0, evidence="青木です", question="")
+            t.events.extend([
+                {"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}},
+                {"type": "response.event", "delegation_id": "d", "event": {"type": "response.created", "response": {"id": "r"}}},
+                {"type": "response.event", "delegation_id": "d", "event": {"type": "response.output_item.done", "item": {
+                    "type": "function_call", "call_id": "c", "name": "propose_reception_update",
+                    "arguments": json.dumps(args, ensure_ascii=False)}}},
+            ])
+            deadline = time.monotonic() + 3
+            while peer.active and time.monotonic() < deadline: time.sleep(.01)
+            self.assertFalse(peer.active)
+            self.assertFalse(peer.ai.audio_enabled)
+            self.assertEqual(peer.first_route_fault["live_receive"]["branch"], "unknown")
+            self.assertEqual(peer.ai.delegation_observation()["rejections"]["invalid_arguments"], 0)
+            self.assertFalse(any(event["type"] in {"response.item.create", "response.create"} for event in t.sent))
+        finally:
+            peer.close()
+
+    def test_reception_processing_timeouts_gate_without_treating_empty_polls_as_faults(self):
+        import time
+        from poc_server import LiveMediaPeer
+        private = 'synthetic-private-processing-timeout'
+        for stage in ('proposal', 'pending-retry', 'receipt-send'):
+            with self.subTest(stage=stage):
+                empty_poll = threading.Event()
+                class TimeoutTransport(MemoryTransport):
+                    def recv(self, timeout):
+                        if not self.events:
+                            empty_poll.set()
+                        return super().recv(timeout)
+                    def send(self, message):
+                        kind = json.loads(message)['type']
+                        if stage == 'receipt-send' and kind == 'response.item.create':
+                            raise TimeoutError(private)
+                        super().send(message)
+                        if kind == 'session.close':
+                            self.events.append({'type': 'session.closed', 'usage': {'seconds': 16}})
+                t = TimeoutTransport([{'type': 'session.started', 'session': {'id': 'fixture'}}])
+                peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='gpt-6-luna')
+                try:
+                    self.assertTrue(empty_poll.wait(1))
+                    self.assertTrue(peer.active)
+                    self.assertTrue(peer.ai.audio_enabled)
+                    self.assertIsNone(peer.first_route_fault)
+                    calls = []
+                    def proposal(*_):
+                        calls.append(True)
+                        if stage == 'receipt-send':
+                            return {'status': 'applied'}
+                        if stage == 'pending-retry' and len(calls) == 1:
+                            return {'status': 'pending'}
+                        raise TimeoutError(private)
+                    peer.ai.reception_proposal = proposal
+                    args = dict(field='name', operation='set', value='青木', revision=0,
+                                evidence='青木です', question='')
+                    t.events.extend([
+                        {'type': 'session.delegation.created', 'delegation': {'id': 'd', 'target': 'responses'}},
+                        {'type': 'response.event', 'delegation_id': 'd', 'event': {
+                            'type': 'response.created', 'response': {'id': 'r'}}},
+                        {'type': 'response.event', 'delegation_id': 'd', 'event': {
+                            'type': 'response.output_item.done', 'item': {'type': 'function_call', 'call_id': 'c',
+                            'name': 'propose_reception_update', 'arguments': json.dumps(args)}}},
+                        {'type': 'response.event', 'delegation_id': 'd', 'event': {
+                            'type': 'response.completed', 'response': {'id': 'r', 'usage': {'input_tokens': 11}}}},
+                    ])
+                    deadline = time.monotonic() + 1
+                    while peer.active and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertFalse(peer.active)
+                    self.assertFalse(peer.ai.audio_enabled)
+                    self.assertEqual(peer.first_route_fault['live_receive']['branch'], 'unknown')
+                    self.assertNotIn(private, json.dumps(peer.first_route_fault))
+                    self.assertFalse(any(event['type'] == 'response.create' for event in t.sent))
+                    self.assertEqual(peer.ai.delegation_observation()['rejections']['invalid_arguments'], 0)
+                    outputs = [json.loads(event['item']['output']) for event in t.sent
+                               if event['type'] == 'response.item.create']
+                    self.assertTrue(all(output.get('reason') == 'AI segment retired' for output in outputs))
+                    if stage != 'pending-retry':
+                        self.assertEqual(outputs, [])
+                finally:
+                    peer.close()
+                self.assertTrue(peer.ai.finalized)
+                self.assertEqual(peer.ai.usage_seconds, 16)
+                self.assertFalse(peer.ai._pending_reception)
+                self.assertFalse(any(event['type'] == 'response.create' for event in t.sent))
+
+    def test_backend_charge_permission_is_explicit_and_client_mode_remains_unconnected(self):
+        import live_trial
+        connector = Mock()
+        argv = ["--live", "--media", "incoming", "--model", "voice", "--voice", "v", "--max-elapsed", "2",
+                "--max-usage-seconds", "1", "--budget-condition", "chosen", "--key-stdin", "--backend-model", "backend"]
+        with self.assertRaises(ValueError):
+            live_trial.run(live_trial.parser().parse_args(argv), connector=connector, stdin=io.StringIO("fixture\n"))
+        connector.assert_not_called()
+        ai = OpenAILiveAdapter(MemoryTransport([])); ai.start()
+        self.assertEqual(ai.delegation_mode, "client")
+        self.assertEqual(ai.transport.sent[0]["session"]["delegation"], {"type": "client"})
+
+    def test_responses_delegation_is_not_accepted_before_session_started(self):
+        for event in ({"type": "session.delegation.created", "delegation": {"id": "early", "target": "responses"}},
+                      {"type": "response.event", "delegation_id": "early", "event": {"type": "response.created", "response": {"id": "r"}}}):
+            with self.subTest(event=event):
+                ai = OpenAILiveAdapter(MemoryTransport([event]))
+                ai.start(backend_model="backend-fixture")
+                with self.assertRaisesRegex(RuntimeError, "before session.started"): ai.receive()
+                self.assertEqual(ai.delegations, {})
+                self.assertEqual([item["type"] for item in ai.transport.sent], ["session.start"])
+    def test_startup_order_format_and_local_audio_gate(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock_1"}},
+                             {"type": "session.output_audio.delta", "delta": base64.b64encode(b"\x80\xff").decode()}])
+        ai = OpenAILiveAdapter(t)
+        self.assertFalse(ai.append_audio(b"\x00\x00"))
+        ai.start()
+        self.assertEqual(t.sent[0]["type"], "session.start")
+        self.assertEqual(t.sent[0]["session"]["audio"]["format"], {"type": "audio/pcmu", "rate": 8000})
+        self.assertFalse(t.sent[0]["session"]["store"])
+        self.assertFalse(ai.append_audio(b"\x00\x00"))
+        self.assertEqual(ai.receive().kind, "started")
+        self.assertTrue(ai.append_audio(struct.pack("<hh", 0, 10000)))
+        self.assertEqual(t.sent[-1]["type"], "session.input_audio.append")
+        self.assertEqual(len(base64.b64decode(t.sent[-1]["audio"])), 2)
+        ai.stop_audio()
+        self.assertFalse(ai.append_audio(b"\x00\x00"))
+        self.assertEqual(ai.receive().audio, b"")
+
+    def test_instruction_repair_ack_does_not_resume_audio_or_prove_playback(self):
+        t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}},
+                             {"type": "session.instructions.appended", "client_event_id": "repair", "start_ms": 2, "end_ms": 4}])
+        ai = OpenAILiveAdapter(t)
+        with self.assertRaises(ValueError): ai.append_instructions("repair", "repair")
+        ai.start(model="chosen-model", voice="chosen-voice"); ai.receive()
+        self.assertEqual(t.sent[0]["session"]["model"], "chosen-model")
+        self.assertEqual(t.sent[0]["session"]["audio"]["output"]["voice"], "chosen-voice")
+        ai.stop_audio(); ai.append_instructions("repair", "repair")
+        self.assertEqual(t.sent[-1], {"type": "session.instructions.append", "event_id": "repair", "delegation_id": None, "content": "repair"})
+        acknowledgement = ai.receive()
+        self.assertEqual((acknowledgement.kind, acknowledgement.client_event_id, acknowledgement.start_ms, acknowledgement.end_ms),
+                         ("instructions_ack", "repair", 2, 4))
+        self.assertFalse(ai.audio_enabled)
+        self.assertFalse(ai.append_audio(bytes(320)))
+
+    def test_transcript_fragments_keep_original_spaces_and_ai_segment(self):
+        events = [{"type": "session.started", "session": {"id": "mock"}}] + [
+            {"type": "session.input_transcript.delta", "delta": text, "start_ms": start, "end_ms": start + 100}
+            for text, start in [("架空の", 100), (" 青木です", 200)]]
+        ai = OpenAILiveAdapter(MemoryTransport(events)); ai.start(); ai.receive()
+        ai.stop_audio()
+        a, b = ai.receive(), ai.receive()
+        self.assertEqual(a.text + b.text, "架空の 青木です")
+        self.assertEqual((a.start_ms, b.end_ms), (100, 300))
+        self.assertEqual(b.segment, "ai")
+
+    def test_transcript_snapshot_preserves_speakers_timing_order_and_gate_observation(self):
+        events = [{"type": "session.started", "session": {"id": "provider-original"}},
+                  {"type": "session.input_transcript.delta", "delta": " 架空の ", "start_ms": 200, "end_ms": 300},
+                  {"type": "session.output_transcript.delta", "delta": "はい ", "start_ms": 100, "end_ms": 250},
+                  {"type": "session.input_transcript.delta", "delta": " 架空の ", "start_ms": 200, "end_ms": 300},
+                  {"type": "session.output_transcript.delta", "delta": " 遅着 ", "start_ms": None, "end_ms": None}]
+        ai = OpenAILiveAdapter(MemoryTransport(events)); ai.start(); ai.receive()
+        a, b, repeated = ai.receive(), ai.receive(), ai.receive()
+        ai.stop_audio()
+        late = ai.receive()
+        snapshot = ai.transcript_snapshot()
+        self.assertEqual([part["text"] for part in snapshot], [" 架空の ", "はい ", " 架空の ", " 遅着 "])
+        self.assertEqual([part["speaker"] for part in snapshot], ["caller", "assistant", "caller", "assistant"])
+        self.assertEqual([(part["start_ms"], part["end_ms"]) for part in snapshot],
+                         [(200, 300), (100, 250), (200, 300), (None, None)])
+        self.assertEqual([part["arrival_sequence"] for part in snapshot], [1, 2, 3, 4])
+        self.assertEqual([part["received_after_gate"] for part in snapshot], [False, False, False, True])
+        self.assertTrue(all(part["segment"] == "ai" and part["ai_segment_id"] == ai.ai_segment_id and
+                            part["live_session_id"] == "provider-original" for part in snapshot))
+        self.assertEqual((a.kind, b.kind, repeated.kind, late.segment),
+                         ("caller_text", "assistant_text", "caller_text", "ai"))
+        a.text = "changed event"
+        self.assertEqual(snapshot[0]["text"], " 架空の ")
+        snapshot[1]["text"] = "changed snapshot"
+        self.assertEqual(b.text, "はい ")
+        self.assertEqual(ai.transcript_snapshot()[1]["text"], "はい ")
+
+    def test_transcript_snapshot_retains_bounded_window_without_resetting_arrival_order(self):
+        events = [{"type": "session.started", "session": {"id": "mock"}}] + [
+            {"type": "session.input_transcript.delta", "delta": "same", "start_ms": 0, "end_ms": 1}
+            for _ in range(102)]
+        ai = OpenAILiveAdapter(MemoryTransport(events)); ai.start(); ai.receive()
+        for _ in range(102):
+            ai.receive()
+        snapshot = ai.transcript_snapshot()
+        self.assertEqual((len(snapshot), ai.transcript_count), (100, 102))
+        self.assertEqual([part["arrival_sequence"] for part in snapshot], list(range(3, 103)))
+        self.assertTrue(all(part["received_after_gate"] is False for part in snapshot))
+        ai.stop_audio()
+        ai.transport.events.append({"type": "session.output_transcript.delta", "delta": "late", "start_ms": 0, "end_ms": 1})
+        ai.receive()
+        visible = ai.visible_transcript_view()
+        self.assertEqual(visible["fragments"], snapshot)
+        self.assertEqual((len(visible["fragments"]), visible["capacity"], visible["late_count"]), (100, 100, 1))
+        self.assertEqual(ai.transcript_snapshot()[-1]["text"], "late")
+
+    def transcript_console(self, ai):
+        """Use the real incoming public projection without starting any server."""
+        from incoming_trial import IncomingConsole
+        from types import SimpleNamespace
+        console = object.__new__(IncomingConsole)
+        console.lock, console.action_lock = threading.RLock(), threading.Lock()
+        console.call, console.endpoint = None, None
+        console.resources = {"ai": SimpleNamespace(ai=ai, completion_observation=lambda: {
+            'live_input_voiced_frames': 0, 'live_input_last_voiced': None})}
+        console.technology, console.live_mode = "Local", True
+        console.connector_kind, console.local_caller_enabled = "injected-test", True
+        console.call_record_id, console.generation, console.transcript_generation = "fixture-call", 17, 17
+        console.transcript_admitted, console.backend_model = True, None
+        console.reception_snapshot, console.summary = None, None
+        console.history_save = 'not-attempted'  # IncomingConsole's initial public state.
+        console.reception_closing, console.no_response = 'idle', {}
+        return console
+
+    def test_public_transcript_freeze_survives_late_ring_eviction_and_clear(self):
+        from poc_server import Console
+        from reception_history import TranscriptArchive
+        import time
+        import uuid
+        transport = MemoryTransport([{"type": "session.started", "session": {"id": "fixture-session"}}])
+        ai = OpenAILiveAdapter(transport); ai.start(); ai.receive()
+        test_root = Path('/home/user/_temp/DenwaMate/runs/reception-handling-ui')
+        test_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        temporary = tempfile.TemporaryDirectory(prefix='transcript-freeze-', dir=test_root)
+        self.addCleanup(temporary.cleanup)
+        call_id = str(uuid.uuid4())
+        archive = TranscriptArchive(Path(temporary.name) / 'private', call_id, 17)
+        ai.transcript_archive = archive
+        console = self.transcript_console(ai)
+        def receive(direction, text, start):
+            transport.events.append({"type": f"session.{direction}_transcript.delta", "delta": text,
+                                     "start_ms": start, "end_ms": start + 1})
+            return ai.receive()
+        for direction, text, start in (("input", " 架空 ", 8), ("output", " はい ", 2),
+                                       ("input", " 架空 ", 8)):
+            receive(direction, text, start)
+        with patch.object(Console, "status", side_effect=lambda: {"summary": None, "ai_error": None}):
+            before = console.status()["transcript"]
+            self.assertEqual([p["text"] for p in before["fragments"]], [" 架空 ", " はい ", " 架空 "])
+            ai.stop_audio()
+            for i in range(101):
+                receive("output" if i % 2 else "input", f" 遅着{i} ", i)
+            after = console.status()["transcript"]
+            self.assertEqual(after["fragments"], before["fragments"])
+            self.assertEqual((after["received_count"], after["late_count"], after["capacity"]), (104, 101, 100))
+            raw = ai.transcript_snapshot()
+            self.assertEqual(len(raw), 100)
+            self.assertEqual([p["arrival_sequence"] for p in raw], list(range(5, 105)))
+            self.assertTrue(all(p["received_after_gate"] for p in raw))
+            self.assertEqual(raw[-1]["text"], " 遅着100 ")
+            self.assertEqual((raw[-1]["start_ms"], raw[-1]["end_ms"]), (100, 101))
+            after["fragments"][0]["text"] = "changed detached copy"
+            self.assertEqual(console.status()["transcript"]["fragments"], before["fragments"])
+            console.clear_transcript({"call_record_id": "fixture-call", "connection_generation": 17})
+            self.assertEqual(ai.transcript_snapshot(), [])
+            self.assertEqual(console.status()["transcript"]["fragments"], [])
+            receive("output", " 消去後の遅着 ", 200)
+            self.assertEqual([p["text"] for p in ai.transcript_snapshot()], [" 消去後の遅着 "])
+            self.assertEqual(console.status()["transcript"]["fragments"], [])
+            transport.events.append({"type": "session.closed"})
+            self.assertTrue(ai.close())
+            final = console.status()["transcript"]
+            self.assertEqual((final["fragments"], final["late_count"], final["revision"]), ([], 102, 1))
+            archive.finish(True, ai.transcript_count)
+            saved = TranscriptArchive.read(Path(temporary.name) / 'private', call_id)
+            self.assertEqual(saved['status'], 'saved')
+            self.assertEqual(len(saved['fragments']), 105)
+            self.assertEqual(saved['fragments'][0]['text'], ' 架空 ')
+            self.assertEqual(saved['fragments'][-1]['text'], ' 消去後の遅着 ')
+            self.assertTrue(saved['fragments'][-1]['received_after_gate'])
+
+        # A stalled disk and a full bounded queue must not block the local
+        # audio gate or be reported as a successfully saved transcript.
+        with patch.object(TranscriptArchive, 'QUEUE_CAPACITY', 1):
+            slow_archive = TranscriptArchive(Path(temporary.name) / 'private', str(uuid.uuid4()), 18)
+        slow_transport = MemoryTransport([{'type': 'session.started', 'session': {'id': 'slow-fixture'}}])
+        slow_ai = OpenAILiveAdapter(slow_transport); slow_ai.start(); slow_ai.receive()
+        slow_ai.transcript_archive = slow_archive
+        entered, release = threading.Event(), threading.Event()
+        real_write = slow_archive._write
+        def slow_write(item):
+            entered.set()
+            if not release.wait(5): raise OSError('fixture disk timeout')
+            real_write(item)
+        try:
+            with patch.object(slow_archive, '_write', side_effect=slow_write):
+                for index in range(3):
+                    slow_transport.events.append({'type': 'session.input_transcript.delta', 'delta': f'{index}',
+                                                  'start_ms': index, 'end_ms': index + 1})
+                    slow_ai.receive()
+                    if index == 0: self.assertTrue(entered.wait(2))
+                self.assertEqual(slow_archive.status, 'failed')
+                before_gate = time.monotonic(); slow_ai.stop_audio()
+                self.assertLess(time.monotonic() - before_gate, 0.25)
+                before_finish = time.monotonic(); slow_archive.finish(False, slow_ai.transcript_count)
+                self.assertLess(time.monotonic() - before_finish, 3.5)
+                release.set(); slow_archive.worker.join(3)
+                self.assertFalse(slow_archive.worker.is_alive())
+                self.assertEqual(slow_archive.status, 'failed')
+                self.assertEqual(TranscriptArchive.read(Path(temporary.name) / 'private', slow_archive.call_record_id)['status'], 'incomplete')
+        finally:
+            release.set()
+
+    def test_transcript_gate_waits_for_inflight_receive_before_freezing(self):
+        from poc_server import Console
+        transport = MemoryTransport([{"type": "session.started", "session": {"id": "fixture-session"}}])
+        ai = OpenAILiveAdapter(transport); ai.start(); ai.receive()
+        console = self.transcript_console(ai)
+        transport.events.append({"type": "session.output_transcript.delta", "delta": "受信途中", "start_ms": 1, "end_ms": 2})
+        entered, release, gate_started, gate_finished = (threading.Event() for _ in range(4))
+        errors, result = [], []
+        original_loads = json.loads
+        def paused_loads(raw):
+            event = original_loads(raw)
+            if isinstance(event, dict) and event.get("delta") == "受信途中":
+                entered.set()
+                if not release.wait(2): raise AssertionError("receive was not released")
+            return event
+        def run_receive():
+            try: result.append(ai.receive())
+            except Exception as error: errors.append(error)
+        def run_gate():
+            gate_started.set()
+            try: ai.stop_audio()
+            except Exception as error: errors.append(error)
+            finally: gate_finished.set()
+        receiver, gate = threading.Thread(target=run_receive), threading.Thread(target=run_gate)
+        with patch("voice_ai.json.loads", side_effect=paused_loads):
+            try:
+                receiver.start(); self.assertTrue(entered.wait(2))
+                gate.start(); self.assertTrue(gate_started.wait(2))
+                gate_finished.wait(0.15)  # Force the old check/append race when the gate is not serialized.
+            finally:
+                release.set(); receiver.join(2)
+                if gate.ident is not None: gate.join(2)
+        self.assertFalse(receiver.is_alive() or gate.is_alive())
+        self.assertEqual(errors, [])
+        self.assertFalse(result[0].received_after_gate)
+        for i in range(100):
+            transport.events.append({"type": "session.output_transcript.delta", "delta": f"late-{i}", "start_ms": 0, "end_ms": 1})
+            ai.receive()
+        with patch.object(Console, "status", side_effect=lambda: {"summary": None, "ai_error": None}):
+            view = console.status()["transcript"]
+        self.assertEqual([p["text"] for p in view["fragments"]], ["受信途中"])
+        self.assertEqual(view["late_count"], 100)
+        self.assertEqual(len(ai.transcript_snapshot()), 100)
+
+    def test_transcript_clear_waits_for_inflight_receive_without_resurrection(self):
+        from poc_server import Console
+        transport = MemoryTransport([{"type": "session.started", "session": {"id": "fixture-session"}}])
+        ai = OpenAILiveAdapter(transport); ai.start(); ai.receive()
+        console = self.transcript_console(ai)
+        transport.events.append({"type": "session.input_transcript.delta", "delta": "消去対象", "start_ms": 1, "end_ms": 2})
+        entered, release, clear_started, clear_finished = (threading.Event() for _ in range(4))
+        errors = []
+        original_loads = json.loads
+        def paused_loads(raw):
+            event = original_loads(raw)
+            if isinstance(event, dict) and event.get("delta") == "消去対象":
+                entered.set()
+                if not release.wait(2): raise AssertionError("receive was not released")
+            return event
+        def run_receive():
+            try: ai.receive()
+            except Exception as error: errors.append(error)
+        def run_clear():
+            clear_started.set()
+            try: console.clear_transcript({"call_record_id": "fixture-call", "connection_generation": 17})
+            except Exception as error: errors.append(error)
+            finally: clear_finished.set()
+        receiver, clear = threading.Thread(target=run_receive), threading.Thread(target=run_clear)
+        with patch("voice_ai.json.loads", side_effect=paused_loads):
+            try:
+                receiver.start(); self.assertTrue(entered.wait(2))
+                clear.start(); self.assertTrue(clear_started.wait(2))
+                clear_finished.wait(0.15)
+            finally:
+                release.set(); receiver.join(2)
+                if clear.ident is not None: clear.join(2)
+        self.assertFalse(receiver.is_alive() or clear.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(ai.transcript_snapshot(), [])
+        ai.stop_audio()
+        with patch.object(Console, "status", side_effect=lambda: {"summary": None, "ai_error": None}):
+            self.assertEqual(console.status()["transcript"]["fragments"], [])
+
+    def test_transcript_explicit_clear_preserves_sequence_and_detached_snapshots(self):
+        events = [{"type": "session.started", "session": {"id": "mock"}},
+                  {"type": "session.input_transcript.delta", "delta": " 同じ ", "start_ms": 2, "end_ms": 3},
+                  {"type": "session.input_transcript.delta", "delta": " 同じ ", "start_ms": 1, "end_ms": 2},
+                  {"type": "session.output_transcript.delta", "delta": " 新規 ", "start_ms": 4, "end_ms": 5}]
+        ai = OpenAILiveAdapter(MemoryTransport(events)); ai.start(); ai.receive(); ai.receive(); ai.receive()
+        old = ai.transcript_view()
+        ai.clear_transcripts()
+        empty = ai.transcript_view()
+        self.assertEqual((empty["fragments"], empty["received_count"], empty["revision"]), ([], 2, 1))
+        self.assertEqual([p["text"] for p in old["fragments"]], [" 同じ ", " 同じ "])
+        ai.receive()
+        self.assertEqual([(p["arrival_sequence"], p["text"]) for p in ai.transcript_snapshot()], [(3, " 新規 ")])
+        old["fragments"][0]["text"] = "changed"
+        self.assertEqual(ai.transcript_view()["fragments"][0]["text"], " 新規 ")
+
+    def test_usage_is_cumulative_and_transport_close_is_not_finalization(self):
+        events = [{"type": "session.started", "session": {"id": "mock"}},
+                  {"type": "session.usage.updated", "usage": {"seconds": 12}},
+                  {"type": "session.usage.updated", "usage": {"seconds": 15}}]
+        t = MemoryTransport(events)
+        ai = OpenAILiveAdapter(t); ai.start(); ai.receive(); ai.receive(); ai.receive()
+        self.assertEqual(ai.usage_seconds, 15)
+        self.assertFalse(ai.close(0.02))
+        self.assertEqual(ai.state, "finalization-unconfirmed")
+        self.assertTrue(t.closed)
+        self.assertEqual(t.sent[-1]["type"], "session.close")
+        self.assertFalse(ai.close(0.02))
+        self.assertEqual([event["type"] for event in t.sent].count("session.close"), 1)
+
+    def test_rejected_commands_and_old_realtime_events_do_not_pass(self):
+        for event in [{"type": "session.created"}, {"type": "error", "error": {"code": "invalid_request"}}]:
+            ai = OpenAILiveAdapter(MemoryTransport([event])); ai.start()
+            with self.assertRaises(RuntimeError): ai.receive()
+
+    def test_malformed_objects_reject_without_losing_prior_cumulative_usage(self):
+        for event in (None, [], {"type": "error", "error": None},
+                       {"type": "session.usage.updated", "usage": None},
+                       {"type": "session.usage.updated", "usage": {"seconds": "bad"}},
+                       {"type": "session.usage.updated", "usage": {"seconds": 10**400}},
+                       {"type": "session.usage.updated", "usage": {"seconds": 11}}):
+            with self.subTest(event=event):
+                t = MemoryTransport([{"type": "session.started", "session": {"id": "mock"}},
+                                     {"type": "session.usage.updated", "usage": {"seconds": 12}}, event])
+                ai = OpenAILiveAdapter(t); ai.start(); ai.receive(); ai.receive()
+                with self.assertRaises(ValueError): ai.receive()
+                self.assertEqual(ai.usage_seconds, 12)
+                self.assertFalse(ai.close(0.02))
+                self.assertEqual(ai.state, "finalization-unconfirmed")
+                self.assertTrue(t.closed)
+
+    def test_pcm_alignment_and_g711_roundtrip(self):
+        with self.assertRaises(ValueError): encode_ulaw(b"\x00")
+        pcm = struct.pack("<hhh", -10000, 0, 10000)
+        result = struct.unpack("<hhh", decode_ulaw(encode_ulaw(pcm)))
+        self.assertLess(max(abs(a - b) for a, b in zip(result, [-10000, 0, 10000])), 300)
+
+    def test_nonlocal_dialing_is_disabled(self):
+        for url in ["wss://api.openai.com/v1/live/sessions", "ws://localhost:80", "ws://example.com/", "ws://127.0.0.1/?key=secret"]:
+            with self.assertRaises(ValueError): OpenAILiveAdapter.connect_local(url)
+
+    def test_real_connector_refuses_before_connect_without_explicit_opt_in(self):
+        with patch("websockets.sync.client.connect") as connector:
+            for opt_in in (False, None, "true", 1):
+                with self.subTest(opt_in=opt_in), self.assertRaises(PermissionError):
+                    OpenAILiveAdapter.connect_authorized(api_key="sk-synthetic-only", allow_network=opt_in)
+            with self.assertRaises(PermissionError):
+                OpenAILiveAdapter.connect_authorized(api_key="sk-synthetic-only")
+            for key in (None, "", " ", "sk-synthetic\nheader", 123):
+                with self.subTest(key_type=type(key).__name__), self.assertRaises(ValueError):
+                    OpenAILiveAdapter.connect_authorized(api_key=key, allow_network=True)
+            connector.assert_not_called()
+
+    def test_prepared_real_connector_assembly_uses_fake_only_and_preserves_lifecycle(self):
+        import ssl
+        from live_transport import BoundedWebSocketTransport
+        fake = MemoryTransport([
+            {"type": "session.started", "session": {"id": "fake_not_OpenAI"}},
+            {"type": "session.usage.updated", "usage": {"seconds": 12}},
+            {"type": "session.usage.updated", "usage": {"seconds": 15}},
+            {"type": "session.closed", "usage": {"seconds": 16}},
+        ])
+        fake.socket = Mock()
+        key = "sk-synthetic-connector-test-only"
+        with patch("websockets.sync.client.connect", return_value=fake) as connector:
+            ai = OpenAILiveAdapter.connect_authorized(api_key=key, allow_network=True)
+            try:
+                connector.assert_called_once()
+                args, options = connector.call_args
+                self.assertEqual(args, ("wss://api.openai.com/v1/live/sessions",))
+                self.assertEqual(options["additional_headers"], {"Authorization": "Bearer " + key})
+                self.assertTrue(options["ssl"].check_hostname)
+                self.assertEqual(options["ssl"].verify_mode, ssl.CERT_REQUIRED)
+                self.assertIsNone(options["proxy"])
+                self.assertIsNone(options["compression"])
+                self.assertEqual((options["open_timeout"], options["close_timeout"]), (5, 1))
+                self.assertFalse(options["logger"].propagate)
+                self.assertFalse(options["logger"].isEnabledFor(10))
+                self.assertIsInstance(ai.transport, BoundedWebSocketTransport)
+                self.assertEqual(ai.state, "new")
+                self.assertEqual(fake.sent, [])  # A connection isn't session.start.
+                self.assertFalse(ai.append_audio(bytes(320)))
+                ai.start()
+                self.assertFalse(ai.append_audio(bytes(320)))
+                self.assertEqual(ai.receive().kind, "started")
+                self.assertTrue(ai.append_audio(bytes(320)))
+                ai.stop_audio()
+                self.assertFalse(ai.append_audio(bytes(320)))
+                self.assertTrue(ai.close())
+                self.assertEqual(ai.usage_seconds, 16)
+                self.assertEqual(ai.state, "closed")
+                self.assertEqual([e["type"] for e in fake.sent],
+                                 ["session.start", "session.input_audio.append", "session.close"])
+                self.assertEqual(fake.sent[0]["session"]["audio"]["format"], {"type": "audio/pcmu", "rate": 8000})
+                self.assertFalse(fake.sent[0]["session"]["store"])
+                self.assertNotIn(key, json.dumps(fake.sent))
+                self.assertFalse(ai.transport.thread.is_alive())
+                self.assertTrue(fake.closed)
+            finally:
+                ai.transport.close()
+        fake.socket.shutdown.assert_not_called()
+
+    def test_prepared_real_connector_hides_handshake_error_and_does_not_retry(self):
+        key = "sk-synthetic-secret-in-exception"
+        with patch("websockets.sync.client.connect", side_effect=OSError("Authorization: Bearer " + key)) as connector:
+            with self.assertRaises(RuntimeError) as caught:
+                OpenAILiveAdapter.connect_authorized(api_key=key, allow_network=True)
+            connector.assert_called_once()
+            self.assertNotIn(key, str(caught.exception))
+            self.assertIsNone(caught.exception.__cause__)
+            self.assertTrue(caught.exception.__suppress_context__)
+
+    def test_startup_failure_classification_is_fixed_bounded_and_secret_free(self):
+        key = "sk-synthetic-secret-in-exception"
+        class Unprintable(Exception):
+            def __str__(self): raise AssertionError("must not stringify")
+            def __repr__(self): raise AssertionError("must not repr")
+        cases = [
+            (TimeoutError(key), "timeout", None),
+            (socket.gaierror(key), "dns", None),
+            (ssl.SSLError(key), "tls", None),
+            (ConnectionRefusedError(key), "connection_refused", None),
+            (InvalidStatus(Response(401, key, {})), "http_rejected", 401),
+            (InvalidStatus(Response(403, key, {})), "http_rejected", 403),
+            (InvalidStatus(Response(True, key, {})), "http_rejected", None),
+            (InvalidStatus(Response(600, key, {})), "http_rejected", None),
+            (InvalidStatus(Response("401", key, {})), "http_rejected", None),
+            (Unprintable(key), "unknown", None),
+        ]
+        output = io.StringIO()
+        handler = logging.StreamHandler(output)
+        root = logging.getLogger()
+        old_level = root.level
+        root.setLevel(logging.DEBUG); root.addHandler(handler)
+        try:
+            for index, (error, category, status) in enumerate(cases):
+                def fail(*_args, **options):
+                    options["logger"].debug("Authorization: Bearer %s", key)
+                    raise error
+                with self.subTest(case=index), patch("websockets.sync.client.connect", side_effect=fail) as connector:
+                    with self.assertRaises(RuntimeError) as caught:
+                        OpenAILiveAdapter.connect_authorized(api_key=key, allow_network=True)
+                    connector.assert_called_once()
+                    self.assertIs(type(caught.exception), RuntimeError)
+                    self.assertEqual(str(caught.exception), "Live WebSocket connection preparation failed")
+                    self.assertIsNone(caught.exception.__cause__)
+                    self.assertTrue(caught.exception.__suppress_context__)
+                    d = caught.exception.startup_diagnostic
+                    self.assertEqual((d["stage"], d["failure"], d["http_status"]), ("connect_attempt", category, status))
+                    self.assertIsNone(d["elapsed_seconds"]["ws_established"])
+                    self.assertNotIn(key, json.dumps(d))
+            self.assertNotIn(key, output.getvalue())
+        finally:
+            root.removeHandler(handler); root.setLevel(old_level); handler.close()
+
+    def test_startup_stages_and_fallback_boundaries(self):
+        from voice_ai import StartupDiagnostics, clean_startup_diagnostic
+        trace = StartupDiagnostics()
+        trace.mark("connect_attempt"); trace.mark("ws_established")
+        ai = OpenAILiveAdapter(MemoryTransport([{"type": "session.started", "session": {"id": "fake"}}]))
+        ai.startup_diagnostic = trace
+        ai.start()
+        self.assertEqual(trace.snapshot()["stage"], "session_start_sent")
+        self.assertIsNone(trace.snapshot()["elapsed_seconds"]["session_started"])
+        ai.receive()
+        d = trace.snapshot()
+        self.assertEqual(d["stage"], "session_started")
+        self.assertIsNone(d["failure"])
+        times = list(d["elapsed_seconds"].values())
+        self.assertTrue(all(type(value) in (int, float) and value >= 0 for value in times))
+        self.assertEqual(times, sorted(times))
+
+        class BrokenSend(MemoryTransport):
+            def send(self, _message): raise TimeoutError("synthetic-secret")
+        trace = StartupDiagnostics(); trace.mark("connect_attempt"); trace.mark("ws_established")
+        ai = OpenAILiveAdapter(BrokenSend([])); ai.startup_diagnostic = trace
+        with self.assertRaises(TimeoutError): ai.start()
+        self.assertEqual((trace.snapshot()["stage"], trace.snapshot()["failure"]), ("ws_established", "timeout"))
+        self.assertIsNone(trace.snapshot()["elapsed_seconds"]["session_start_sent"])
+        trace = StartupDiagnostics(); trace.mark("connect_attempt"); trace.mark("ws_established")
+        ai = OpenAILiveAdapter(MemoryTransport([{"type": "error", "error": {"code": "synthetic-secret"}}]))
+        ai.startup_diagnostic = trace; ai.start()
+        with self.assertRaises(RuntimeError): ai.receive()
+        self.assertEqual((trace.snapshot()["stage"], trace.snapshot()["failure"]), ("session_start_sent", "session_rejected"))
+        self.assertNotIn("synthetic-secret", json.dumps(trace.snapshot()))
+        trace = StartupDiagnostics(); trace.mark("connect_attempt"); trace.mark("ws_established")
+        ai = OpenAILiveAdapter(MemoryTransport([None])); ai.startup_diagnostic = trace; ai.start()
+        with self.assertRaises(ValueError): ai.receive()
+        self.assertEqual((trace.snapshot()["stage"], trace.snapshot()["failure"]), ("session_start_sent", "unknown"))
+
+        raw = {"stage": "session_started", "failure": "http_rejected", "http_status": True,
+               "elapsed_seconds": {"connect_attempt": False, "ws_established": float("nan"),
+                                   "session_start_sent": 10**400, "session_started": -1}}
+        safe = clean_startup_diagnostic(raw)
+        self.assertIsNone(safe["http_status"])
+        self.assertTrue(all(value is None for value in safe["elapsed_seconds"].values()))
+        safe = clean_startup_diagnostic({"stage": "session_started", "failure": "synthetic-secret", "http_status": 401,
+            "elapsed_seconds": {"connect_attempt": 0, "ws_established": 2, "session_start_sent": 1, "session_started": float("inf")}})
+        self.assertIsNone(safe["failure"]); self.assertIsNone(safe["http_status"])
+        self.assertEqual(safe["elapsed_seconds"], {"connect_attempt": 0, "ws_established": 2, "session_start_sent": None, "session_started": None})
+        with patch("voice_ai.time.monotonic", side_effect=[10.0, 9.0, float("inf")]):
+            trace = StartupDiagnostics()
+            trace.mark("connect_attempt"); trace.mark("ws_established"); trace.mark("session_start_sent")
+        self.assertIsNone(trace.snapshot()["elapsed_seconds"]["ws_established"])
+        self.assertIsNone(trace.snapshot()["elapsed_seconds"]["session_start_sent"])
+        with patch("voice_ai.time.monotonic", side_effect=RuntimeError("synthetic-secret")):
+            trace = StartupDiagnostics(); trace.mark("connect_attempt"); trace.mark("ws_established")
+        self.assertEqual(trace.snapshot()["stage"], "ws_established")
+        self.assertTrue(all(value is None for value in trace.snapshot()["elapsed_seconds"].values()))
+
+    def test_websocket_established_but_transport_preparation_failure_is_not_lost(self):
+        fake = MemoryTransport([]); fake.socket = Mock()
+        with patch("websockets.sync.client.connect", return_value=fake) as connector, \
+             patch("live_transport.BoundedWebSocketTransport", side_effect=OSError("synthetic-secret")):
+            with self.assertRaises(RuntimeError) as caught:
+                OpenAILiveAdapter.connect_authorized(api_key="synthetic-key", allow_network=True)
+            connector.assert_called_once()
+            self.assertTrue(fake.closed)
+            d = caught.exception.startup_diagnostic
+            self.assertEqual((d["stage"], d["failure"]), ("ws_established", "unknown"))
+            self.assertIsNotNone(d["elapsed_seconds"]["ws_established"])
+            self.assertIsNone(d["elapsed_seconds"]["session_start_sent"])
+
+    def test_trial_refuses_incomplete_conditions_before_connector(self):
+        import live_trial
+        connector = Mock()
+        self.assertEqual(live_trial.run(live_trial.parser().parse_args([]), connector=connector)["mode"], "dry-run")
+        base = ["--live", "--model", "chosen", "--voice", "chosen", "--max-elapsed", "2",
+                "--max-usage-seconds", "1", "--budget-condition", "chosen by user", "--key-stdin"]
+        for missing in ("--model", "--voice", "--max-elapsed", "--max-usage-seconds", "--budget-condition", "--key-stdin"):
+            args = list(base); index = args.index(missing)
+            del args[index:index + (1 if missing == "--key-stdin" else 2)]
+            with self.subTest(missing=missing), self.assertRaises(ValueError):
+                live_trial.run(live_trial.parser().parse_args(args), connector=connector, stdin=io.StringIO("synthetic-key\n"))
+        connector.assert_not_called()
+
+    def test_trial_whole_runner_on_loopback_only_and_finalization(self):
+        import live_trial
+        import poc_server
+        from live_transport import BoundedWebSocketTransport
+        for limit_usage in (False, True):
+            with self.subTest(limit_usage=limit_usage):
+                server = poc_server.LoopbackLiveServer()
+                original = server.engine.send
+                def inject_usage(message):
+                    original(message)
+                    if limit_usage and json.loads(message)["type"] == "session.input_audio.append":
+                        server.engine.emit({"type": "session.usage.updated", "usage": {"seconds": 1}})
+                server.engine.send = inject_usage
+                calls = []
+                def loopback(**kwargs):
+                    calls.append(kwargs)
+                    ai = OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{server.port}/v1/live/sessions")
+                    ai.transport = BoundedWebSocketTransport(ai.transport)
+                    return ai
+                args = live_trial.parser().parse_args(["--live", "--model", "chosen-model", "--voice", "chosen-voice",
+                    "--max-elapsed", "2", "--max-usage-seconds", "1", "--budget-condition", "chosen", "--key-stdin"])
+                try:
+                    result = live_trial.run(args, connector=loopback, stdin=io.StringIO("synthetic-only\n"))
+                    self.assertEqual(len(calls), 1)
+                    self.assertEqual(result["reason"], "usage-limit" if limit_usage else "elapsed-limit")
+                    self.assertEqual(result["finalization"], "closed")
+                    self.assertGreater(len(server.engine.inputs), 0)
+                    self.assertEqual(server.commands[0], "session.start")
+                    self.assertEqual(server.commands[-1], "session.close")
+                    self.assertNotIn("synthetic-only", json.dumps(result))
+                    self.assertFalse(result["monetary_cap_guaranteed"])
+                finally:
+                    server.close()
+
+    def test_trial_key_file_permissions_and_unconfirmed_close(self):
+        import check_poc
+        import live_trial
+        import poc_server
+        from live_transport import BoundedWebSocketTransport
+        runs = check_poc.PRIVATE / "runs"; runs.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="trial-", dir=runs) as directory:
+            key = Path(directory) / "key"; key.write_text("synthetic-only\n"); key.chmod(0o644)
+            args = live_trial.parser().parse_args(["--live", "--model", "model", "--voice", "voice", "--max-elapsed", "1.2",
+                "--max-usage-seconds", "1", "--budget-condition", "chosen", "--key-file", str(key)])
+            connector = Mock()
+            with self.assertRaises(ValueError): live_trial.run(args, connector=connector)
+            connector.assert_not_called()
+            key.chmod(0o600)
+            server = poc_server.LoopbackLiveServer()
+            original = server.engine.send
+            def no_final(message):
+                if json.loads(message)["type"] == "session.close":
+                    server.engine.stop.set()
+                    server.engine.emit({"type": "session.usage.updated", "usage": {"seconds": 0.7}})
+                else:
+                    original(message)
+            server.engine.send = no_final
+            def local(**kwargs):
+                self.assertEqual(kwargs["api_key"], "synthetic-only")
+                ai = OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{server.port}/v1/live/sessions")
+                ai.transport = BoundedWebSocketTransport(ai.transport)
+                return ai
+            try:
+                result = live_trial.run(args, connector=local)
+                self.assertEqual(result["reason"], "elapsed-limit")
+                self.assertEqual(result["finalization"], "unconfirmed")
+                self.assertEqual(result["usage_seconds"], 0.7)
+                self.assertEqual(list(server.commands).count("session.close"), 1)
+            finally:
+                server.close()
+
+    def test_nonregular_trial_key_file_is_rejected_without_waiting_for_writer(self):
+        import check_poc
+        runs = check_poc.PRIVATE / "runs"; runs.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="key-input-", dir=runs) as directory:
+            fifo = Path(directory) / "not-a-key-file"
+            os.mkfifo(fifo, 0o600)
+            # A subprocess bounds this regression even against the old blocking
+            # open; no writer, key, external connection or device is involved.
+            code = f"""
+import sys
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})
+from unittest.mock import Mock
+import live_trial
+connector = Mock()
+args = live_trial.parser().parse_args(['--live', '--model', 'fixture', '--voice', 'fixture',
+    '--max-elapsed', '1', '--max-usage-seconds', '1', '--budget-condition', 'fixture',
+    '--key-file', sys.argv[1]])
+try:
+    live_trial.run(args, connector=connector)
+except ValueError:
+    connector.assert_not_called()
+else:
+    raise AssertionError('nonregular key input was accepted')
+"""
+            result = subprocess.run([sys.executable, "-B", "-c", code, str(fifo)],
+                                    capture_output=True, text=True, timeout=2)
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mock_boundary_is_not_recognition_and_discards_output(self):
+        ai = MockVoiceAI(); ai.start(); ai.append_audio(bytes(320))
+        self.assertEqual(len(ai.receive().audio), 320)
+        ai.append_audio(bytes(320)); ai.stop_audio()
+        self.assertEqual(ai.receive().audio, b"")
+
+    def test_actual_loopback_websocket_lifecycle(self):
+        for finalized in (True, False):
+            with self.subTest(finalized=finalized):
+                self.check_loopback_finalization(finalized)
+
+    def check_loopback_finalization(self, finalized):
+        failures = []
+        def handler(ws):
+            try:
+                self.assertEqual(json.loads(ws.recv())["type"], "session.start")
+                ws.send(json.dumps({"type": "session.started", "session": {"id": "mock_ws"}}))
+                event = json.loads(ws.recv())
+                self.assertEqual(event["type"], "session.input_audio.append")
+                ws.send(json.dumps({"type": "session.output_audio.delta", "delta": event["audio"]}))
+                self.assertEqual(json.loads(ws.recv())["type"], "session.close")
+                if finalized:
+                    ws.send(json.dumps({"type": "session.closed", "usage": {"seconds": 0.02}, "reason": "client_close"}))
+                else:
+                    ws.close()
+            except Exception as error:
+                failures.append(error)
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); sock.listen()
+        port = sock.getsockname()[1]
+        with serve(handler, sock=sock, close_timeout=1) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            ai = OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{port}/v1/live/sessions")
+            try:
+                ai.start(); self.assertEqual(ai.receive().kind, "started")
+                ai.append_audio(struct.pack("<" + "h" * 160, *([1000] * 160)))
+                self.assertEqual(len(ai.receive().audio), 320)
+                self.assertEqual(ai.close(), finalized)
+                self.assertEqual(ai.state, "closed" if finalized else "finalization-unconfirmed")
+                self.assertEqual(ai.usage_seconds, 0.02 if finalized else None)
+                self.assertEqual(ai.transport.state.name, "CLOSED")
+            finally:
+                ai.transport.close(); server.shutdown(); thread.join(timeout=3)
+        if failures: raise failures[0]
+
+    def test_actual_websocket_loss_during_close_is_unconfirmed_not_success(self):
+        def handler(ws):
+            json.loads(ws.recv())
+            ws.send(json.dumps({"type": "session.started", "session": {"id": "mock_lost"}}))
+            json.loads(ws.recv())
+            # The transport closes without the required session.closed event.
+            ws.close()
+        sock = socket.socket(); sock.bind(("127.0.0.1", 0)); sock.listen()
+        port = sock.getsockname()[1]
+        with serve(handler, sock=sock, close_timeout=1) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+            ai = OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{port}/v1/live/sessions")
+            try:
+                ai.start(); ai.receive()
+                self.assertFalse(ai.close(0.2))
+                self.assertFalse(ai.finalized)
+                self.assertEqual(ai.state, "finalization-unconfirmed")
+            finally:
+                ai.transport.close(); server.shutdown(); thread.join(timeout=3)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

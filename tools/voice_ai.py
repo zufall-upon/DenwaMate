@@ -1,0 +1,1176 @@
+"""Exchangeable voice boundary. GPT-Live wire contract; no production dialer.
+
+Verified against OpenAI's Live WebSocket/session guides on 2026-11-10.
+connect_local() only opens loopback fixture sockets. connect_authorized() is
+disabled by default and used by the separate explicitly opted-in trial runner.
+The current console never calls it and has no real-API or key setting.
+"""
+from dataclasses import dataclass
+import base64
+import copy
+from collections import OrderedDict, deque
+import hashlib
+import json
+import math
+import socket
+import ssl
+import struct
+import threading
+import time
+from typing import Protocol
+from urllib.parse import urlsplit
+import uuid
+from websockets.exceptions import ConnectionClosed, InvalidStatus
+from api_budget import OUTPUT_TOKENS
+import media_diagnostics as md
+
+RECEPTION_INSTRUCTIONS = ("固定挨拶はアプリが再生するため繰り返さない。氏名・用件・折り返し先について、"
+    "辞退済みを再質問せず不足だけ短く尋ねる。訂正は新候補、辞退は辞退のまま。"
+    "各項目を自然に確認し、同じ質問の反復は避ける。確認できなければ未確認のままとし、確認済みや受付完了と断言しない。"
+    "曖昧な相槌やAIの復唱だけでは確認済みにしない。漢字を指定されていない氏名の漢字を推測しない。"
+    "電話番号は実際の発話に基づく数字を記録し、曖昧な桁だけ尋ねる。"
+    "用件には内容、期限、予算など相手が述べた必要条件も残す。"
+    "更新が拒否された場合は内部状態を確認し、相手の説明不足と決めつけて同じ質問を繰り返さない。"
+    "実際の発信番号が渡されていない場合は『この番号』を利用可能な折り返し先とみなさず、番号を尋ねる。"
+    "予約・契約・発信・外部操作をしない。")
+LIVE_RECEPTION_INSTRUCTIONS = RECEPTION_INSTRUCTIONS.split("。", 1)[1]
+LIVE_GREETING = ("今すぐ日本語で電話の挨拶をし、架空の試験用AI受付であると名乗って、"
+                 "ご用件を尋ねてから相手の話を聞いてください。実在の会社名は作らないでください。")
+LIVE_CONVERSATION_INSTRUCTIONS = ("落ち着いて自然に応対し、相手が話しているときや割り込んだときは遮らず聞き役に戻る。"
+    "質問は原則一度に一つ、不明な部分だけ聞き返す。")
+RESPONSES_DELEGATION_POLICY = ("\nDelegation policy:\n"
+    "Backend tools:\n- 発信者の根拠に基づく氏名・用件・折り返し先の受付更新を提案する。\n"
+    "Generate <|SpawnThinking|> when:\n"
+    "- 発信者がまとまった新情報、訂正、明示確認または辞退を述べたとき、受付更新を委譲する。"
+    "対象を明確に確認する返答は、短い肯定でも単なる相槌と混同しない。\n"
+    "Do not generate <|SpawnThinking|> when:\n"
+    "- 挨拶、単なる相槌、AIの復唱、不足項目を尋ねるだけのとき。\n"
+    "受付更新の結果を得る前に受付完了を断言しない。")
+RECEPTION_TOOL = {"type": "function", "name": "record_reception_update",
+    "description": "両側の会話と現在の受付情報を意味で理解し、用件・補足・訂正・確認状態を更新する。内容の判断はあなたが行い、アプリは通話・revision・保存を管理する。",
+    "parameters": {"type": "object", "properties": {
+        "field": {"type": "string", "enum": ["name", "purpose", "callback"]},
+        "operation": {"type": "string", "enum": ["set", "append", "confirm", "refuse", "review"],
+                      "description": "setは未確認候補の設定・訂正（同値でも確認を撤回）、appendは用件への補足、confirmはその項目への明確な了承、refuseは辞退。対象は文脈で判断する。最新発話の全項目の必要更新を適用した後、最後にreviewを呼ぶ。reviewは状態を変えず全体の整理済みを伝える。確認待ちを確認済みにはしない。"},
+        "value": {"type": "string", "description": "人が引き継げる自然な要約。言い換え・整理してよい。用件のsetは未撤回の期限・予算・急ぎか等も保つ。氏名の漢字や番号は創作しない。番号は発言に基づく数字。confirmは空文字で現在の項目・revisionの候補を指す。confirmで値を変更しない。refuse/reviewも空文字。"},
+        "revision": {"type": "integer", "minimum": 0, "description": "現在の項目revision。初期値0。結果を参照。"},
+        "evidence": {"type": "string", "description": "参照元の発信者の実際の言葉。assistantが間に届いたcaller断片も連結して参照できる。要約valueと同じ表現や最新発話の文字末尾は不要。同意の対象と後続の留保・補足・訂正は会話全体から判断する。reviewのfield/revisionは現在の任意の項目。"},
+        "question": {"type": "string", "description": "confirmではAI確認質問と両側の会話を踏まえ、何への了承かを判断して記す。定型文や疑問符は不要。他の操作は空文字。"},
+        "context_version": {"type": ["integer", "null"], "minimum": 0, "description": "直前のtool結果のcontext.version。初回・不明はnull。confirm/reviewにはアプリから返された現候補と会話を読み、留保・訂正を必要な項目へ適用した上でその版を指定する。nullや古い版なら現contextが返るので、相手に同じ説明を繰り返させず内部で読み直す。Live内部入力を見た証明ではない。"},
+    }, "required": ["field", "operation", "value", "revision", "evidence", "question", "context_version"], "additionalProperties": False}, "strict": True}
+PENDING_RECEPTION_SECONDS = 1.0
+PENDING_RECEPTION_LIMIT = 16
+
+# A wire payload cannot manufacture this local identity. Ordinary RuntimeError
+# from callbacks or transport processing must not be mistaken for a protocol
+# branch merely because it has a similar message.
+_RECEIVE_BRANCH_MARKER = object()
+
+
+def live_receive_error(branch, message, server_code='not_applicable', client_command='not_applicable',
+                       *, client_reference=None, response_reference=None, continuation_context=None):
+    error = RuntimeError(message)
+    error._denwamate_branch_marker = _RECEIVE_BRANCH_MARKER
+    error._denwamate_branch = branch
+    error._denwamate_server_code = server_code
+    error._denwamate_client_command = client_command
+    error._denwamate_client_reference = client_reference
+    error._denwamate_response_reference = response_reference
+    error._denwamate_continuation_context = continuation_context
+    return error
+
+
+class SentLiveCommands:
+    """Bounded, connection-local event correlation; never retain wire IDs/text.
+
+    Control IDs are retained without eviction until the fixed table is full,
+    so a reused ID is permanently ambiguous. Locally generated audio IDs live
+    in a separate rolling table because audio packets are frequent. Only keyed
+    fingerprints and fixed command kinds are kept, never the IDs themselves.
+    """
+    CONTROL_LIMIT = 256
+    AUDIO_LIMIT = 1024
+    GENERATED_PREFIX = 'denwamate_auto_'
+
+    def __init__(self):
+        self._key = uuid.uuid4().bytes
+        self._lock = threading.Lock()
+        self._control = {}
+        self._audio = OrderedDict()
+
+    def _digest(self, event_id):
+        if type(event_id) is not str or not event_id or len(event_id) > 512:
+            return None
+        return hashlib.blake2s(event_id.encode('utf-8', 'surrogatepass'),
+                               key=self._key, digest_size=16).digest()
+
+    def record(self, event_id, command, *, generated=False, continuation_context=None):
+        digest = self._digest(event_id)
+        if digest is None or type(command) is not str or command not in md.LIVE_CLIENT_COMMANDS:
+            return None
+        context = (copy.deepcopy(continuation_context) if command == 'response.create' and
+                   md.valid_continuation_context(continuation_context) else None)
+        with self._lock:
+            # A caller-supplied ID must not impersonate our generated namespace.
+            if not generated and event_id.startswith(self.GENERATED_PREFIX):
+                for table in (self._control, self._audio):
+                    if digest in table:
+                        table[digest] = None
+                return None
+            audio = generated and command == 'session.input_audio.append'
+            table = self._audio if audio else self._control
+            for existing in (self._control, self._audio):
+                if digest in existing:
+                    existing[digest] = None  # duplicate is not attributable
+                    return None
+            if audio:
+                if len(table) >= self.AUDIO_LIMIT:
+                    table.popitem(last=False)
+                table[digest] = (command, context)
+            elif len(table) < self.CONTROL_LIMIT:
+                table[digest] = (command, context)
+            else:
+                return None
+        return (audio, digest)
+
+    def failed(self, token):
+        if token is not None:
+            audio, digest = token
+            with self._lock:
+                table = self._audio if audio else self._control
+                if digest in table:
+                    table[digest] = None
+
+    def correlate_detail(self, nested, outer=None):
+        # The nested error.client_event_id identifies the rejected command.
+        # A contradictory outer client_event_id makes the association unsafe.
+        if nested is None:
+            return 'unknown', 'missing', None
+        digest = self._digest(nested)
+        if digest is None:
+            return 'unknown', 'invalid', None
+        if outer is not None and (type(outer) is not str or outer != nested):
+            return 'unknown', 'conflicting', None
+        with self._lock:
+            for table in (self._control, self._audio):
+                if digest in table:
+                    entry = table[digest]
+                    if entry is None:
+                        return 'unknown', 'ambiguous', None
+                    command, context = entry
+                    return command, 'matched', copy.deepcopy(context)
+            # This includes unsent IDs, a full control table and evicted audio.
+            return 'unknown', 'untracked', None
+
+    def correlate(self, nested, outer=None):
+        return self.correlate_detail(nested, outer)[:2]
+
+    def command(self, nested, outer=None):
+        return self.correlate(nested, outer)[0]
+
+# Counts are local observations, not acknowledgements from Live or Responses.
+DELEGATION_COUNT_LIMIT = 65535
+DELEGATION_COUNTS = ("delegation_created", "duplicate_delegation", "response_events", "response_created",
+    "response_completed", "function_call_completed", "duplicate_function_call", "pending_created",
+    "evidence_matched", "rust_accepted", "rust_rejected", "rust_result_unknown", "proposal_applied",
+    "proposal_rejected", "receipt_sent", "receipt_send_failed", "continuation_sent", "continuation_send_failed")
+REJECTION_CLASSES = ("revision", "evidence_missing", "evidence_ambiguous", "evidence_rejected",
+    "confirmation_evidence", "retired", "invalid_arguments", "unknown_function", "capacity",
+    "ambiguous_delegation", "not_connected", "other")
+REJECTION_REASONS = {"caller evidence timeout": "evidence_missing", "caller evidence ambiguous": "evidence_ambiguous",
+    "AI segment retired": "retired", "invalid arguments": "invalid_arguments", "unknown function": "unknown_function",
+    "pending capacity exceeded": "capacity", "ambiguous delegation": "ambiguous_delegation",
+    "reception not connected": "not_connected"}
+REJECTION_RESULTS = {"error:revision": "revision", "error:evidence": "evidence_rejected",
+    "error:evidence-order": "evidence_rejected", "error:purpose-context": "evidence_rejected",
+    "error:confirmation-evidence": "confirmation_evidence",
+    "error:frozen": "retired", "error:tool-capacity": "capacity"}
+
+STARTUP_STAGES = ("connect_attempt", "ws_established", "session_start_sent", "session_started")
+STARTUP_FAILURES = frozenset(("timeout", "dns", "tls", "connection_refused", "http_rejected",
+                              "session_rejected", "thread_start", "unknown"))
+
+
+def observed_responses_reached(status, limit):
+    """Use observed created/completed counters as a stop request, not a server cap."""
+    observation = status.get('delegation_observation') or {}
+    counts = observation.get('counts') or {}
+    if observation.get('availability') != 'observed' or not isinstance(counts, dict):
+        return False
+    return any(type(value) is int and value >= limit for value in
+               (counts.get('response_created'), counts.get('response_completed')))
+
+
+def startup_failure(error):
+    """Classify by exception type only; never stringify exceptions or responses."""
+    if isinstance(error, TimeoutError):
+        return "timeout", None
+    if isinstance(error, socket.gaierror):
+        return "dns", None
+    if isinstance(error, ssl.SSLError):
+        return "tls", None
+    if isinstance(error, ConnectionRefusedError):
+        return "connection_refused", None
+    if isinstance(error, InvalidStatus):
+        try:
+            status = error.response.status_code
+        except Exception:
+            status = None
+        return "http_rejected", status if type(status) is int and 100 <= status <= 599 else None
+    return "unknown", None
+
+
+def clean_startup_diagnostic(value):
+    """Detach and validate the fixed public shape, including untrusted callers."""
+    if type(value) is not dict:
+        return None
+    stage, failure, status = value.get("stage"), value.get("failure"), value.get("http_status")
+    stage = stage if type(stage) is str and stage in STARTUP_STAGES else None
+    failure = failure if type(failure) is str and failure in STARTUP_FAILURES else None
+    status = status if failure == "http_rejected" and type(status) is int and 100 <= status <= 599 else None
+    raw_times = value.get("elapsed_seconds")
+    times = {}
+    previous = None
+    for index, name in enumerate(STARTUP_STAGES):
+        item = raw_times.get(name) if type(raw_times) is dict else None
+        try:
+            valid = (stage is not None and index <= STARTUP_STAGES.index(stage) and
+                     type(item) in (int, float) and math.isfinite(item) and 0 <= item <= 86400 and
+                     (previous is None or item >= previous))
+        except OverflowError:
+            valid = False
+        times[name] = round(item, 3) if valid else None
+        if valid:
+            previous = item
+    return {"stage": stage, "failure": failure, "http_status": status, "elapsed_seconds": times}
+
+
+class StartupDiagnostics:
+    """Per-attempt observations; clocks are offsets, not wall times or payloads."""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.origin = None
+        self.stage = None
+        self.failure = None
+        self.http_status = None
+        self.times = {}
+
+    def mark(self, stage):
+        if stage not in STARTUP_STAGES:
+            return
+        with self.lock:
+            # Do not infer a preceding stage or overwrite a later observation.
+            if stage != "connect_attempt" and self.stage is None:
+                return
+            if self.stage is not None and STARTUP_STAGES.index(stage) <= STARTUP_STAGES.index(self.stage):
+                return
+            self.stage = stage
+            try:
+                now = time.monotonic()
+                if type(now) not in (int, float) or not math.isfinite(now):
+                    return
+                if stage == "connect_attempt":
+                    self.origin = now
+                elapsed = now - self.origin if self.origin is not None else None
+                if (type(elapsed) in (int, float) and math.isfinite(elapsed) and 0 <= elapsed <= 86400 and
+                        all(previous is None or elapsed >= previous for previous in self.times.values())):
+                    self.times[stage] = elapsed
+            except Exception:
+                pass
+
+    def fail(self, error=None, *, code=None):
+        failure, status = startup_failure(error) if code is None else (code, None)
+        with self.lock:
+            if self.failure is None:
+                self.failure = failure if failure in STARTUP_FAILURES else "unknown"
+                self.http_status = status
+
+    def snapshot(self):
+        with self.lock:
+            return clean_startup_diagnostic({"stage": self.stage, "failure": self.failure,
+                                             "http_status": self.http_status, "elapsed_seconds": dict(self.times)})
+
+
+class Transport(Protocol):
+    def send(self, message: str): ...
+    def recv(self, timeout: float): ...
+    def close(self): ...
+
+
+class _ReceivePollTimeout(TimeoutError):
+    """Only an idle transport recv, never a timeout while processing its event."""
+
+
+@dataclass
+class VoiceEvent:
+    kind: str
+    audio: bytes = b""
+    text: str = ""
+    start_ms: int | None = None
+    end_ms: int | None = None
+    segment: str = "ai"
+    client_event_id: str | None = None
+    arrival_sequence: int | None = None
+    received_after_gate: bool | None = None
+
+
+class VoiceAI(Protocol):
+    def start(self): ...
+    def append_audio(self, pcm: bytes): ...
+    def receive(self, timeout: float = 2) -> VoiceEvent: ...
+    def stop_audio(self): ...
+    def close(self, timeout: float = 2) -> bool: ...
+
+
+def encode_ulaw(pcm):
+    if len(pcm) % 2:
+        raise ValueError("PCM requires complete 16-bit samples")
+    out = bytearray()
+    for (sample,) in struct.iter_unpack("<h", pcm):
+        value = min(abs(sample), 32635) + 132
+        exponent = max(0, min(7, value.bit_length() - 8))
+        code = (0x80 if sample < 0 else 0) | exponent << 4 | ((value >> (exponent + 3)) & 15)
+        out.append((~code) & 255)
+    return bytes(out)
+
+
+def decode_ulaw(data):
+    result = bytearray()
+    for byte in data:
+        code = (~byte) & 255
+        value = ((((code & 15) << 3) + 132) << ((code >> 4) & 7)) - 132
+        result.extend(struct.pack("<h", -value if code & 128 else value))
+    return bytes(result)
+
+
+class MockVoiceAI:
+    """Synthetic tone or fixed speech clip; never recognition or understanding."""
+    def __init__(self, fixture=None):
+        self.active = False
+        self.position = 0
+        self.pending = b""
+        self.clip = None
+        if fixture is not None:
+            from speech_media import ClipCycle
+            self.clip = ClipCycle(fixture)
+
+    def start(self):
+        self.active = True
+
+    def append_audio(self, pcm):
+        if len(pcm) % 2:
+            raise ValueError("partial PCM sample")
+        if self.active:
+            count = len(pcm) // 2
+            samples = self.clip.take(count) if self.clip else [
+                round(9000 * math.sin(2 * math.pi * 660 * (self.position + i) / 8000))
+                for i in range(count)]
+            self.pending = struct.pack("<" + "h" * count, *samples)
+            self.position += count
+
+    def receive(self, timeout=2):
+        audio, self.pending = self.pending, b""
+        return VoiceEvent("audio", audio=audio)
+
+    def stop_audio(self):
+        self.active = False
+        self.pending = b""
+
+    def close(self, timeout=2):
+        self.stop_audio()
+        return True
+
+
+class OpenAILiveAdapter:
+    """Stateful GPT-Live adapter, using PCMU/8k wire audio, PCM16/8k locally.
+
+    There is no key lookup, retry, or UI setting to enable billing. The prepared
+    real-network connector is programmatic, explicit and disabled by default;
+    a future runner must obtain actual permission, budget and stop conditions.
+    """
+    def __init__(self, transport: Transport):
+        self.transport = transport
+        self.startup_diagnostic = StartupDiagnostics()
+        self.state = "new"
+        self.audio_enabled = False
+        self.session_id = None
+        self.usage_seconds = None
+        self.finalized = False
+        # Local PoC identity, not a provider turn/fragment ID or DB record.
+        self.ai_segment_id = str(uuid.uuid4())
+        self.transcripts = deque(maxlen=100)
+        # Separate from the raw arrival ring once the AI audio gate closes.
+        self._frozen_transcripts = None
+        self.transcript_count = 0
+        self.transcript_after_gate_count = 0
+        self.transcript_revision = 0
+        self._transcript_lock = threading.Lock()
+        self._audio_gated = False
+        self._diagnostic_pcmu = None
+        self._diagnostic_pcm = None
+        self.delegation_mode = "client"
+        self.reception_fragment = None
+        self.reception_proposal = None
+        self.reception_complete_hook = None
+        # Local successful tool-output delivery, not provider/model read proof.
+        self._reception_context_delivered = None
+        self.transcript_observer = None
+        self.transcript_archive = None
+        self.delegations = {}
+        self.tool_calls = {}
+        self.backend_usage = []
+        self._backend_usage_unknown = False
+        self.delegation_diagnostics = deque(maxlen=100)
+        self.reception_audit = deque(maxlen=512)
+        # Only the incoming runner's captured opt-in can install this observer.
+        # Its records contain references, never raw backend arguments.
+        self.reception_diagnostics = deque(maxlen=512)
+        self.reception_diagnostic_observer = None
+        self._pending_lock = threading.RLock()
+        self._pending_reception = {}
+        self._close_lock = threading.Lock()
+        self._observation_lock = threading.Lock()
+        self._observation_started = False
+        self._observation_counts = dict.fromkeys(DELEGATION_COUNTS, 0)
+        self._observation_rejections = dict.fromkeys(REJECTION_CLASSES, 0)
+        self._observation_saturated = False
+        self._sent_commands = SentLiveCommands()
+
+    def _observe(self, name, *, rejection=False):
+        # Only locally selected keys are accepted; never retain a wire value.
+        with self._observation_lock:
+            counts = self._observation_rejections if rejection else self._observation_counts
+            if name not in counts:
+                return
+            if counts[name] < DELEGATION_COUNT_LIMIT:
+                counts[name] += 1
+            else:
+                self._observation_saturated = True
+
+    def observe_rust_result(self, reply):
+        """Record only the outcome of an actual RAPPLYS, not its payload."""
+        if isinstance(reply, str) and reply.startswith("applied:"):
+            self._observe("rust_accepted")
+        elif isinstance(reply, str) and reply.startswith("error:"):
+            self._observe("rust_rejected")
+        else:
+            self._observe("rust_result_unknown")
+
+    def delegation_observation(self):
+        """Detached, bounded per-session counts; absent observations are not zeros."""
+        with self._observation_lock:
+            if not self._observation_started:
+                return {"availability": "not_observed", "counts": None, "rejections": None, "stages": None}
+            if self.delegation_mode != "responses":
+                return {"availability": "not_applicable", "counts": None, "rejections": None, "stages": None}
+            counts, rejects = dict(self._observation_counts), dict(self._observation_rejections)
+            def stage(observed, upstream):
+                return "observed" if observed else ("not_observed" if upstream else "not_reached")
+            evidence = (counts["evidence_matched"] or counts["pending_created"] or
+                        rejects["evidence_missing"] or rejects["evidence_ambiguous"])
+            rust = counts["rust_accepted"] + counts["rust_rejected"]
+            stages = {"delegation": "observed" if counts["delegation_created"] else "not_observed",
+                "responses": stage(counts["response_events"], counts["delegation_created"]),
+                "function_call": stage(counts["function_call_completed"], counts["response_events"]),
+                "evidence": stage(evidence, counts["function_call_completed"]),
+                "rust": ("observed" if rust else "unknown" if counts["rust_result_unknown"] else
+                         "not_observed" if counts["evidence_matched"] else "not_reached"),
+                "receipt": stage(counts["receipt_sent"] + counts["receipt_send_failed"], counts["function_call_completed"]),
+                "continuation": stage(counts["continuation_sent"] + counts["continuation_send_failed"], counts["response_completed"])}
+            return {"availability": "observed", "counts": counts, "rejections": rejects,
+                    "stages": stages, "count_limit": DELEGATION_COUNT_LIMIT, "saturated": self._observation_saturated}
+
+    def transcript_snapshot(self):
+        """Detached bounded fragments in arrival order; times are session-relative.
+
+        received_after_gate is only the local receive/gate observation. It says
+        nothing about a human turn, generation time or audible playback.
+        """
+        return self.transcript_view()["fragments"]
+
+    def transcript_view(self):
+        """Detached window and counters captured under the same lock."""
+        return self._transcript_view(visible=False)
+
+    def visible_transcript_view(self):
+        """Bounded AI-segment display, frozen independently of later arrivals."""
+        return self._transcript_view(visible=True)
+
+    def _transcript_view(self, *, visible):
+        with self._transcript_lock:
+            events = self._frozen_transcripts if visible and self._frozen_transcripts is not None else self.transcripts
+            fragments = [{"speaker": "caller" if event.kind == "caller_text" else "assistant",
+                          "text": event.text, "start_ms": event.start_ms, "end_ms": event.end_ms,
+                          "arrival_sequence": event.arrival_sequence,
+                          "received_after_gate": event.received_after_gate, "segment": event.segment,
+                          "ai_segment_id": self.ai_segment_id, "live_session_id": self.session_id}
+                         for event in events]
+            return {"fragments": copy.deepcopy(fragments), "received_count": self.transcript_count,
+                    "late_count": self.transcript_after_gate_count, "revision": self.transcript_revision,
+                    "capacity": self.transcripts.maxlen}
+
+    def clear_transcripts(self):
+        """Forget this window without recycling fragment identities."""
+        with self._transcript_lock:
+            self.transcripts.clear()
+            if self._frozen_transcripts is not None:
+                self._frozen_transcripts.clear()
+            self.transcript_revision += 1
+
+    @classmethod
+    def connect_local(cls, url):
+        parsed = urlsplit(url)
+        if parsed.scheme != "ws" or parsed.hostname not in {"127.0.0.1", "::1"} or parsed.username or parsed.password or parsed.query:
+            raise ValueError("only literal loopback mock WebSocket endpoints are enabled")
+        from websockets.sync.client import connect
+        return cls(connect(url, proxy=None, open_timeout=2, close_timeout=1, max_size=262144))
+
+    @classmethod
+    def connect_authorized(cls, *, api_key=None, allow_network=False, open_timeout=5):
+        """Prepare a transport only; don't start a session or infer permission.
+
+        The mock Console/UI never invokes this. Passing True isn't evidence of
+        authorization or a billing cap. A separate runner must supply the key
+        directly and enforce its agreed run/stop conditions separately.
+        Tests replace connect with a fake; this path hasn't contacted OpenAI.
+        """
+        if allow_network is not True:
+            raise PermissionError("real Live connection requires explicit authorization")
+        if not isinstance(api_key, str) or not api_key or any(not 33 <= ord(c) <= 126 for c in api_key):
+            raise ValueError("an explicit nonempty API key is required")
+        import logging
+        from websockets.sync.client import connect
+        from live_transport import BoundedWebSocketTransport
+        # Library DEBUG handshakes can contain Authorization. Don't attach this
+        # connection to ambient debug loggers or expose raw handshake failures.
+        logger = logging.Logger("denwamate.live.transport", level=logging.WARNING)
+        logger.addHandler(logging.NullHandler())
+        logger.propagate = False
+        connection = None
+        transport = None
+        diagnostic = StartupDiagnostics()
+        diagnostic.mark("connect_attempt")
+        try:
+            connection = connect("wss://api.openai.com/v1/live/sessions",
+                                 additional_headers={"Authorization": "Bearer " + api_key},
+                                 ssl=ssl.create_default_context(), proxy=None,
+                                 compression=None, open_timeout=open_timeout, close_timeout=1,
+                                 max_size=262144, logger=logger)
+            diagnostic.mark("ws_established")
+            transport = BoundedWebSocketTransport(connection)
+            adapter = cls(transport)
+            adapter.startup_diagnostic = diagnostic
+            return adapter
+        except Exception as error:
+            diagnostic.fail(error)
+            if transport is not None or connection is not None:
+                try:
+                    (transport if transport is not None else connection).close()
+                except Exception:
+                    pass
+            safe_error = RuntimeError("Live WebSocket connection preparation failed")
+            safe_error.startup_diagnostic = diagnostic.snapshot()
+            raise safe_error from None
+
+    def send(self, event, *, continuation_context=None):
+        kind = event.get('type')
+        generated = type(kind) is str and kind in md.LIVE_CLIENT_COMMANDS and 'event_id' not in event
+        if generated:
+            event = {**event, 'event_id': SentLiveCommands.GENERATED_PREFIX + uuid.uuid4().hex}
+        token = self._sent_commands.record(event.get('event_id'), kind, generated=generated,
+            continuation_context=continuation_context if self.delegation_mode == 'responses' else None)
+        try:
+            self.transport.send(json.dumps(event, ensure_ascii=False))
+        except Exception:
+            self._sent_commands.failed(token)
+            raise
+
+    def enable_short_output_capture(self):
+        """Opt in before start; bounded to the first eight seconds of Live output."""
+        if self.state != "new" or self._diagnostic_pcmu is not None:
+            raise ValueError("capture must be selected before session start")
+        self._diagnostic_pcmu, self._diagnostic_pcm = bytearray(), bytearray()
+
+    def short_output_capture(self):
+        with self._transcript_lock:
+            if self._diagnostic_pcmu is None:
+                return None
+            return bytes(self._diagnostic_pcmu), bytes(self._diagnostic_pcm)
+
+    def start(self, *, model="gpt-live-1", voice="marin", backend_model=None, live_greeting=False):
+        starting = self.state == "new"
+        try:
+            return self._start(model=model, voice=voice, backend_model=backend_model, live_greeting=live_greeting)
+        except Exception as error:
+            if starting:
+                self.startup_diagnostic.fail(error)
+            raise
+
+    def _start(self, *, model="gpt-live-1", voice="marin", backend_model=None, live_greeting=False):
+        if self.state != "new":
+            raise RuntimeError("session already started")
+        if backend_model is not None and (not isinstance(backend_model, str) or not backend_model.strip()):
+            raise ValueError("explicit backend model required for Responses delegation")
+        if type(live_greeting) is not bool:
+            raise ValueError("explicit greeting mode required")
+        self.live_greeting = live_greeting
+        reception = LIVE_RECEPTION_INSTRUCTIONS if live_greeting else RECEPTION_INSTRUCTIONS
+        delegation = {"type": "client"}
+        self.delegation_mode = "client"
+        if backend_model is not None:
+            self.delegation_mode = "responses"
+            delegation = {"type": "responses", "responses": {"model": backend_model,
+                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。途中の単一項目の成功を全体完了とみなさない。review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。" + reception,
+                "tools": [RECEPTION_TOOL], "tool_choice": "auto", "parallel_tool_calls": False,
+                "max_output_tokens": OUTPUT_TOKENS}}
+        session = {
+            "model": model, "store": False,
+            "instructions": "日本語で短く電話受付をする。" + LIVE_CONVERSATION_INSTRUCTIONS + reception +
+                            (RESPONSES_DELEGATION_POLICY if backend_model is not None else ""),
+            "audio": {"format": {"type": "audio/pcmu", "rate": 8000}, "output": {"voice": voice}},
+            "delegation": delegation,
+        }
+        if live_greeting:
+            session["input"] = [{"type": "message", "role": "developer",
+                                 "content": [{"type": "input_text", "text": LIVE_GREETING}]}]
+        self.send({"type": "session.start", "event_id": "denwamate_start", "session": session})
+        self.startup_diagnostic.mark("session_start_sent")
+        self.state = "starting"
+
+    def append_instructions(self, content, event_id):
+        """Request context repair; neither this send nor its ack proves playback."""
+        if self.state != "active" or not isinstance(content, str) or not content.strip() or not isinstance(event_id, str) or not event_id:
+            raise ValueError("active session, instruction and event_id required")
+        self.send({"type": "session.instructions.append", "event_id": event_id,
+                   "delegation_id": None, "content": content})
+
+    def append_audio(self, pcm):
+        if self.state != "active" or not self.audio_enabled:
+            return False
+        self.send({"type": "session.input_audio.append", "audio": base64.b64encode(encode_ulaw(pcm)).decode("ascii")})
+        return True
+
+    def receive(self, timeout=2):
+        try:
+            return self._receive(timeout)
+        except _ReceivePollTimeout:
+            # Short receive polls are expected; the startup deadline owns timeout.
+            raise
+        except Exception as error:
+            processing_timeout = isinstance(error, TimeoutError)
+            if processing_timeout:
+                # Proposal/control and result-send timeouts may follow an
+                # applied operation. They are faults, not an idle receive poll.
+                error = RuntimeError("Live event processing timed out")
+            if self.state == "starting":
+                self.startup_diagnostic.fail(error)
+            # Snapshot the local state at the exception, before this receiver
+            # asks the peer to gate. Locks are sampled separately; another
+            # thread can still have gated concurrently. No wire payload is kept.
+            marked = getattr(error, '_denwamate_branch_marker', None) is _RECEIVE_BRANCH_MARKER
+            branch = error._denwamate_branch if marked else 'unknown'
+            server_code = error._denwamate_server_code if marked else 'not_applicable'
+            client_command = error._denwamate_client_command if marked else 'not_applicable'
+            with self._transcript_lock:
+                state = self.state if self.state in md.LIVE_STATES else 'unknown'
+                mode = self.delegation_mode if self.delegation_mode in ('client', 'responses') else 'unknown'
+                enabled, gated = self.audio_enabled, self._audio_gated
+            with self._pending_lock:
+                pending = len(self._pending_reception)
+            detail = {'branch': branch, 'server_code': server_code, 'client_command': client_command, 'state': state,
+                      'delegation_mode': mode, 'audio_enabled': enabled, 'audio_gated': gated,
+                      'pending_count': pending}
+            if marked and error._denwamate_client_reference is not None:
+                detail['client_reference'] = error._denwamate_client_reference
+            if marked and error._denwamate_response_reference is not None:
+                detail['response_reference'] = error._denwamate_response_reference
+            if marked and error._denwamate_continuation_context is not None:
+                detail['continuation_context'] = copy.deepcopy(error._denwamate_continuation_context)
+            if md.valid_live_receive(detail):
+                try:
+                    error._denwamate_receive_diagnostic = detail
+                except (AttributeError, TypeError):
+                    pass
+            if processing_timeout:
+                raise error from None
+            raise
+
+    def _receive(self, timeout=2):
+        self._retry_pending_reception()
+        with self._pending_lock:
+            if self._pending_reception:
+                deadline = min(item["deadline"] for item in self._pending_reception.values())
+                timeout = min(timeout, max(0.001, deadline - time.monotonic()))
+        try:
+            raw = self.transport.recv(timeout=timeout)
+        except TimeoutError:
+            self._retry_pending_reception()
+            raise _ReceivePollTimeout("Live receive poll timed out") from None
+        # The local gate observation and transcript insertion are one atomic
+        # operation relative to gate/clear. Otherwise a pre-gate receive can
+        # be inserted after the display freeze, or reappear after a clear.
+        with self._transcript_lock:
+            received_after_gate = self._audio_gated
+            event = json.loads(raw)
+            if not isinstance(event, dict):
+                raise ValueError("Live event must be a JSON object")
+            kind = event.get("type")
+            if kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
+                item = VoiceEvent("caller_text" if "input_transcript" in kind else "assistant_text",
+                                  text=event["delta"], start_ms=event["start_ms"], end_ms=event["end_ms"],
+                                  received_after_gate=received_after_gate)
+                self.transcript_count += 1
+                item.arrival_sequence = self.transcript_count
+                if received_after_gate:
+                    self.transcript_after_gate_count += 1
+                self.transcripts.append(item)
+        if kind == "error":
+            # No full server message or outgoing credentials in diagnostic errors.
+            detail = event.get("error", {})
+            if not isinstance(detail, dict):
+                raise ValueError("Live error must be a JSON object")
+            if self.state == "starting":
+                self.startup_diagnostic.fail(code="session_rejected")
+            code = detail.get('code')
+            code = ('missing' if code is None else code if type(code) is str and code in
+                    md.LIVE_KNOWN_SERVER_CODES else 'other')
+            command, reference, context = self._sent_commands.correlate_detail(
+                detail.get('client_event_id'), event.get('client_event_id'))
+            raise live_receive_error('server_error', 'Live rejected command: ' + code, code, command,
+                                     client_reference=reference, continuation_context=context)
+        if kind == "session.started":
+            if self.state != "starting":
+                raise live_receive_error('unexpected_session_started', 'unexpected session.started')
+            session = event["session"]
+            if not isinstance(session, dict):
+                raise ValueError("Live session must be a JSON object")
+            with self._transcript_lock:
+                self.session_id = session["id"]
+                self.state = "active"
+                self.audio_enabled = not self._audio_gated
+                if self.live_greeting and self.audio_enabled:
+                    # Acknowledgement is not evidence of speech or playback.
+                    self.send({"type": "session.commentary.append", "event_id": "greeting_" + uuid.uuid4().hex,
+                               "delegation_id": None, "content": LIVE_GREETING})
+            with self._observation_lock:
+                self._observation_started = True
+            self.startup_diagnostic.mark("session_started")
+            return VoiceEvent("started")
+        if kind == "session.output_audio.delta":
+            if self.state == "starting":
+                raise live_receive_error('audio_before_started', 'audio before session.started')
+            with self._transcript_lock:
+                encoded = base64.b64decode(event["delta"], validate=True) if self.audio_enabled else b""
+                audio = decode_ulaw(encoded)
+                if self._diagnostic_pcmu is not None:
+                    count = min(len(encoded), 64000 - len(self._diagnostic_pcmu))
+                    self._diagnostic_pcmu.extend(encoded[:count])
+                    self._diagnostic_pcm.extend(audio[:count * 2])
+            return VoiceEvent("audio", audio=audio)
+        if kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
+            # The archive sees the original event, including arrivals after the
+            # local gate; neither it nor a display clear alters Rust evidence.
+            if self.transcript_archive is not None:
+                self.transcript_archive.append(self, item)
+            if item.kind == "caller_text" and not received_after_gate and self.reception_fragment:
+                self.reception_fragment(item.arrival_sequence, item.text)
+            if self.transcript_observer and not received_after_gate:
+                self.transcript_observer(item)
+            self._retry_pending_reception()
+            return item
+        if kind == "session.delegation.created" and self.delegation_mode == "responses":
+            if self.state not in {"active", "closing"}:
+                raise live_receive_error('delegation_before_started', 'delegation before session.started')
+            delegation = event.get("delegation")
+            if isinstance(delegation, dict) and delegation.get("target") == "responses" and isinstance(delegation.get("id"), str):
+                self._observe("delegation_created")
+                if delegation["id"] in self.delegations:
+                    self._observe("duplicate_delegation")
+                self.delegations.setdefault(delegation["id"], {"response": None, "calls": 0, "quarantined": False,
+                                                                 "pending": set(), "completed": False,
+                                                                 "receipts": 0, "receipt_classes": set()})
+            else:
+                self.delegation_diagnostics.append("invalid delegation")
+            return VoiceEvent("control")
+        if kind == "response.event" and self.delegation_mode == "responses":
+            if self.state not in {"active", "closing"}:
+                raise live_receive_error('response_before_started', 'response before session.started')
+            self._response_event(event, received_after_gate)
+            return VoiceEvent("control")
+        if kind == "session.instructions.appended":
+            return VoiceEvent("instructions_ack", client_event_id=event.get("client_event_id"),
+                              start_ms=event.get("start_ms"), end_ms=event.get("end_ms"))
+        if kind in {"session.usage.updated", "session.closed"}:
+            usage = event.get("usage", {})
+            if not isinstance(usage, dict):
+                raise ValueError("Live usage must be a JSON object")
+            seconds = usage.get("seconds", self.usage_seconds)
+            if seconds is not None:
+                try:
+                    valid = (not isinstance(seconds, bool) and isinstance(seconds, (float, int)) and
+                             math.isfinite(seconds) and seconds >= 0 and
+                             (self.usage_seconds is None or seconds >= self.usage_seconds))
+                except OverflowError:
+                    # A legal JSON integer can exceed isfinite's float range.
+                    valid = False
+                if not valid:
+                    raise ValueError("invalid cumulative Live usage")
+            self.usage_seconds = seconds
+            if kind == "session.closed":
+                self.finalized = True
+                self.state = "closed"
+                self.audio_enabled = False
+                return VoiceEvent("closed")
+            return VoiceEvent("usage")
+        if self.state == "starting":
+            raise live_receive_error('unexpected_startup_event', 'unexpected startup event')
+        return VoiceEvent("control")
+
+    def _response_event(self, envelope, after_gate):
+        with self._pending_lock:
+            self._response_event_locked(envelope, after_gate)
+
+    def _record_backend_usage(self, delegation_id, response_id, usage):
+        # An empty entry preserves unknown usage after a backend failure. It
+        # must not block later completions while the Live session is closing.
+        if any(item.get("response_id") == response_id for item in self.backend_usage):
+            self.delegation_diagnostics.append("duplicate response usage ignored")
+            return
+        self.backend_usage.append({"delegation_id": delegation_id, "response_id": response_id,
+                                   "usage": copy.deepcopy(usage)})
+
+    def _mark_backend_usage_unknown(self):
+        # The budget sanitizer treats this payload-free marker as unknown, not
+        # zero, and later valid usage must still be collected while closing.
+        if not self._backend_usage_unknown:
+            self.backend_usage.append({})
+            self._backend_usage_unknown = True
+
+    def _untracked_function_call(self, diagnostic, after_gate):
+        self.delegation_diagnostics.append(diagnostic)
+        self._mark_backend_usage_unknown()
+        if not after_gate and not self._audio_gated:
+            # There is no safe call/response association to return or retry.
+            # Do not let another delegation continue past the missing output.
+            raise live_receive_error('backend_call_untracked', 'Live function call could not be tracked')
+
+    def _response_event_locked(self, envelope, after_gate):
+        delegation_id, nested = envelope.get("delegation_id"), envelope.get("event")
+        self._observe("response_events")
+        if isinstance(nested, dict):
+            kind = nested.get("type")
+            if kind == "response.created": self._observe("response_created")
+            if kind == "response.completed": self._observe("response_completed")
+            if kind == "response.output_item.done" and isinstance(nested.get("item"), dict) and nested["item"].get("type") == "function_call":
+                self._observe("function_call_completed")
+            # A failed/incomplete Responses stream is not a completed response.
+            # Treat the nested error as a failure too, even without a reference;
+            # never copy its server-supplied text, IDs or other payload fields.
+            branches = {"response.failed": "backend_response_failed",
+                        "response.incomplete": "backend_response_incomplete", "error": "backend_error"}
+            if kind in branches:
+                response = nested.get("response")
+                response_id = response.get("id") if isinstance(response, dict) else None
+                if not isinstance(delegation_id, str) or not delegation_id or not isinstance(response_id, str) or not response_id:
+                    reference = 'missing'
+                elif delegation_id in self.delegations and self.delegations[delegation_id]['response'] == response_id:
+                    reference = 'matched'
+                else:
+                    reference = 'unmatched'
+                # Existing budget sanitization treats this payload-free marker
+                # as incomplete usage, not as a zero-cost completed response.
+                self._mark_backend_usage_unknown()
+                if after_gate or self._audio_gated:
+                    # The owner already stopped media. Retain the failure and
+                    # unknown cost, but keep draining within close's deadline
+                    # for other Responses usage and the Live closed event.
+                    self.delegation_diagnostics.append(branches[kind] + " after audio gate (" + reference + ")")
+                    return
+                raise live_receive_error(branches[kind], 'Live backend response did not complete',
+                                         response_reference=reference)
+        is_function_call = (isinstance(nested, dict) and nested.get('type') == 'response.output_item.done' and
+                            isinstance(nested.get('item'), dict) and nested['item'].get('type') == 'function_call')
+        if not isinstance(delegation_id, str) or not isinstance(nested, dict) or delegation_id not in self.delegations:
+            if is_function_call:
+                self._untracked_function_call('unknown delegation for function call', after_gate)
+            else:
+                self.delegation_diagnostics.append("unknown delegation or malformed event")
+            return
+        state = self.delegations[delegation_id]
+        kind = nested.get("type")
+        if state["quarantined"]:
+            if kind == "response.completed" and isinstance(nested.get("response"), dict):
+                response = nested["response"]
+                if isinstance(response.get("id"), str) and isinstance(response.get("usage"), dict):
+                    self._record_backend_usage(delegation_id, response["id"], response["usage"])
+            if is_function_call:
+                self._untracked_function_call('quarantined ambiguous delegation', after_gate)
+            else:
+                self.delegation_diagnostics.append("quarantined ambiguous delegation")
+            return
+        if kind == "response.created":
+            response = nested.get("response")
+            response_id = response.get("id") if isinstance(response, dict) else None
+            if not isinstance(response_id, str) or not response_id or state["response"] is not None:
+                self.delegation_diagnostics.append("invalid or concurrent response")
+                state["quarantined"] = True
+                for call_id, pending in list(self._pending_reception.items()):
+                    if pending["delegation"] != delegation_id:
+                        continue
+                    del self._pending_reception[call_id]
+                    state["pending"].discard(call_id)
+                    self._send_reception_result(call_id, {**pending["last"], "status": "rejected",
+                                                           "reason": "ambiguous delegation"}, pending["args"])
+            else:
+                state.update(response=response_id, calls=0, completed=False, receipts=0, receipt_classes=set())
+            return
+        if kind == "response.output_item.done":
+            item = nested.get("item")
+            if not isinstance(item, dict) or item.get("type") != "function_call":
+                return
+            call_id, name, arguments = item.get("call_id"), item.get("name"), item.get("arguments")
+            if state["response"] is None or not isinstance(call_id, str) or not call_id or len(call_id) > 256:
+                self._untracked_function_call('invalid function call identity', after_gate)
+                return
+            if call_id in self.tool_calls:
+                self._observe("duplicate_function_call")
+                if self.tool_calls[call_id] != (delegation_id, state["response"]):
+                    self._untracked_function_call('conflicting function call ownership', after_gate)
+                else:
+                    self.delegation_diagnostics.append("duplicate function call")
+                return
+            if len(self.tool_calls) >= 512:
+                self.delegation_diagnostics.append("function call capacity exceeded")
+                self._mark_backend_usage_unknown()
+                if after_gate or self._audio_gated:
+                    return
+                # Silently dropping a valid call can let another delegation
+                # continue while this required output is still missing.
+                raise live_receive_error('backend_call_capacity', 'Live function call capacity exceeded')
+            # A call ID is idempotent only within its original Response. A
+            # collision elsewhere cannot borrow that Response's result output.
+            self.tool_calls[call_id] = (delegation_id, state["response"])
+            if after_gate or self._audio_gated:
+                self.delegation_diagnostics.append("late function call from retired AI segment")
+                return
+            state["calls"] += 1
+            audit_args = None
+            if name not in {"record_reception_update", "propose_reception_update"}:
+                result = {"status": "rejected", "reason": "unknown function"}
+            else:
+                try:
+                    args = json.loads(arguments) if isinstance(arguments, str) else None
+                    if (not isinstance(args, dict) or set(args) - {"question", "context_version"} != {"field", "operation", "value", "revision", "evidence"}
+                        or ("context_version" in args and (name != "record_reception_update" or
+                            args["context_version"] is not None and
+                            (type(args["context_version"]) is not int or args["context_version"] < 0)))
+                        or args["field"] not in {"name", "purpose", "callback"}
+                        or args["operation"] not in ({"set", "append", "confirm", "refuse", "review"}
+                                                     if name == "record_reception_update" else {"set", "append", "confirm", "refuse"})
+                        or type(args["revision"]) is not int or args["revision"] < 0
+                        or not isinstance(args["value"], str) or not isinstance(args["evidence"], str)
+                        or not args["evidence"] or len(args["evidence"]) > 1024
+                        or not isinstance(args.get("question", ""), str) or len(args.get("question", "")) > 1024):
+                        raise ValueError("invalid arguments")
+                    # JSON permits escaped lone surrogates, but the Rust
+                    # protocol and retained transcript use UTF-8 text.
+                    for text in (args["value"], args["evidence"], args.get("question", "")):
+                        text.encode("utf-8")
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    result = {"status": "rejected", "reason": "invalid arguments"}
+                else:
+                    # Validation failures are recoverable tool rejections. A
+                    # callback failure can instead leave Rust's result unknown;
+                    # let the media owner gate it rather than blaming arguments
+                    # and continuing as if the proposal was rejected.
+                    # Only the advertised Luna tool selects semantic handling.
+                    # The old tool remains a compatibility path for scripted clients.
+                    if name == "record_reception_update":
+                        args["_semantic"] = True
+                    audit_args = args
+                    result = self.reception_proposal(delegation_id, call_id, args) if self.reception_proposal else {"status": "rejected", "reason": "reception not connected"}
+            if result.get("status") == "pending":
+                if len(self._pending_reception) >= PENDING_RECEPTION_LIMIT:
+                    result = {**result, "status": "rejected", "reason": "pending capacity exceeded"}
+                    self._send_reception_result(call_id, result, audit_args)
+                else:
+                    self._observe("pending_created")
+                    delay = (2.5 if result.get("reason") in {"caller reply still settling", "output interval not yet confirmed"}
+                             else PENDING_RECEPTION_SECONDS)
+                    self._pending_reception[call_id] = {"delegation": delegation_id, "args": args,
+                        "deadline": time.monotonic() + delay, "last": result}
+                    state["pending"].add(call_id)
+            else:
+                self._send_reception_result(call_id, result, audit_args)
+            # An applied proposal can invalidate an older pending revision.
+            self._retry_pending_reception()
+            return
+        if kind == "response.completed":
+            response = nested.get("response")
+            if not isinstance(response, dict) or response.get("id") != state["response"] or state["response"] is None:
+                self.delegation_diagnostics.append("unknown response completion")
+                return
+            if isinstance(response.get("usage"), dict):
+                self._record_backend_usage(delegation_id, state["response"], response["usage"])
+            state["completed"] = True
+            self._continue_response(state, after_gate, trigger='response_completed')
+
+    def _send_reception_result(self, call_id, result, audit_args=None):
+        if self.reception_diagnostic_observer is not None and audit_args is not None:
+            try:
+                self.reception_diagnostic_observer(call_id, audit_args, result)
+            except Exception:
+                # Diagnostics must never change the evidence or media decision.
+                self.reception_diagnostics.append({"status": "diagnostic-unavailable"})
+        status = result.get("status")
+        if status == "applied":
+            self._observe("proposal_applied")
+        elif status == "rejected":
+            self._observe("proposal_rejected")
+            reason, code = result.get("reason"), result.get("result")
+            category = (REJECTION_REASONS.get(reason) if isinstance(reason, str) else None) or (
+                REJECTION_RESULTS.get(code) if isinstance(code, str) else None) or "other"
+            self._observe(category, rejection=True)
+        try:
+            self.send({"type": "response.item.create", "item": {"type": "function_call_output", "call_id": call_id,
+                       "output": json.dumps(result, ensure_ascii=False)}})
+        except Exception:
+            self._observe("receipt_send_failed")
+            raise
+        context = result.get('context')
+        if (isinstance(context, dict) and type(context.get('version')) is int and context['version'] >= 0 and
+                isinstance(context.get('call_record_id'), str) and context.get('ai_segment_id') == self.ai_segment_id):
+            self._reception_context_delivered = (context['call_record_id'], self.ai_segment_id, context['version'])
+        self._observe("receipt_sent")
+        owner = self.tool_calls.get(call_id)
+        state = self.delegations.get(owner[0]) if owner is not None else None
+        if state is not None:
+            state['receipts'] = state.get('receipts', 0) + 1
+            state.setdefault('receipt_classes', set()).add(status if status in ('applied', 'rejected') else 'other')
+        if status == "applied" and result.get("reception_complete") and self.reception_complete_hook:
+            self.reception_complete_hook()
+
+    def _continuation_context(self, state, trigger):
+        # Sample under _pending_lock just before send. These are local
+        # observations, not provider acknowledgements or an atomic gate check.
+        def cardinality(value):
+            return 'none' if value == 0 else 'one' if value == 1 else 'multiple'
+        calls, receipts = state['calls'], state.get('receipts', 0)
+        classes = state.get('receipt_classes', set())
+        result_classes = ('none' if not classes else 'other' if 'other' in classes else
+                          'mixed' if len(classes) > 1 else next(iter(classes)))
+        with self._observation_lock:
+            previous = self._observation_counts['continuation_sent']
+        return {'trigger': trigger, 'calls': cardinality(calls),
+                'local_results': 'all_sent' if calls == receipts else 'incomplete' if receipts < calls else 'inconsistent',
+                'result_classes': result_classes,
+                'other_observed_responses': cardinality(sum(
+                    other is not state and other['response'] is not None for other in self.delegations.values())),
+                'pending_outputs': cardinality(len(self._pending_reception)),
+                'prior_continuations': cardinality(previous)}
+
+    def _continue_response(self, state, after_gate=False, *, trigger='pending_retry'):
+        if not state["completed"] or state["pending"]:
+            return
+        # response.create has no delegation ID: no backend continuation may
+        # overtake an unresolved output from any concurrent delegation.
+        if state["calls"] and self._pending_reception and not after_gate and not self._audio_gated:
+            return
+        if state["calls"] and not after_gate and not self._audio_gated and not state["quarantined"]:
+            # Backend continuation only, not speech cancellation or playback completion.
+            try:
+                self.send({"type": "response.create"}, continuation_context=self._continuation_context(state, trigger))
+            except Exception:
+                self._observe("continuation_send_failed")
+                raise
+            self._observe("continuation_sent")
+        state.update(response=None, calls=0, completed=False, receipts=0, receipt_classes=set())
+
+    def _retry_pending_reception(self, retired=False):
+        with self._pending_lock:
+            for call_id, pending in list(self._pending_reception.items()):
+                state = self.delegations[pending["delegation"]]
+                if retired or self._audio_gated:
+                    result = {**pending["last"], "status": "rejected", "reason": "AI segment retired"}
+                elif time.monotonic() >= pending["deadline"] and pending["args"].get('_semantic'):
+                    # Return an unresolved-material receipt and the current
+                    # application context, not a semantic rejection of assent.
+                    # The bounded queue is released; the backend may re-review
+                    # and make a new call if the material subsequently arrives.
+                    result = self.reception_proposal(pending["delegation"], call_id,
+                        {**pending["args"], "_material_timeout": True})
+                    if result.get("status") == "pending":
+                        result = {**result, "result": "error:evidence-pending", "retry_required": True,
+                                  "reason": "caller material not yet available"}
+                elif time.monotonic() >= pending["deadline"]:
+                    # Do not apply a match that became visible after its deadline.
+                    result = {**pending["last"], "status": "rejected", "result": "error:evidence",
+                              "reason": "caller evidence timeout"}
+                else:
+                    retry_args = {**pending["args"], "_deadline": pending["deadline"]}
+                    result = self.reception_proposal(pending["delegation"], call_id, retry_args)
+                    if result.get("status") == "pending":
+                        if pending['args'].get('_semantic') and time.monotonic() >= pending['deadline']:
+                            result = {**result, "result": "error:evidence-pending", "retry_required": True,
+                                      "reason": "caller material not yet available"}
+                        else:
+                            pending["last"] = result
+                            continue
+                del self._pending_reception[call_id]
+                state["pending"].discard(call_id)
+                self._send_reception_result(call_id, result, pending["args"])
+                self._continue_response(state, retired)
+            for state in self.delegations.values():
+                self._continue_response(state, retired)
+
+    def stop_audio(self, *, resolve_pending=True):
+        # A local gate, not a promise that previously sent data is revoked.
+        with self._transcript_lock:
+            if not self._audio_gated:
+                self._frozen_transcripts = copy.deepcopy(self.transcripts)
+            self._audio_gated = True
+            self.audio_enabled = False
+        # A media owner may hold its route/console lock. A pending proposal can
+        # already hold _pending_lock while waiting for that console lock, so it
+        # must not be joined here. receive() or close() will retire it before
+        # finalization; the gate flag already forbids backend continuation.
+        if not resolve_pending:
+            return
+        try:
+            self._retry_pending_reception(retired=True)
+        except (OSError, ConnectionClosed, RuntimeError, ValueError):
+            # A broken transport cannot be made to acknowledge a result. Do not
+            # prevent local gating/finalization or pretend delivery succeeded.
+            self.delegation_diagnostics.append("pending result delivery failed after gate")
+
+    def close(self, timeout=2):
+        with self._close_lock:
+            self.stop_audio()
+            if self.finalized:
+                self.transport.close()
+                return True
+            if self.state in {"closing", "finalization-unconfirmed"}:
+                return False  # An unconfirmed close is never sent again.
+            if self.state in {"new", "starting"}:
+                self.transport.close()
+                self.state = "finalization-unconfirmed"
+                return False
+            try:
+                # The connected transport already buffers inbound events; the
+                # media receiver has relinquished recv before this call. Keep
+                # it open through the final usage and closed event, including
+                # an event arriving immediately while send() is in progress.
+                self.state = "closing"
+                self.send({"type": "session.close"})
+                deadline = time.monotonic() + timeout
+                while not self.finalized and time.monotonic() < deadline:
+                    self.receive(max(0.001, deadline - time.monotonic()))
+            except (OSError, TimeoutError, EOFError, ConnectionClosed):
+                pass
+            finally:
+                try:
+                    self.transport.close()
+                finally:
+                    if not self.finalized:
+                        self.state = "finalization-unconfirmed"
+            return self.finalized

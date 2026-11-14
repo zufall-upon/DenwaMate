@@ -1,0 +1,1956 @@
+#!/usr/bin/env python3
+"""Single incoming-channel trial; standalone CLI defaults to passive mock-only.
+
+The CLI doesn't originate a caller, load chan_mobile or enable a real API.
+An explicitly selected local-UI trial may use one fixed private Local caller;
+other sources remain separately authorized. Local tests never pretend Mobile.
+"""
+import sys
+sys.dont_write_bytecode = True
+import argparse
+import copy
+from collections import deque
+from contextlib import ExitStack
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import signal
+import shutil
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+from types import SimpleNamespace
+import uuid
+
+import check_poc as lab
+import api_budget
+import media_diagnostics as md
+import poc_server as app
+from asterisk_ami import AMI, INCOMING_CONTEXTS, admission_dialplan, verify_owned_manager
+from voice_ai import StartupDiagnostics, clean_startup_diagnostic
+from reception_history import ReceptionHistory, TranscriptArchive
+from datetime import datetime, timezone
+
+NO_RESPONSE_IDLE_SECONDS = 18.0  # Provisional consultation value, not a user deadline.
+NO_RESPONSE_SEND_SECONDS = 12.0  # Existing announcement-observation window.
+
+
+class NoResponseWatch:
+    """Per-call observation, not an assertion that the caller is silent or heard us."""
+    def __init__(self, observation):
+        self.state = 'question'
+        self.input_epoch = observation['input_speech_epoch']
+        self.caller_sequence = max((e[1] for e in observation['timeline'] if e[0] == 'caller'), default=0)
+        self.assistant_floor = 0
+        self.output_floor = 0
+        self.output_voice_epoch = observation['output_voice_epoch']
+        self.since = None
+        self.sent = None
+        self.prompt = 'not-requested'
+        self.ending = 'not-requested'
+
+    @staticmethod
+    def events_after(observation, assistant_floor, output_floor):
+        return [e for e in observation['timeline'] if
+                (e[0] == 'assistant' and e[1] > assistant_floor) or
+                (e[0] == 'audio' and e[1] > output_floor)]
+
+    def observe(self, now, observation, busy, delivered):
+        events = observation['timeline']
+        caller_sequence = max((e[1] for e in events if e[0] == 'caller'), default=0)
+        if observation['input_speech_epoch'] != self.input_epoch or caller_sequence > self.caller_sequence:
+            # Speech-like PCM is enough to defer the watchdog, even without STT.
+            self.input_epoch, self.caller_sequence = observation['input_speech_epoch'], caller_sequence
+            self.assistant_floor = max((e[1] for e in events if e[0] == 'assistant'), default=0)
+            self.output_floor = observation['output_sequence']
+            self.state, self.since, self.sent = 'question', None, None
+            self.prompt, self.ending = 'not-requested', 'not-requested'
+            self.output_voice_epoch = observation['output_voice_epoch']
+            return None
+        voiced = observation['output_voice_epoch'] != self.output_voice_epoch
+        self.output_voice_epoch = observation['output_voice_epoch']
+        if self.state == 'question':
+            section = self.events_after(observation, self.assistant_floor, self.output_floor)
+            text = ''.join(e[2] for e in section if e[0] == 'assistant')
+            question = (bool(re.search(r'[?？]|(?:です|ます|でしょう)か(?:[。\s]|$)', text)) or
+                        bool(re.search(r'(?:用件|名前|お名前|連絡先|番号|伺|お聞かせ|教え).*ください', text)) or
+                        bool(re.search(r'(?:用件|お名前|連絡先|番号).{0,48}(?:お伺いします|伺います|お聞きします)', text)))
+            if question and not busy and delivered(text, section, observation):
+                self.state, self.since = 'waiting', now
+            return None
+        if self.state in {'waiting', 'after-prompt'}:
+            if voiced or busy:
+                self.since = now
+            if not busy and now - self.since >= NO_RESPONSE_IDLE_SECONDS:
+                return 'prompt' if self.state == 'waiting' else 'ending'
+            return None
+        if self.state in {'prompt-sending', 'ending-sending'}:
+            section = self.events_after(observation, self.sent['assistant_floor'], self.sent['output_sequence'])
+            text = ''.join(e[2] for e in section if e[0] == 'assistant')
+            expected = (('もしもし' in text or '聞こえ' in text) if self.state == 'prompt-sending'
+                        else ('応答' in text and '確認' in text))
+            if expected and delivered(text, section, observation):
+                if self.state == 'prompt-sending':
+                    self.prompt, self.state, self.since = 'sent', 'after-prompt', now
+                    return None
+                self.ending, self.state = 'sent', 'finish'
+                return 'finish'
+            # Don't cut a currently speaking caller, output, or required
+            # backend work just to satisfy the observation window. The call's
+            # existing overall deadline still bounds a stuck operation.
+            if (not busy and not voiced and now - observation.get('last_output_voice', 0) >= 0.8 and
+                    now - observation.get('last_input_speech', 0) >= 0.4 and
+                    now - self.sent['at'] >= NO_RESPONSE_SEND_SECONDS):
+                if self.state == 'prompt-sending':
+                    self.prompt = 'unconfirmed'
+                else:
+                    self.ending = 'unconfirmed'
+                self.state = 'finish'
+                return 'finish'
+        return None
+
+    def requested(self, action, now, observation):
+        self.sent = {'at': now, 'output_sequence': observation['output_sequence'],
+                     'assistant_floor': max((e[1] for e in observation['timeline'] if e[0] == 'assistant'), default=0)}
+        self.state = action + '-sending'
+        if action == 'prompt':
+            self.prompt = 'requested'
+        else:
+            self.ending = 'requested'
+
+    def snapshot(self):
+        return {'state': self.state, 'prompt': self.prompt, 'ending': self.ending,
+                'interpretation': 'local-output-observation-not-listening'}
+
+
+def save_short_live_output(capture_dir, captured):
+    """Save only the opted-in bounded output, never overwrite an earlier run."""
+    from api_setup import valid_live_capture_directory
+    if not valid_live_capture_directory(capture_dir):
+        raise OSError("capture directory changed")
+    directory = os.open(capture_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(directory)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise OSError("capture directory identity changed")
+        for name, data in zip(("live-output.pcmu", "live-output.s16le"), captured):
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=directory)
+            with os.fdopen(fd, "wb") as output:
+                output.write(data)
+    finally:
+        os.close(directory)
+
+
+class IncomingConsole(app.Console):
+    public_mock_only = False
+
+    def __init__(self, workspace, technology="Local", wait_seconds=10, adapter_factory=None, mobile_profile=None,
+                 model="gpt-live-1", voice="marin", sip_profile=None, backend_model=None,
+                  human_factory=None, connector_kind=None, local_caller=False, caller_source="phone-free",
+                  fixed_test_greeting=False, history_store=None, conversation_seconds=None,
+                  reception_audit=False):
+        if technology not in INCOMING_CONTEXTS or not math.isfinite(wait_seconds) or wait_seconds <= 0:
+            raise ValueError("explicit supported technology and finite wait required")
+        self.technology, self.wait_seconds, self.adapter_factory = technology, wait_seconds, adapter_factory
+        if local_caller and technology != "Local":
+            raise ValueError("fixed caller requires the private Local channel")
+        self.local_caller_enabled = local_caller
+        self.caller_source = caller_source
+        self.local_caller = None
+        self.managed_audio_failed = False
+        self.media_faults = []
+        self.media_diagnostic_lock = threading.Lock()
+        self.finish_request = None
+        self.media_diagnostic = None
+        if mobile_profile is not None:
+            mobile_profile.validate()
+            if technology != "Mobile": raise ValueError("Mobile profile requires Mobile technology")
+        self.mobile_profile = mobile_profile
+        if sip_profile is not None:
+            sip_profile.validate()
+            if technology != "PJSIP": raise ValueError("SIP registration profile requires PJSIP technology")
+        self.sip_profile = sip_profile
+        self.model, self.voice = model, voice
+        self.live_mode = adapter_factory is not None
+        self.live_greeting = self.live_mode and not fixed_test_greeting
+        self.connector_kind = connector_kind or ("authorized-live-request" if self.live_mode else "mock-websocket")
+        # The fixture's label isn't a real Responses model or billing consent.
+        self.backend_model = backend_model if adapter_factory else "local-mock-backend"
+        self.reception_identity = None
+        self.reception_snapshot = None
+        self.reception_audit_enabled = reception_audit is True
+        self.reception_confirmations = {}
+        self.reception_snapshot_kind = 'unavailable'
+        self.history_store = history_store if history_store is not None else ReceptionHistory()
+        self.history_save = 'not-attempted'
+        self.reception_saved_live = False
+        self.reception_closing = "idle"
+        self.reception_finish_serial = 0
+        self.reception_finish_request = None
+        self.reception_finish_thread = None
+        self.no_response = {'state': 'not-started', 'prompt': 'not-requested', 'ending': 'not-requested',
+                            'interpretation': 'local-output-observation-not-listening'}
+        self.context = INCOMING_CONTEXTS[technology]
+        self.generation = secrets.randbelow(2**31 - 1) + 1
+        self.transcript_generation = self.generation
+        self.transcript_admitted = False
+        self.transcript_archive = None
+        self.call_record_id = str(uuid.uuid4())
+        self.ami = None
+        self.endpoint = None
+        self.resources = None
+        self.ready = threading.Event()
+        self.rejected_events = 0
+        self.recent_ends = deque(maxlen=256)
+        self.event_lock = threading.RLock()
+        self.started_once = False
+        self.conversation_seconds = conversation_seconds
+        self.conversation_started_at = None
+        self.conversation_ended_at = None
+        self.pbx_stopped = False
+        self.mobile_module_prepared = None
+        super().__init__(workspace, mock_transport="websocket", human_factory=human_factory)
+
+    def opening_note(self):
+        return "単回着信受入。実イベントとUUIDを照合。実HGW/Mobile/HFP・実AIは未検証。"
+
+    def phone_label(self):
+        label = "ローカル模擬着信" if self.technology == "Local" else f"{self.technology}着信"
+        return f"実Asterisk {label}入口（実HGW/Mobile/HFP未検証）"
+
+    def transport_mode(self):
+        return "runner-injected" if self.live_mode else self.mock_transport
+
+    def ai_label(self, mode, scenario):
+        if self.live_mode:
+            return ("Live入口・ローカル試験connector（非課金）" if self.connector_kind == "injected-test"
+                    else "Live入口・実API接続要求（課金あり得る）") + "・品質未評価"
+        return super().ai_label(mode, scenario)
+
+    def ai_event_kind(self):
+        return "AI応対" if self.live_mode else super().ai_event_kind()
+
+    def ai_description(self):
+        return "AI応対" if self.live_mode else super().ai_description()
+
+    def browser_binding_current(self, binding):
+        with self.lock:
+            return (binding.get("call_record_id") == self.call_record_id and
+                    binding.get("connection_generation") == self.generation and not self.closed)
+
+    def browser_owner(self):
+        return self.endpoint["owner"] if self.endpoint is not None else "pending"
+
+    def validate_browser_audio(self, hello):
+        if not self.browser_binding_current(hello) or hello.get("owner") != self.browser_owner():
+            raise ValueError("stale incoming audio binding")
+
+    def validate_browser_action(self, command):
+        if (not self.browser_binding_current(command) or command.get("owner") != self.browser_owner() or
+                command.get("action") not in {"handoff", "hangup", "stop"}):
+            raise ValueError("stale or unsupported incoming control binding")
+        if command.get("action") == "handoff" and self.browser_owner() != "ai":
+            raise ValueError("incoming AI is not the current owner")
+
+    def make_peer(self, scenario, mode, sock=None):
+        # Capture the call binding before the receiver thread starts. Later UI
+        # setting changes or a subsequent call must not relabel these events.
+        archive = TranscriptArchive(self.history_store.directory, self.call_record_id, self.transcript_generation)
+        self.transcript_archive = archive
+        try:
+            if self.adapter_factory:
+                return app.LiveMediaPeer(adapter_factory=self.adapter_factory, wait_started=False, model=self.model, voice=self.voice,
+                                         backend_model=self.backend_model, sock=sock, live_greeting=self.live_greeting,
+                                         transcript_archive=archive)
+            return app.LiveMediaPeer("prompt" if scenario == "speech" else None, transport_mode=mode,
+                                     wait_started=False, backend_model=self.backend_model, transcript_archive=archive)
+        except BaseException:
+            archive.finish(False, 0)
+            raise
+
+    def status(self):
+        status = super().status()
+        status["entrypoint"] = "incoming"
+        status["incoming_technology"] = self.technology
+        status["incoming_mode"] = "live" if self.live_mode else "mock"
+        status["connector_kind"] = self.connector_kind
+        status["history_save"] = self.history_save
+        archive = getattr(self, 'transcript_archive', None)
+        status["transcript_save"] = archive.status if archive else 'not-attempted'
+        status["reception_closing"] = self.reception_closing
+        status["no_response"] = dict(self.no_response)
+        status["local_caller"] = self.local_caller_enabled
+        if self.local_caller_enabled and getattr(self, "caller_source", "phone-free") == "external-pcm":
+            caller = self.local_caller
+            status["external_caller"] = {"ready": bool(caller and caller.external_attached),
+                                         "available": bool(caller and not caller.external_used and not caller.external_gated),
+                                         "counts": dict(caller.external_counts) if caller else {}}
+        with self.lock:
+            call = self.call
+            status["binding"] = {"call_record_id": self.call_record_id,
+                                 "connection_generation": self.generation, "owner": self.browser_owner()}
+            retained_peer = (self.resources or {}).get("ai")
+            status["reception_mode"] = (retained_peer.ai.delegation_mode if retained_peer else
+                                        ("responses" if self.backend_model else "client"))
+            status["delegation_observation"] = (retained_peer.ai.delegation_observation() if retained_peer else
+                                                {"availability": "not_observed", "counts": None,
+                                                 "rejections": None, "stages": None})
+            if status["summary"]:
+                # The opt-in setup result is the only diagnostic projection;
+                # ordinary status must not expose its callback numbers.
+                status["summary"] = {k: v for k, v in status["summary"].items() if k != "reception_diagnostics"}
+            if retained_peer:
+                activity = retained_peer.completion_observation()
+                status['live_input_activity'] = {'voiced_frames_sent': activity['live_input_voiced_frames'],
+                                                 'last_voiced_sent': activity['live_input_last_voiced']}
+            if self.live_mode:
+                status["ai_error"] = "経路の障害を観測" if status["ai_error"] else None
+                if status["summary"]:
+                    status["summary"] = {k: v for k, v in status["summary"].items()
+                                         if k not in {"transcript_fragments", "ai_late_text", "reception_audit", "reception_diagnostics",
+                                                      "delegation_diagnostics", "ai_error", "backend_usage"}}
+                peer = (self.resources or {}).get("ai")
+                if peer is not None and (call is not None or self.transcript_admitted):
+                    view = peer.ai.visible_transcript_view()
+                    view["call_record_id"] = self.call_record_id
+                    view["connection_generation"] = self.transcript_generation
+                    view["fragments"] = [{"call_record_id": self.call_record_id,
+                                          "connection_generation": self.transcript_generation, **part}
+                                         for part in view["fragments"] if not part["received_after_gate"]]
+                    status["transcript"] = view
+            if call and call["bridge"].poll() is None:
+                try:
+                    self.reception_snapshot = self.read_reception(call["control_port"])
+                except (OSError, ValueError, KeyError, UnicodeError):
+                    # The relay can exit between poll() and the control connection.
+                    # Keep the last real snapshot until its terminal one is read.
+                    pass
+            if self.reception_snapshot is not None:
+                status["fields"] = dict(self.reception_snapshot["labels"])
+                status["field_revisions"] = dict(self.reception_snapshot["revisions"])
+        return status
+
+    def clear_transcript(self, binding):
+        if (not isinstance(binding, dict) or type(binding.get("connection_generation")) is not int or
+                binding.get("call_record_id") != self.call_record_id or
+                binding.get("connection_generation") != self.transcript_generation):
+            raise ValueError("stale transcript binding")
+        # Serialize with finish/handoff and pending-proposal callbacks. The
+        # latter take _pending_lock before the console lock as well.
+        with self.action_lock:
+            peer = (self.resources or {}).get("ai")
+            if peer is None:
+                raise ValueError("no retained transcript")
+            adapter = peer.ai
+            with adapter._pending_lock, self.lock:
+                if (binding.get("call_record_id") != self.call_record_id or
+                        binding.get("connection_generation") != self.transcript_generation):
+                    raise ValueError("stale transcript binding")
+                try:
+                    adapter._retry_pending_reception(retired=True)
+                except Exception:
+                    raise ValueError("pending reception retirement unconfirmed") from None
+                bridge = (self.resources or {}).get("bridge")
+                if bridge is not None and bridge.poll() is None:
+                    try:
+                        cleared = lab.send_control(self.resources["control_port"], "RCLEAR " + self.reception_identity)
+                    except OSError:
+                        raise ValueError("reception evidence clear unconfirmed") from None
+                    if cleared != "reception:cleared":
+                        raise ValueError("reception evidence clear failed")
+                adapter.clear_transcripts()
+                adapter.reception_audit.clear()
+                adapter.reception_diagnostics.clear()
+                if self.summary is not None:
+                    self.summary["transcript_fragments"] = []
+                    self.summary["ai_late_text"] = []
+                    self.summary["reception_audit"] = []
+                    self.summary["reception_diagnostics"] = []
+                    self.summary["transcript_window"]["retained_count"] = 0
+                    self.summary["transcript_window"]["discarded_count"] = self.summary["transcript_window"]["received_count"]
+
+    @staticmethod
+    def read_reception(port):
+        return IncomingConsole.parse_reception(lab.send_control(port, "RSNAPSHOT"))
+
+    def reception_ready(self, port):
+        try:
+            return lab.send_control(port, f"RREADY {self.reception_identity}") == 'reception:ready'
+        except (OSError, UnicodeError):
+            return False
+
+    @staticmethod
+    def parse_reception(snapshot):
+        parts = snapshot.split()
+        if len(parts) != 3: raise ValueError("invalid Rust reception snapshot")
+        labels, revisions, fields = {}, {}, {}
+        for field, item in zip(("name", "purpose", "callback"), parts):
+            state, revision, encoded = item.split(":", 2)
+            value = "" if encoded == "-" else bytes.fromhex(encoded).decode("utf-8")
+            labels[field] = {"missing": "未取得", "refused": "辞退", "pending": "確認待ち: " + value,
+                             "confirmed": "確認済み: " + value}[state]
+            revisions[field] = int(revision)
+            fields[field] = {"state": state, "value": value, "revision": int(revision)}
+        return {"labels": labels, "revisions": revisions, "fields": fields}
+
+    def setup_reception(self, ai, control_port):
+        segment = ai.ai.ai_segment_id
+        identity = f"{self.call_record_id} {self.generation} {segment}"
+        self.reception_identity = identity
+        # Capture the call's mode here, rather than a later mutable setting.
+        retain_diagnostics = self.reception_audit_enabled
+        before_by_tool = {}
+        output_failure_by_tool = {}
+        def state_only(snapshot):
+            return {field: {"state": entry["state"], "revision": entry["revision"]}
+                    for field, entry in snapshot["fields"].items()}
+        def caller_spans(text):
+            # Only references into already-retained caller text may be saved;
+            # never copy a free-form model argument into diagnostics.
+            if not text or len(text) > 1024:
+                return []
+            groups, group = [], []
+            for part in ai.ai.transcript_snapshot():
+                if part["speaker"] != "caller" or part["received_after_gate"]:
+                    if group: groups.append(group); group = []
+                    continue
+                if group and part["arrival_sequence"] != group[-1][0] + 1:
+                    groups.append(group); group = []
+                group.append((part["arrival_sequence"], part["text"]))
+            if group: groups.append(group)
+            matches = []
+            for group in groups:
+                view = "".join(part for _, part in group)
+                start = 0
+                while (at := view.find(text, start)) >= 0:
+                    spans, pos = [], 0
+                    for seq, part in group:
+                        left, right = max(at, pos), min(at + len(text), pos + len(part))
+                        if left < right:
+                            spans.append({"sequence": seq, "start": left - pos, "end": right - pos})
+                        pos += len(part)
+                    matches.append(spans)
+                    if len(matches) > 1: return []
+                    start = at + 1
+            return matches[0] if len(matches) == 1 else []
+        def diagnostic(tool, args, result):
+            with self.lock:
+                before = before_by_tool.pop(tool, None)
+                after = state_only(self.reception_snapshot) if self.reception_snapshot else None
+                callback = (self.reception_snapshot["fields"]["callback"]["value"]
+                            if self.reception_snapshot else "")
+                callback_after = (callback if args["field"] == "callback" and
+                                  re.fullmatch(r"[0-9]{10,11}", callback) else None)
+            candidates = result.get("candidates", [])
+            spans = candidates[0] if isinstance(candidates, list) and len(candidates) == 1 else []
+            if not isinstance(spans, list) or len(spans) > 100 or any(
+                    not isinstance(s, dict) or set(s) != {"sequence", "start", "end"} or
+                    any(type(s[k]) is not int or s[k] < 0 for k in ("sequence", "start", "end")) or
+                    s["sequence"] == 0 or s["start"] >= s["end"] for s in spans):
+                spans = []
+            quote, value = args["evidence"], args["value"]
+            at = quote.find(value) if value else -1
+            if spans and at >= 0 and quote.find(value, at + 1) < 0:
+                value_ref = {"kind": "evidence-offset", "start": at, "end": at + len(value)}
+            elif args["field"] == "callback" and re.fullmatch(r"[0-9]{10,11}", value):
+                # A callback proposal is the one non-transcript value retained.
+                value_ref = {"kind": "callback-digits", "value": value}
+            elif args.get('_semantic') is True and len(value) <= 4096:
+                value_ref = {"kind": "llm-summary", "value": value}
+            elif (value_spans := caller_spans(value)):
+                value_ref = {"kind": "caller-spans", "spans": value_spans}
+            else:
+                value_ref = {"kind": "not-retained"}
+            code = result.get("result")
+            if result.get("status") == "applied":
+                outcome = "applied"
+            elif result.get("status") == "pending":
+                outcome = "pending"
+            elif code in {"error:evidence", "error:evidence-order", "error:revision", "error:frozen",
+                           "error:confirmation-evidence", "error:purpose-context", "error:not-pending",
+                           "error:audio-pending", "error:audio-discarded", "error:context", "error:value"}:
+                outcome = code
+            else:
+                outcome = "rejected"
+            reason = result.get("reason")
+            if reason not in {"caller evidence timeout", "caller evidence ambiguous", "AI segment retired",
+                              "question or output interval ambiguous", "pending capacity exceeded",
+                              "ambiguous delegation", "reception not connected", "caller material not yet available",
+                              "current reception context required"}:
+                reason = None
+            # Existing raw receipts are private memory; only these selected
+            # references and local output-range observations leave the runner.
+            receipt = next((r for r in reversed(ai.ai.reception_audit) if r.get("tool_call_id") == tool), None)
+            confirmation = receipt.get("confirmation") if receipt else None
+            output = ({k: confirmation[k] for k in ("question_spans", "output_first", "output_last", "output_state")}
+                      if isinstance(confirmation, dict) else None)
+            ai.ai.reception_diagnostics.append({"field": args["field"], "operation": args["operation"],
+                "tool_call_id": tool, "response_id": (ai.ai.tool_calls.get(tool) or (None, None))[1],
+                "context_version_proposed": args.get("context_version"),
+                "context_version_returned": result.get("context", {}).get("version"),
+                "proposal_revision": args["revision"], "value": value_ref,
+                "value_in_evidence": (value in quote) if value else None, "evidence_spans": copy.deepcopy(spans),
+                "evidence_match": "unique" if spans else ("ambiguous" if len(candidates) > 1 else "unmatched"),
+                "evidence_elsewhere": caller_spans(quote) if not spans else [],
+                "outcome": outcome, "reason": reason, "before": before, "after": after,
+                "callback_after": callback_after,
+                "output": output, "output_diagnostic": output_failure_by_tool.pop(tool, None),
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "transcript_received_count": ai.ai.transcript_count})
+        if retain_diagnostics:
+            ai.ai.reception_diagnostic_observer = diagnostic
+        lab.check(lab.send_control(control_port, "RINIT " + identity) == "reception:ready", "reception identity failed")
+        if hasattr(ai, "enable_output_tracking"):
+            lab.check(lab.send_control(control_port, "RTRACK " + identity) == "tracking:ready", "output tracking failed")
+            def delivery_health():
+                caller = self.local_caller
+                if not caller or caller.source != "external-pcm":
+                    return {"kind": "not-applicable"}
+                with caller.external_lock:
+                    counts = caller.external_counts
+                    return {"kind": "external-pcm",
+                            "healthy": bool(caller.connected.is_set() and caller.external_attached and
+                                            not caller.external_gated and not caller.external_failed and not caller.error),
+                            "discard": tuple(counts[key] for key in ("input_overflow", "output_overflow", "input_stale", "output_stale")),
+                            "input_forwarded": counts["input_forwarded"], "output_forwarded": counts["output_forwarded"]}
+            ai.enable_output_tracking(delivery_health)
+            # Live may answer naturally without spawning a backend update (as
+            # in trial 17). Remind it once per question when a caller begins
+            # answering; this is not a confirmation or evidence of speech.
+            # Rust still requires the original question, output and reply.
+            reminded_question = [0]
+            def observe_with_confirmation_reminder(event):
+                ai._observe_transcript(event)
+                if event.kind != 'caller_text' or event.received_after_gate or ai.ai.delegation_mode != 'responses':
+                    return
+                with ai.lock:
+                    timeline = list(ai.output_timeline)
+                answer = next((i for i in range(len(timeline) - 1, -1, -1)
+                               if timeline[i][0] == 'caller' and timeline[i][1] == event.arrival_sequence), None)
+                if answer is None:
+                    return
+                previous = next((i for i in range(answer - 1, -1, -1) if timeline[i][0] == 'caller'), -1)
+                question_parts = [item for item in timeline[previous + 1:answer] if item[0] == 'assistant']
+                question = ''.join(item[2] for item in question_parts)
+                # The backend decides whether this is a confirmation, a new
+                # request, or small talk; punctuation is not a semantic gate.
+                if not question_parts:
+                    return
+                question_id = question_parts[-1][1]
+                if question_id <= reminded_question[0]:
+                    return
+                with self.lock:
+                    if (not self.call or self.call.get('ai') is not ai or self.browser_owner() != 'ai' or
+                            not self.reception_snapshot or not any(field['state'] == 'pending'
+                                for field in self.reception_snapshot['fields'].values())):
+                        return
+                    with ai.ai._transcript_lock:
+                        if ai.ai._audio_gated or ai.ai.state != 'active':
+                            return
+                        reminded_question[0] = question_id
+                        try:
+                            ai.ai.append_instructions(
+                                '直前の確認質問への発信者の返答が終わったら、対象が明確な肯定・訂正・辞退を受付更新へ委譲してください。'
+                                '曖昧な相槌や複数項目への不明瞭な肯定は確認済みにせず、更新結果と保存前に受付完了を断言しないでください。',
+                                'reception_reminder_' + uuid.uuid4().hex)
+                        except (OSError, ValueError, RuntimeError):
+                            ai.ai.delegation_diagnostics.append('confirmation reminder send failed')
+            ai.ai.transcript_observer = observe_with_confirmation_reminder
+        def fragment(seq, text):
+            if not isinstance(text, str): raise ValueError("invalid caller fragment")
+            with self.lock:
+                # A clear may have won between adapter insertion and callback.
+                if not any(part["arrival_sequence"] == seq for part in ai.ai.transcript_snapshot()):
+                    return
+                reply = lab.send_control(control_port, f"RFRAG {identity} {seq} {text.encode().hex() or '-'}")
+                if reply not in {"fragment:retained", "error:frozen"}:
+                    raise ValueError("caller fragment not retained: " + reply)
+        def propose(delegation, tool, args):
+            quote = args["evidence"]
+            semantic = args.get('_semantic') is True
+            hx = lambda value: value.encode("utf-8").hex() or "-"
+            # Serialize observation with status/finalization so an older status
+            # read cannot overwrite the state already returned to the backend.
+            # This is only a cache of Rust output, never a Python reducer.
+            with self.lock:
+                snapshot = self.read_reception(control_port)
+                self.reception_snapshot = snapshot
+                if retain_diagnostics and tool not in before_by_tool and len(before_by_tool) < 512:
+                    before_by_tool[tool] = state_only(snapshot)
+                scope = lab.send_control(control_port, f"RSCOPE {identity} {args['field']}")
+                revision, boundary_seq, boundary_offset = (int(n) for n in scope.split(":"))
+                transcript = ai.ai.transcript_snapshot()
+                def application_context(current):
+                    version, latest, frozen = (int(n) for n in lab.send_control(control_port, f"RCONTEXT {identity}").split(':'))
+                    # Bounded text actually returned by this app, not a claim
+                    # about managed Responses' otherwise unobserved input.
+                    parts, size = [], 0
+                    for part in reversed(transcript):
+                        if part['received_after_gate']: continue
+                        if size + len(part['text']) > 8192: break
+                        parts.append({key: part[key] for key in ('arrival_sequence', 'speaker', 'text', 'start_ms', 'end_ms')})
+                        size += len(part['text'])
+                    parts.reverse()
+                    return {'version': version, 'caller_sequence': latest, 'frozen': bool(frozen),
+                            'call_record_id': self.call_record_id, 'ai_segment_id': segment,
+                            'fields': copy.deepcopy(current['fields']), 'transcript': parts,
+                            'retained_window_only': True, 'backend_input_visibility': 'unknown'}
+                context = {"revision": revision, "fields": snapshot["labels"], "candidates": []}
+                if semantic:
+                    context['context'] = application_context(snapshot)
+                    if context['context']['frozen']:
+                        return {"status": "rejected", "result": "error:frozen", **context}
+                if args["revision"] != revision:
+                    return {"status": "rejected", "result": "error:revision", **context}
+                if semantic and ((args['operation'] in {'confirm', 'review'} or args.get('context_version') is not None) and
+                                 (args.get('context_version') != context['context']['version'] or
+                                  args['operation'] in {'confirm', 'review'} and
+                                  ai.ai._reception_context_delivered !=
+                                      (self.call_record_id, segment, context['context']['version']))):
+                    return {"status": "rejected", "result": "error:context",
+                             "reason": "current reception context required", "retry_required": True, **context}
+                def material_expired():
+                    return args.get('_deadline') is not None and time.monotonic() >= args['_deadline']
+                if semantic and (args.get('_material_timeout') or material_expired()):
+                    return {"status": "pending", "reason": "caller material not yet available", **context}
+
+                # Legacy clients keep contiguous speaker views. Semantic
+                # references may bridge assistant delivery, never manufacture
+                # or alter the retained caller fragments/times/sequences.
+                groups, group = [], []
+                # A semantic review acknowledges the returned app context, not
+                # unused evidence for its arbitrary field. It does not change
+                # that field or advance its evidence boundary.
+                semantic_review = args.get('_semantic') is True and args['operation'] == 'review'
+                if semantic_review:
+                    boundary_seq, boundary_offset = 0, 0
+                for part in transcript:
+                    seq, text = part["arrival_sequence"], part["text"]
+                    if part["speaker"] != "caller" or part["received_after_gate"] or not isinstance(text, str):
+                        if not semantic and group: groups.append(group); group = []
+                        continue
+                    if seq < boundary_seq: continue
+                    offset = boundary_offset if seq == boundary_seq else 0
+                    if offset >= len(text): continue
+                    if not semantic and group and seq != group[-1][0] + 1:
+                        groups.append(group); group = []
+                    group.append((seq, offset, text[offset:]))
+                if group: groups.append(group)
+                matches = []
+                for group in groups:
+                    view = "".join(text for _, _, text in group)
+                    start = 0
+                    while True:
+                        at = view.find(quote, start)
+                        if at < 0: break
+                        spans, position = [], 0
+                        for seq, offset, text in group:
+                            left, right = max(at, position), min(at + len(quote), position + len(text))
+                            if left < right:
+                                spans.append((seq, offset + left - position, offset + right - position))
+                            position += len(text)
+                        matches.append(spans)
+                        if len(matches) >= 2: break
+                        start = at + 1
+                    if len(matches) >= 2: break
+                context["candidates"] = [[{"sequence": seq, "start": start, "end": end}
+                                          for seq, start, end in spans] for spans in matches]
+                if not matches:
+                    return {"status": "pending", "reason": "caller evidence not yet retained", **context}
+                if len(matches) != 1:
+                    return {"status": "rejected", "reason": "caller evidence ambiguous", **context}
+                if not semantic and args.get("_deadline") is not None and time.monotonic() >= args["_deadline"]:
+                    return {"status": "rejected", "result": "error:evidence", "reason": "caller evidence timeout", **context}
+                spans = matches[0]
+                confirmation = None
+                closed_refusal = False
+                question = args.get("question", "")
+                if semantic:
+                    if args['operation'] == 'confirm':
+                        if not question.strip():
+                            return {"status": "rejected", "result": "error:confirmation-evidence", **context}
+                        at = next(i for i, part in enumerate(transcript)
+                                   if part['arrival_sequence'] == spans[0][0])
+                        preceding = []
+                        for part in reversed(transcript[:at]):
+                            if part['speaker'] != 'assistant' or part['received_after_gate']:
+                                break
+                            preceding.append(part)
+                        preceding.reverse()
+                        raw_question = ''.join(part['text'] for part in preceding)
+                        question_spans = [{'sequence': part['arrival_sequence'], 'start': 0,
+                                           'end': len(part['text'])} for part in preceding if part['text']]
+                        if raw_question and len(raw_question) <= 2048:
+                            question = raw_question
+                        else:
+                            # This remains the model's interpretation when the
+                            # raw question is outside the retained window.
+                            question_spans = []
+                        confirmation = {'question_spans': question_spans,
+                            'answer_spans': [{'sequence': seq, 'start': start, 'end': end}
+                                             for seq, start, end in spans],
+                            'output_first': None, 'output_last': None, 'output_state': 'llm-semantic',
+                            'connection_generation': int(identity.split()[1]), 'ai_segment_id': segment}
+                if not semantic and ((args["operation"] == "confirm" and question) or (args["operation"] == "refuse" and args["field"] == "callback")):
+                    # A backend can quote only part of an answer. Once the next
+                    # assistant text has actually arrived, pass the *retained*
+                    # complete caller run to Rust instead of letting that crop
+                    # hide a correction. Keep the proposed spans in candidates
+                    # for diagnostics and the full spans as confirmation proof.
+                    answer_closed = False
+                    for group in groups:
+                        if not (group[0][0] <= spans[0][0] <= spans[-1][0] <= group[-1][0]):
+                            continue
+                        following = next((part for part in transcript
+                                          if part["arrival_sequence"] == group[-1][0] + 1), None)
+                        answer_closed = bool(following and following["speaker"] == "assistant" and
+                                             not following["received_after_gate"] and
+                                             not any(part["speaker"] == "caller" and not part["received_after_gate"] and
+                                                     part["arrival_sequence"] > group[-1][0] for part in transcript))
+                        full_spans = [(seq, offset, offset + len(text)) for seq, offset, text in group]
+                        full_quote = "".join(text for _, _, text in group)
+                        if (args["operation"] == "confirm" and args["field"] == "name" and args["value"] and
+                                (args["value"] in quote or (quote == "はい" and full_quote.startswith("はい"))) and
+                                spans != full_spans and answer_closed and len(full_spans) <= 100 and len(full_quote) <= 1024):
+                            spans, quote = full_spans, full_quote
+                        # A partial proposal may refer to the explicitly
+                        # recorded no-callback clause. Bind it to the entire
+                        # latest, closed caller run, not the model's crop.
+                        if args["operation"] == "refuse" and not args["value"]:
+                            target = "折り返しはなしで構いません"
+                            text = full_quote.rstrip("。！! ")
+                            at = full_quote.find(quote)
+                            target_at = len(text) - len(target)
+                            if text.endswith(target) and at >= 0 and at < len(text) and at + len(quote) > target_at:
+                                if not answer_closed or len(full_spans) > 100 or len(full_quote) > 1024:
+                                    return {"status": "rejected", "result": "error:evidence", **context}
+                                spans, quote, closed_refusal = full_spans, full_quote, True
+                        break
+                if not semantic and args["operation"] == "confirm" and question:
+                    detail = {} if retain_diagnostics else None
+                    confirmation = ai.confirmation_context(question, spans, diagnostic=detail) if hasattr(ai, "confirmation_context") else None
+                    if confirmation is None:
+                        if detail and len(output_failure_by_tool) < 512:
+                            output_failure_by_tool[tool] = detail
+                        return {"status": "rejected", "result": "error:confirmation-evidence",
+                                "reason": "question or output interval ambiguous", **context}
+                    # A provider delta is not the end of a caller turn. Leave a
+                    # short nonblocking window for an immediately following
+                    # correction to arrive before Rust checks the whole run.
+                    if time.monotonic() - confirmation["answer_observed_at"] < 0.35:
+                        return {"status": "pending", "reason": "caller reply still settling", **context}
+                    confirmation_id = uuid.uuid4().hex
+                    response = lab.send_control(control_port,
+                        f"RQUESTION {identity} {hx(confirmation_id)} {args['field']} {revision} "
+                        f"{confirmation['output_first']} {confirmation['output_last']} {spans[0][0]} {hx(confirmation['question_context'])} {hx(question)}" +
+                        (" closed" if answer_closed else ""))
+                    if response == "error:audio-pending":
+                        return {"status": "pending", "result": response, "reason": "output interval not yet confirmed", **context}
+                    if response != "confirmation:ready":
+                        if detail is not None and len(output_failure_by_tool) < 512:
+                            detail.update(stage="rust-rejected", rust_result=response)
+                            output_failure_by_tool[tool] = detail
+                        ai.ai.observe_rust_result(response)
+                        return {"status": "rejected", "result": response, **context}
+                    confirmation.update({"id": confirmation_id, "question": question, "field": args["field"],
+                                          "value": args["value"], "revision": revision, "call_record_id": self.call_record_id,
+                                          "connection_generation": int(identity.split()[1]), "ai_segment_id": segment,
+                                          "output_state": "sent-to-audiosocket"})
+                # Matching/material work can itself cross the pending deadline.
+                # Recheck at dispatch as well as after waiting for the console.
+                if semantic and material_expired():
+                    return {"status": "pending", "reason": "caller material not yet available", **context}
+                encoded_spans = ",".join(f"{seq}:{start}:{end}" for seq, start, end in spans)
+                verb = "RAPPLYL" if semantic else "RAPPLYQ" if confirmation else "RAPPLYC" if closed_refusal else "RAPPLYS"
+                command = (f"{verb} {identity} {hx(delegation)} {hx(tool)} {args['field']} {args['operation']} "
+                            f"{revision} {encoded_spans} {hx(quote)} {hx(args['value'])}" +
+                             (f" {args.get('context_version') if args.get('context_version') is not None else '-'}" if semantic else "") +
+                            (f" {hx(confirmation_id)}" if confirmation and not semantic else ""))
+                ai.ai._observe("evidence_matched")
+                try:
+                    reply = lab.send_control(control_port, command)
+                    # EOF returns an empty string rather than an exception.
+                    # Only an actual Rust outcome can become a tool receipt;
+                    # an unknown reply must not be fabricated as a rejection.
+                    if not isinstance(reply, str) or not re.fullmatch(
+                            r'applied:[0-9]+:(?:(?:pending|confirmed):.+|refused|missing)|error:[a-z][a-z0-9-]*',
+                            reply, re.DOTALL):
+                        raise RuntimeError('Rust reception result unavailable')
+                except Exception:
+                    ai.ai._observe("rust_result_unknown")
+                    raise
+                ai.ai.observe_rust_result(reply)
+                snapshot = self.read_reception(control_port)
+                self.reception_snapshot = snapshot
+                if reply.startswith('applied:'):
+                    self.reception_confirmations = {
+                        field: evidence for field, evidence in self.reception_confirmations.items()
+                        if snapshot['fields'][field]['state'] == 'confirmed' and
+                        snapshot['fields'][field]['revision'] == evidence['revision']}
+                    if confirmation is not None and args['operation'] == 'confirm':
+                        self.reception_confirmations[args['field']] = {
+                            'revision': revision, 'question': question, 'answer': quote,
+                            'question_spans': confirmation['question_spans'],
+                            'answer_spans': confirmation['answer_spans'],
+                            'output_first': confirmation['output_first'], 'output_last': confirmation['output_last'],
+                            'output_state': confirmation['output_state'],
+                            'connection_generation': confirmation['connection_generation'], 'ai_segment_id': segment}
+                # Rust owns both the field states and whether a later caller
+                # turn has superseded the evidence for the callback.
+                # An unknown readiness response must never imply completion.
+                complete = self.reception_ready(control_port)
+                if reply.startswith('applied:') and (complete or self.reception_saved_live):
+                    # The persisted snapshot is explicitly still in a call;
+                    # finalization later replaces it under the same identity.
+                    record = {'call_record_id': self.call_record_id,
+                              'observed_at': datetime.now(timezone.utc).isoformat(),
+                              'source': ('mock' if not self.live_mode else
+                                         'injected-test' if self.connector_kind == 'injected-test' else 'authorized-live-request'),
+                               'end_reason': ReceptionHistory.ACTIVE_REASON, 'end_status': 'unconfirmed',
+                               'snapshot': 'last-observed', 'fields': snapshot['fields']}
+                    if self.reception_confirmations:
+                        record['confirmations'] = copy.deepcopy(self.reception_confirmations)
+                    # A failed write can be unconfirmed after replacement. Any
+                    # subsequent correction must therefore refresh the record,
+                    # even when the first save did not report success.
+                    self.reception_saved_live = True
+                    try:
+                        self.history_store.save(record)
+                        self.history_save = 'saved'
+                    except (OSError, ValueError, TypeError, UnicodeError):
+                        self.history_save = 'failed'
+                history_save = self.history_save
+                returned_context = application_context(snapshot) if semantic else None
+            seq, start, _ = spans[0]
+            end = spans[-1][2]
+            ai.ai.reception_audit.append({"call_record_id": self.call_record_id, "connection_generation": int(identity.split()[1]),
+                "ai_segment_id": segment, "delegation_id": delegation, "tool_call_id": tool, "field": args["field"],
+                "operation": args["operation"], "value": args["value"], "revision": args["revision"],
+                "caller_sequence": seq, "start": start, "end": end, "spans": context["candidates"][0],
+                "evidence": quote, "rust_result": reply, "confirmation": confirmation})
+            result = {"status": "applied" if reply.startswith("applied:") else "rejected",
+                      "result": reply, "revision": snapshot["revisions"][args["field"]],
+                      "fields": snapshot["labels"], "candidates": context["candidates"],
+                      "history_save": history_save,
+                      "reception_complete": complete and history_save == 'saved'}
+            if semantic:
+                result['context'] = returned_context
+                result['review_required'] = not (semantic_review and reply.startswith('applied:'))
+            if reply == "error:purpose-context":
+                result["reason"] = "既存の用件を残すため追加条件はappend、明示された訂正はその根拠を含めてsetしてください。"
+            elif (not semantic and reply == "error:evidence" and args["field"] in {"name", "purpose"} and
+                  args["operation"] in {"set", "append"} and args["value"] not in quote):
+                # Rust remains the authority: this hint describes the observed
+                # mismatch, not a replacement for its evidence decision.
+                result["reason"] = "候補を言い換えず、発信者の根拠に含まれる文字どおりの部分を使ってください。"
+                if (args["field"] == "purpose" and args["operation"] == "append" and
+                        snapshot["fields"]["purpose"]["state"] == "missing"):
+                    result["reason"] += "未取得の用件はまずsetしてください。"
+            elif (reply == "error:not-pending" and args["field"] == "purpose" and
+                  args["operation"] == "append" and snapshot["fields"]["purpose"]["state"] == "missing"):
+                result["reason"] = "未取得の用件はまずsetし、追加条件をappendしてください。"
+            return result
+        ai.ai.reception_fragment = fragment
+        ai.ai.reception_proposal = propose
+        ai.ai.reception_complete_hook = lambda: self.request_reception_finish(ai)
+
+    def request_reception_finish(self, peer):
+        """Only a delivered successful receipt may request an announcement."""
+        with self.lock:
+            call = self.call
+            if (not call or call["ai"] is not peer or not self.reception_snapshot or self.history_save != "saved" or
+                    not self.reception_ready(call['control_port'])):
+                return
+            self.reception_finish_serial += 1
+            self.reception_finish_request = {"serial": self.reception_finish_serial, "call": call,
+                "fields": copy.deepcopy(self.reception_snapshot["fields"]),
+                "transcript_count": peer.ai.transcript_count}
+            self.reception_closing = "pending"
+            if self.reception_finish_thread and self.reception_finish_thread.is_alive():
+                return
+            self.reception_finish_thread = threading.Thread(target=self._finish_reception_worker, daemon=True)
+            self.reception_finish_thread.start()
+
+    def _no_response_worker(self, call):
+        peer = call['ai']
+        watch = NoResponseWatch(peer.completion_observation())
+
+        def delivered(text, events, observation):
+            # A requested instruction or its text alone is not an announcement.
+            if not text or time.monotonic() - observation['last_output_send'] < 0.8:
+                return False
+            interval = peer.text_output_context(text, events)
+            if not interval:
+                return False
+            first, last = interval['output_first'], interval['output_last']
+            if not any(e[0] == 'audio' and first <= e[1] <= last and len(e) > 3 and e[3] for e in events):
+                return False
+            before, after = interval['delivery_before'], observation['delivery']
+            if before.get('kind') == 'external-pcm' or after.get('kind') == 'external-pcm':
+                if not (before.get('healthy') and after.get('healthy') and
+                        before.get('discard') == after.get('discard') and
+                        after.get('output_forwarded', 0) > before.get('output_forwarded', 0)):
+                    return False
+            try:
+                return lab.send_control(call['control_port'], f'ROUTPUT {self.reception_identity} {first} {last}') == 'output:sent'
+            except OSError:
+                return False
+
+        while not self.cancel.wait(0.1):
+            if not self.action_lock.acquire(blocking=False):
+                continue
+            finish = False
+            try:
+                # Match the existing proposal lock order; handoff/cancel and
+                # the final input check cannot race the local gate.
+                with peer.ai._pending_lock:
+                    busy = bool(peer.ai._pending_reception or any(s['response'] is not None for s in peer.ai.delegations.values()))
+                    with self.lock, peer.lock:
+                        if (self.call is not call or self.cancel.is_set() or self.state not in {'greeting', 'mock-ai'} or
+                                call['endpoint']['owner'] != 'ai' or call['endpoint']['ended'] or
+                                call['endpoint']['media_lost'] or not peer.active):
+                            return
+                        observation = peer.completion_observation()
+                        busy = busy or self.reception_finish_request is not None or self.history_save == 'failed'
+                        action = watch.observe(time.monotonic(), observation, busy, delivered)
+                        if action in {'prompt', 'ending'}:
+                            content = ('相手の応答を確認できません。もしもし、お聞こえでしょうか、と短く一度だけ呼びかけてください。'
+                                       if action == 'prompt' else
+                                       '応答を確認できないため失礼します、と短く案内してください。受付完了とは言わないでください。')
+                            try:
+                                peer.ai.send({'type': 'session.commentary.append', 'event_id': 'no_response_' + uuid.uuid4().hex,
+                                              'delegation_id': None, 'content': content})
+                                watch.requested(action, time.monotonic(), observation)
+                            except Exception:
+                                if action == 'prompt': watch.prompt = 'unconfirmed'
+                                else: watch.ending = 'unconfirmed'
+                                watch.state, action = 'finish', 'finish'
+                        self.no_response = watch.snapshot()
+                        if action == 'finish' and not self.cancel.is_set():
+                            peer.gate()
+                            finish = True
+                if finish:
+                    self.request_finish('no-response', 'no-response-worker')
+                    return
+            finally:
+                self.action_lock.release()
+
+    def _finish_reception_worker(self):
+        while True:
+            with self.lock:
+                request = self.reception_finish_request
+                if request is None:
+                    self.reception_finish_thread = None
+                    return
+            call, serial = request["call"], request["serial"]
+            peer = call["ai"]
+            deadline = time.monotonic() + 12
+            sent = None
+            outcome = "unconfirmed"
+            while time.monotonic() < deadline:
+                with self.lock:
+                    current = self.reception_finish_request
+                    if current is not request:
+                        outcome = "superseded"
+                        break
+                    if (self.call is not call or self.state not in {"greeting", "mock-ai"} or self.history_save != "saved" or
+                            not self.reception_snapshot or self.reception_snapshot["fields"] != request["fields"] or
+                            call["endpoint"]["owner"] != "ai" or call["endpoint"]["ended"] or
+                            call["endpoint"]["media_lost"]):
+                        outcome = "interrupted"
+                        break
+                observation = peer.completion_observation()
+                if not observation["active"]:
+                    outcome = "interrupted"
+                    break
+                if any(item[0] == "caller" and item[1] > request["transcript_count"] for item in observation["timeline"]):
+                    outcome = "interrupted"
+                    break
+                if sent is None:
+                    if observation["last_input_speech"] and time.monotonic() - observation["last_input_speech"] < 0.4:
+                        time.sleep(0.05)
+                        continue
+                    if not self.reception_ready(call['control_port']):
+                        outcome = "interrupted"
+                        break
+                    sent = observation
+                    try:
+                        peer.ai.send({"type": "session.commentary.append", "event_id": "reception_end_" + uuid.uuid4().hex,
+                                      "delegation_id": None, "content": "受付を承りました。お電話ありがとうございました。と短く案内してください。"})
+                    except Exception:
+                        outcome = "unconfirmed"
+                        break
+                    with self.lock:
+                        if self.reception_finish_request is request:
+                            self.reception_closing = "announcing"
+                else:
+                    if observation["input_speech_epoch"] != sent["input_speech_epoch"]:
+                        outcome = "interrupted"
+                        break
+                    events = [item for item in observation["timeline"] if
+                              (item[0] == "assistant" and item[1] > request["transcript_count"]) or
+                              (item[0] == "audio" and item[1] > sent["output_sequence"])]
+                    text = "".join(item[2] for item in events if item[0] == "assistant")
+                    interval = peer.text_output_context(text, events)
+                    if ("承りました" in text and "ありがとう" in text and interval is not None and
+                            time.monotonic() - observation["last_output_send"] >= 0.8):
+                        first, last = interval["output_first"], interval["output_last"]
+                        try:
+                            output = lab.send_control(call["control_port"], f"ROUTPUT {self.reception_identity} {first} {last}")
+                        except OSError:
+                            break
+                        if output.startswith("output:discarded:"):
+                            break
+                        before, after = sent["delivery"], observation["delivery"]
+                        delivery_ok = (before.get("kind") != "external-pcm" and after.get("kind") != "external-pcm") or (
+                            before.get("healthy") and after.get("healthy") and before.get("discard") == after.get("discard") and
+                            after.get("output_forwarded", 0) > before.get("output_forwarded", 0))
+                        if output == "output:sent" and delivery_ok and self.action_lock.acquire(blocking=False):
+                            try:
+                                self.poll_events()
+                                with self.lock, peer.lock:
+                                    latest = peer.completion_observation()
+                                    latest_delivery = latest["delivery"]
+                                    final_delivery_ok = (latest_delivery.get("kind") != "external-pcm" or
+                                        (latest_delivery.get("healthy") and
+                                         latest_delivery.get("discard") == before.get("discard") and
+                                         latest_delivery.get("output_forwarded", 0) > before.get("output_forwarded", 0)))
+                                    valid = (self.reception_finish_request is request and self.call is call and
+                                             self.state in {"greeting", "mock-ai"} and self.history_save == "saved" and
+                                             self.reception_snapshot and self.reception_snapshot["fields"] == request["fields"] and
+                                             call["endpoint"]["owner"] == "ai" and not call["endpoint"]["ended"] and
+                                             not call["endpoint"]["media_lost"] and latest["active"] and
+                                             final_delivery_ok and
+                                              latest["input_speech_epoch"] == sent["input_speech_epoch"] and
+                                              latest["output_sequence"] == last and
+                                              self.reception_ready(call['control_port']) and
+                                              not any(item[0] == "caller" and item[1] > request["transcript_count"]
+                                                     for item in latest["timeline"]))
+                                    if valid:
+                                        # Gate under the same lock as the last input check;
+                                        # finish retains its target-channel and freeze checks.
+                                        peer.gate()
+                                        self.reception_closing = "announcement-sent"
+                                if valid:
+                                    self.request_finish("reception-complete", 'reception-worker')
+                                    outcome = "ended" if self.ending == "reception-complete" else "unconfirmed"
+                                    break
+                            finally:
+                                self.action_lock.release()
+                time.sleep(0.05)
+            with self.lock:
+                if self.reception_finish_request is request:
+                    self.reception_finish_request = None
+                    self.reception_closing = outcome
+                    self.reception_finish_thread = None
+                    return
+                # A newer successful save superseded the request; reuse this
+                # one bounded worker rather than spawning one per tool call.
+
+    def before_ai_gate(self, call):
+        lab.check(lab.send_control(call["control_port"], "RFREEZE " + self.reception_identity) == "reception:frozen",
+                  "reception freeze failed")
+
+    def _media_queues(self, call):
+        peer = call.get('ai') if call else (self.resources or {}).get('ai')
+        caller = self.local_caller
+        return (peer.media_queue_snapshot() if peer else None,
+                caller.external_queue_snapshot() if caller and caller.source == 'external-pcm' else None)
+
+    def note_media_failure(self, source, code, error=None):
+        event = md.fault(source, code, error)
+        event['live_queue'], event['external_queue'] = self._media_queues(self.call)
+        with self.media_diagnostic_lock:
+            # There is only one call; retain the earliest observation, not an
+            # unbounded event log or later errors caused by teardown.
+            if not self.media_faults or event['monotonic_ns'] < self.media_faults[0]['monotonic_ns']:
+                self.media_faults[:] = [event]
+
+    def note_media_monitor(self, call, telephony_reason):
+        if telephony_reason == 'channel-ended':
+            return  # A correlated Hangup is not itself evidence of a fault.
+        peer = call['ai']
+        if peer.first_route_fault:
+            return  # Its gate records the actual earlier boundary and queue.
+        failures = []
+        if telephony_reason == 'media-fault': failures.append('ami-control-lost')
+        if call['bridge'].poll() is not None: failures.append('relay-exited')
+        if call['asterisk'].poll() is not None: failures.append('pbx-exited')
+        if peer.route_error: failures.append('live-route')
+        if failures:
+            self.note_media_failure('media-monitor', failures[0] if len(failures) == 1 else 'multiple-observed')
+
+    def note_finish_request(self, call, reason, source, trigger=None):
+        reasons = {'media-fault', 'channel-ended', 'time-limit', 'test-stop', 'local-end', 'local-bye',
+                   'mobile-channel-ended', 'reception-complete', 'no-response'}
+        triggers = {'incoming-timeout', 'elapsed-limit', 'usage-limit', 'media-fault', 'interrupted',
+                    'incoming-fault', 'cleanup-unconfirmed'}
+        with self.media_diagnostic_lock:
+            if self.finish_request is None:
+                self.finish_request = {**md.clock(), 'source': source,
+                                       'reason': reason if reason in reasons else 'other',
+                                       'trigger': trigger if trigger in triggers or trigger is None else 'other'}
+
+    def _prepare_media_diagnostic(self, call):
+        live, external = self._media_queues(call)
+        peer_fault = copy.deepcopy(call['ai'].first_route_fault)
+        transport_fault = copy.deepcopy(getattr(call['ai'].transport, 'first_write_fault', None))
+        caller = self.local_caller
+        caller_fault = copy.deepcopy(caller.first_external_fault) if caller else None
+        with self.media_diagnostic_lock:
+            events = list(self.media_faults)
+            if peer_fault: events.append(peer_fault)
+            # Writer errors after AI handoff/finalization are not faults of an
+            # already-retired route. Only use the earlier writer event when an
+            # active-route gate actually observed that failure.
+            if (transport_fault and peer_fault and
+                    transport_fault['monotonic_ns'] <= peer_fault['monotonic_ns']):
+                events.append(transport_fault)
+            if caller_fault: events.append(caller_fault)
+            if self.finish_request is not None:
+                events = [item for item in events if item['monotonic_ns'] <= self.finish_request['monotonic_ns']]
+            first = min(events, key=lambda item: item['monotonic_ns']) if events else None
+            # Prefer the snapshot captured at the error boundary, before gate
+            # clears a queue. Each snapshot has its own observation time.
+            live = ((first or {}).get('live_queue') or (peer_fault or {}).get('live_queue') or live)
+            external = ((first or {}).get('external_queue') or (caller_fault or {}).get('external_queue') or external)
+            self.media_diagnostic = {'version': 1, 'connection_generation': self.transcript_generation,
+                                     'first_error': first, 'end_request': copy.deepcopy(self.finish_request),
+                                     'live_queue': live, 'external_queue': external}
+
+    def before_finish(self, call):
+        if self.finish_request is None:
+            self.note_finish_request(call, 'other', 'unknown')
+        self._prepare_media_diagnostic(call)
+        if self.conversation_started_at is not None and self.conversation_ended_at is None:
+            self.conversation_ended_at = time.monotonic()
+        try:
+            self.before_ai_gate(call)
+            self.reception_snapshot = self.read_reception(call["control_port"])
+            self.reception_snapshot_kind = 'frozen'
+            self.fields = dict(self.reception_snapshot["labels"])
+        except (OSError, ValueError, KeyError, UnicodeError, AssertionError):
+            # Preserve the last actual Rust snapshot, never invent a result.
+            if self.reception_snapshot:
+                self.reception_snapshot_kind = 'last-observed'
+                self.fields = dict(self.reception_snapshot["labels"])
+
+    def after_bridge_stopped(self, call):
+        for line in call["relay_diagnostic"].splitlines():
+            if line.startswith("RECEPTION "):
+                try:
+                    self.reception_snapshot = self.parse_reception(line[len("RECEPTION "):])
+                    self.reception_snapshot_kind = 'terminal'
+                    self.fields = dict(self.reception_snapshot["labels"])
+                except (ValueError, KeyError, UnicodeError):
+                    pass
+        call["relay_diagnostic"] = "\n".join(line for line in call["relay_diagnostic"].splitlines()
+                                              if not line.startswith("RECEPTION "))
+
+    def before_terminal_summary(self, call):
+        # The earlier 'saved' receipt can still describe an active call. Do not
+        # let a newly visible terminal summary imply that it is already updated.
+        self.history_save = 'saving'
+
+    def after_finish(self, call):
+        summary = self.summary
+        diagnostic = getattr(self, 'media_diagnostic', None)
+        if diagnostic is not None:
+            summary['media_diagnostic'] = copy.deepcopy(diagnostic)
+        reason = summary['end_reason']
+        end_status = ('fault' if reason == 'media-fault' else
+                      'unconfirmed' if reason == 'end-unconfirmed' or not summary['channel_observation']['ended'] else 'ended')
+        record = {'call_record_id': call['call_record_id'], 'observed_at': datetime.now(timezone.utc).isoformat(),
+                  'source': ('mock' if not self.live_mode else
+                             'injected-test' if self.connector_kind == 'injected-test' else 'authorized-live-request'),
+                  'end_reason': reason, 'end_status': end_status, 'snapshot': self.reception_snapshot_kind,
+                  'fields': self.reception_snapshot['fields'] if self.reception_snapshot is not None else None}
+        if diagnostic is not None:
+            record['media_diagnostic'] = copy.deepcopy(diagnostic)
+        if record['fields'] is not None:
+            confirmations = {field: evidence for field, evidence in self.reception_confirmations.items()
+                             if record['fields'][field]['state'] == 'confirmed' and
+                             record['fields'][field]['revision'] == evidence['revision']}
+            if confirmations:
+                record['confirmations'] = copy.deepcopy(confirmations)
+        try:
+            self.history_store.save(record)
+            self.history_save = 'saved'
+        except (OSError, ValueError, TypeError, UnicodeError):
+            self.history_save = 'failed'
+        archive = getattr(self, 'transcript_archive', None)
+        if archive is not None:
+            peer = call['ai']
+            stopped = not peer.receiver.is_alive() and (peer.finalizer is None or not peer.finalizer.is_alive())
+            archive.finish(stopped, peer.ai.transcript_count)
+
+    def reception(self, scenario):
+        raise ValueError("incoming受付は模擬backend提案のみ。手動SETは使えません")
+
+    def result_interpretation(self):
+        return "実Asteriskイベント/媒体の単回受入。loopback検査は実HGW/Mobile/HFP/SCO/実AI/聴取の証明ではありません。"
+
+    def restart_caller(self, call):
+        pass  # An external caller isn't a synthetic RTP source owned by us.
+
+    def human_observation_note(self):
+        return "共通の人側端点の双方向媒体処理を観測。実ヘッドセット・人の聴取は未確認。"
+
+    def response_owner_changed(self, call, owner):
+        call["endpoint"]["owner"] = owner
+
+    def control(self, call, command):
+        return lab.send_control(call["control_port"], command + " " + call["endpoint"]["audio_uuid"])
+
+    def resource_control(self, command):
+        return lab.send_control(self.resources["control_port"], command + " " + self.endpoint["audio_uuid"])
+
+    def local_end_reason(self):
+        return "local-end"
+
+    def configure(self, directory, audio_port, manager_port, sip_profile=...):
+        if self.technology == "PJSIP":
+            profile = self.sip_profile if sip_profile is ... else sip_profile
+            self.sip_bind_address = profile.network()[2] if profile is not None else "127.0.0.1"
+            if profile is not None and profile.sip_port is not None:
+                self.sip_port = profile.sip_port
+            else:
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.bind((self.sip_bind_address, 0))
+                    self.sip_port = sock.getsockname()[1]
+            rtp_port = (profile.rtp_port if profile is not None and profile.rtp_port is not None else
+                        20000 + (lab.reserve_port(socket.SOCK_DGRAM) % 18000) * 2)
+            lab.config(directory, self.sip_port, rtp_port, audio_port)
+            path = directory / "etc/pjsip.conf"
+            path.write_text(path.read_text().replace("context=poc\n", f"context={self.context}\n"))
+            if profile is not None:
+                from sip_registration import append_registration, configure_network
+                configure_network(directory, self.sip_port, profile)
+                append_registration(directory, profile)
+        else:
+            lab.config(directory, 19000, 21000, audio_port)
+        modules = ["pbx_config", "func_strings", "func_channel", "func_uuid", "app_userevent",
+                   "res_audiosocket", "app_audiosocket", "bridge_simple"]
+        if self.technology == "PJSIP": modules.append("func_global")
+        if self.local_caller_enabled:
+            # The private fixed caller must be able to wait without sending PCM.
+            # AudioSocket's application ends an idle leg after two seconds;
+            # the channel driver keeps this synthetic Local bridge open instead.
+            modules.extend(("app_dial", "chan_audiosocket"))
+        module_path = directory / "etc/modules.conf"
+        existing = module_path.read_text() if self.technology == "PJSIP" else "[modules]\nautoload=no\nnoload=chan_mobile.so\n"
+        module_path.write_text(existing + "".join(f"load={m}.so\n" for m in modules if f"load={m}.so\n" not in existing))
+        self.operator_secret, self.fixture_secret = secrets.token_hex(24), secrets.token_hex(24)
+        manager = f"""[general]
+enabled=yes
+webenabled=no
+bindaddr=127.0.0.1
+port={manager_port}
+displayconnects=no
+[receiver]
+secret={self.operator_secret}
+read=call,user,system
+write=call
+deny=0.0.0.0/0.0.0.0
+permit=127.0.0.1/255.255.255.255
+"""
+        if self.technology == "Local":
+            manager += f"""[local-fixture]
+secret={self.fixture_secret}
+read=call,user
+write=originate,call,user
+deny=0.0.0.0/0.0.0.0
+permit=127.0.0.1/255.255.255.255
+"""
+        (directory / "etc/manager.conf").write_text(manager)
+        (directory / "etc/manager.conf").chmod(0o600)
+        contexts = admission_dialplan(audio_port, self.call_record_id, self.generation, self.context)
+        if self.local_caller_enabled:
+            application = f"AudioSocket(${{DENWAMATE_AUDIO_UUID}},127.0.0.1:{audio_port})"
+            channel = f"Dial(AudioSocket/127.0.0.1:{audio_port}/${{DENWAMATE_AUDIO_UUID}})"
+            lab.check(contexts.count(application) == 1, "private Local audio application missing")
+            contexts = contexts.replace(application, channel, 1)
+        if self.technology == "Local":
+            contexts += "[unrelated-local]\n exten => s,1,Answer()\n same => n,Wait(90)\n same => n,Hangup()\n"
+        (directory / "etc/extensions.conf").write_text(contexts)
+        if self.mobile_profile is not None:
+            files = self.mobile_profile.incoming_files(audio_port, self.call_record_id, self.generation)
+            for name in ("chan_mobile.conf", "extensions.conf"):
+                (directory / "etc" / name).write_text(files[name])
+            from mobile_profile import prepare_private_module_directory
+            self.mobile_module_prepared = prepare_private_module_directory(directory)
+
+    def start_call(self, scenario="speech"):
+        if self.started_once:
+            raise ValueError("one incoming session per receiver; prepare a fresh receiver")
+        self.started_once = True
+        sip_profile = self.sip_profile  # A later setting change belongs to a different session.
+        self.scenario, self.summary, self.state = scenario, None, "starting"
+        directory = Path(tempfile.mkdtemp(prefix="incoming-", dir=self.workspace))
+        processes = self.pending_processes = []
+        ai, bridge, log, pbx, reserved = None, None, None, None, None
+        self.resources = {"directory": directory}
+        try:
+            # Reserve the actual UDP endpoint, but do not contact a billable
+            # connector until a matching channel and its media are admitted.
+            if self.live_mode:
+                reserved = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                reserved.bind(("127.0.0.1", 0))
+            ai, bridge, audio_port, control_port = self.prepare_media(
+                directory, scenario, processes, "pending", reserved.getsockname()[1] if reserved else None)
+            self.resources.update(ai=ai, bridge=bridge, audio_port=audio_port, control_port=control_port)
+            if ai:
+                self.setup_reception(ai, control_port)
+            manager_port = lab.reserve_port(socket.SOCK_STREAM)
+            self.manager_port = manager_port
+            self.configure(directory, audio_port, manager_port, sip_profile)
+            log_path = directory / "asterisk.log"
+            log = log_path.open("w")
+            pbx = subprocess.Popen([str(lab.ASTERISK), "-f", "-C", str(directory / "etc/asterisk.conf")],
+                                   stdout=log, stderr=subprocess.STDOUT, env=lab.ENV)
+            processes.append(pbx)
+            self.resources.update(asterisk=pbx, log=log)
+            lab.wait_for(lambda: self.cancel.is_set() or pbx.poll() is not None or
+                         "Asterisk Ready." in log_path.read_text(errors="replace"), 15, "private incoming PBX startup timed out")
+            if self.cancel.is_set(): raise InterruptedError("incoming wait cancelled")
+            lab.check(pbx.poll() is None, "private incoming PBX exited")
+            verify_owned_manager(pbx.pid, manager_port)
+            if self.technology == "PJSIP":
+                from sip_registration import require_owned_udp
+                require_owned_udp(pbx.pid, self.sip_bind_address, self.sip_port)
+            self.ami = AMI(manager_port, "receiver", self.operator_secret)
+            if self.technology == "PJSIP":
+                response = self.ami.action("Setvar", Variable="GLOBAL(DENWAMATE_RECEIVER_READY)", Value=self.call_record_id)
+                lab.check(response.get("Response") == "Success", "incoming AMI readiness was not acknowledged")
+            self.ready.set()
+            self.state = "waiting-incoming"
+            deadline = time.monotonic() + self.wait_seconds
+            if self.local_caller_enabled:
+                from local_caller import LocalCaller
+                self.local_caller = LocalCaller(self, source=self.caller_source)
+                self.resources["local_caller"] = self.local_caller
+                self.local_caller.originate()
+            while self.endpoint is None:
+                if self.cancel.is_set(): raise InterruptedError("incoming wait cancelled")
+                if self.local_caller and self.local_caller.error: raise OSError("private Local caller failed")
+                if self.ami.fault: raise OSError("private incoming AMI failed")
+                if time.monotonic() >= deadline: raise TimeoutError("no correlated incoming channel")
+                for event in self.ami.drain():
+                    if event.get("Event") == "Hangup":
+                        self.recent_ends.append(event.get("Uniqueid"))
+                    elif event.get("UserEvent") == "DenwaMateIncoming":
+                        candidate = self.identify(event)
+                        if candidate is not None:
+                            self.endpoint = candidate
+                            break
+                        self.rejected_events += 1
+                self.cancel.wait(0.01)
+            endpoint = self.endpoint
+            lab.check(lab.send_control(control_port, "EXPECT_UUID " + endpoint["audio_uuid"]) == "expected:identity",
+                      "audio identity binding failed")
+            while True:
+                self.poll_events()
+                if self.cancel.is_set(): raise InterruptedError("incoming media wait cancelled")
+                if endpoint["ended"] or self.ami.fault: raise OSError("incoming channel ended before media admission")
+                if time.monotonic() >= deadline: raise TimeoutError("correlated AudioSocket did not arrive")
+                media = self.media()
+                if media["uuid_verified"] == "true": break
+                self.cancel.wait(0.01)
+            lab.check(self.channel_matches(endpoint), "incoming channel identity changed before admission")
+            if self.local_caller:
+                while not self.local_caller.connected.is_set():
+                    if self.cancel.is_set(): raise InterruptedError("caller admission cancelled")
+                    if self.local_caller.error: raise OSError("private caller media failed")
+                    if time.monotonic() >= deadline: raise TimeoutError("private caller media not connected")
+                    self.cancel.wait(0.01)
+                if self.caller_source == "external-pcm":
+                    while not self.local_caller.external_ready.is_set():
+                        if self.cancel.is_set(): raise InterruptedError("external caller wait cancelled")
+                        if self.local_caller.external_failed: raise OSError("external caller disconnected")
+                        if time.monotonic() >= deadline: raise TimeoutError("external caller not connected")
+                        self.cancel.wait(0.01)
+                    if self.local_caller.external_failed:
+                        raise OSError("external caller disconnected")
+            if reserved:
+                ai = self.make_peer(scenario, self.transport_mode(), sock=reserved)
+                reserved = None  # The peer now owns this socket.
+                self.resources["ai"] = ai
+                self.setup_reception(ai, control_port)
+            startup_ready = ai.startup_ready.wait(2)
+            if not startup_ready:
+                ai.ai.startup_diagnostic.fail(code="timeout")
+            elif ai.route_error or ai.ai.state != "active":
+                ai.ai.startup_diagnostic.fail(code="unknown")
+            if not startup_ready or ai.route_error or ai.ai.state != "active":
+                raise RuntimeError("incoming AI media not ready")
+            # Do not release captured media into the bounded 500 ms startup
+            # queue before session.started. Recheck the same target after the
+            # potentially slow connector/startup, not just before it.
+            self.poll_events()
+            if self.cancel.is_set(): raise InterruptedError("incoming startup cancelled")
+            if endpoint["ended"] or self.ami.fault: raise OSError("incoming channel ended during AI startup")
+            lab.check(self.channel_matches(endpoint), "incoming channel identity changed during AI startup")
+            lab.check(lab.send_control(control_port, "AUTHORIZE " + endpoint["audio_uuid"]) == "authorized:identity",
+                      "channel/media identity authorization failed")
+            self.call = {**self.resources, "caller": None, "incoming": True, "endpoint": endpoint,
+                         "call_record_id": self.call_record_id, "mock_transport": self.transport_mode(),
+                         "scenario": scenario, "since": time.monotonic(), "observation": {},
+                          "call_id": endpoint.get("sip_call_id")}
+            self.conversation_started_at = self.call["since"]
+            if self.conversation_seconds is not None:
+                # The incoming runner controls the exact media deadline. This
+                # independent watchdog must not preempt that deadline.
+                self.call["time_limit"] = self.conversation_seconds + 5
+            self.transcript_admitted = True
+            self.state = "greeting"
+            self.event("着信受入", f"実Asterisk {endpoint['technology']} channelと音声UUIDを照合。HFP/携帯網は未確認。")
+            threading.Thread(target=self.monitor, args=(self.call,), daemon=True).start()
+            if self.live_greeting:
+                threading.Thread(target=self._no_response_worker, args=(self.call,), daemon=True).start()
+        except BaseException:
+            if ai: ai.gate()
+            self.state = "ended" if self.cancel.is_set() else "fault"
+            self.ending = "test-stop" if self.cancel.is_set() else "incoming-unconfirmed"
+            raise
+        finally:
+            if reserved:
+                reserved.close()
+            self.pending_processes = []
+
+    def identify(self, event):
+        if (event.get("CallRecordId") != self.call_record_id or event.get("Generation") != str(self.generation) or
+                event.get("Technology") != self.technology or event.get("ContextName") != self.context):
+            return None
+        name, uniqueid, audio_uuid = event.get("ChannelName", ""), event.get("ChannelUniqueid", ""), event.get("AudioUUID", "")
+        if (not re.fullmatch(re.escape(self.technology) + r"/[A-Za-z0-9_@;./-]{1,200}", name) or
+                not re.fullmatch(r"[A-Za-z0-9_.-]{1,120}", uniqueid) or uniqueid in self.recent_ends):
+            return None
+        try:
+            if str(uuid.UUID(audio_uuid)) != audio_uuid: return None
+        except (ValueError, TypeError):
+            return None
+        candidate = {"channel_name": name, "uniqueid": uniqueid, "audio_uuid": audio_uuid,
+                     "technology": self.technology, "connection_generation": self.generation,
+                     "ended": False, "media_lost": False, "hangup_requested": False, "owner": "ai"}
+        if self.technology == "PJSIP":
+            sip_id = event.get("SipCallId", "")
+            if not 1 <= len(sip_id) <= 255 or any(ord(c) < 33 or ord(c) > 126 for c in sip_id): return None
+            candidate["sip_call_id"] = sip_id
+        return candidate if self.channel_matches(candidate) else None
+
+    def channel_matches(self, endpoint):
+        if endpoint["connection_generation"] != self.generation or self.ami.fault or self.ami.stopped.is_set():
+            return False
+        # Getvar/Hangup resolve uniqueid in this exact target source version.
+        expected = {"UNIQUEID": endpoint["uniqueid"], "CHANNEL(name)": endpoint["channel_name"],
+                    "CHANNEL(channeltype)": self.technology, "DENWAMATE_CALL_ID": self.call_record_id,
+                    "DENWAMATE_GENERATION": str(self.generation), "DENWAMATE_AUDIO_UUID": endpoint["audio_uuid"]}
+        if self.technology == "PJSIP": expected["CHANNEL(pjsip,call-id)"] = endpoint["sip_call_id"]
+        return all(self.ami.variable(endpoint["uniqueid"], key) == value for key, value in expected.items())
+
+    def media(self):
+        return dict(item.split("=", 1) for item in lab.send_control(self.resources["control_port"], "MEDIA").split())
+
+    def poll_events(self):
+        with self.event_lock:
+            if not self.ami or not self.endpoint: return
+            for event in self.ami.drain():
+                if (event.get("Event") == "Hangup" and event.get("Uniqueid") == self.endpoint["uniqueid"] and
+                        event.get("Channel") == self.endpoint["channel_name"]):
+                    with self.lock:
+                        self.endpoint["ended"] = True
+                        self.gate_incoming_media()
+                    try: self.resource_control("EXPECT_CHANNEL_END")
+                    except OSError: pass
+                elif event.get("UserEvent") == "DenwaMateIncoming":
+                    self.rejected_events += 1  # Single admission; never rebind.
+
+    def telephony_end_reason(self, call):
+        if self.call is not call: return None
+        self.poll_events()
+        if call["endpoint"]["ended"]: return "channel-ended"
+        if self.ami.fault or self.ami.stopped.is_set():
+            with self.lock:
+                if not call["endpoint"].get("control_lost"):
+                    call["endpoint"]["control_lost"] = True
+                    self.generation += 1
+                    self.gate_incoming_media()
+            return "media-fault"
+        return None
+
+    def gate_incoming_media(self):
+        with self.lock:
+            if "media_gate_confirmed" in self.endpoint: return
+            if getattr(self, "local_caller", None) and getattr(self, "caller_source", None) == "external-pcm":
+                self.local_caller.gate_external()
+            self.endpoint["media_lost"], self.endpoint["owner"] = True, "none"
+            self.resources["ai"].gate()
+            self.endpoint["media_gate_confirmed"] = False
+            try:
+                self.endpoint["media_gate_confirmed"] = self.resource_control("MEDIA_LOST") == "gated:media"
+            except OSError:
+                pass
+            if not self.endpoint["media_gate_confirmed"]:
+                self.terminate(self.resources["bridge"])
+            with self.human.lock:
+                self.human.ready = False
+                self.human.inputs.clear()
+                self.human.flush_outputs()
+
+    def media_failure_reason(self, call):
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            reason = self.telephony_end_reason(call)
+            if reason: return reason
+            time.sleep(0.01)
+        return "media-fault"
+
+    def mobile_media_interrupted(self, call):
+        if call.get("incoming") and call["endpoint"]["media_lost"]:
+            if self.call is call:
+                self.state, self.handoff = "incoming-media-lost", "媒体断・AIへ自動復帰しない"
+            return True
+        return super().mobile_media_interrupted(call)
+
+    def end_channel(self, call):
+        endpoint = call["endpoint"]
+        self.gate_incoming_media()
+        self.poll_events()
+        if endpoint["ended"]: return True
+        if not self.channel_matches(endpoint): return False
+        response = self.ami.action("Hangup", Channel=endpoint["uniqueid"])
+        endpoint["hangup_requested"] = response.get("Response") == "Success"
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            self.poll_events()
+            if endpoint["ended"]: return True
+            time.sleep(0.01)
+        return False
+
+    def expect_channel_end(self, call):
+        if call["bridge"].poll() is None:
+            try: self.control(call, "EXPECT_CHANNEL_END")
+            except OSError:
+                if not call["endpoint"]["ended"]: raise
+
+    def release_telephony(self, call):
+        pass  # Target end is separate from owned PBX shutdown; other channels live.
+
+    def release_call_files(self, call):
+        pass  # Receiver.close owns the private PBX/log/directory lifecycle.
+
+    def telephony_summary(self, call):
+        return {**call["endpoint"], "call_record_id": self.call_record_id,
+                "current_connection_generation": self.generation,
+                "relay_exit_code": call["bridge"].returncode, "relay_diagnostic": call.get("relay_diagnostic", ""),
+                "rejected_events": self.rejected_events, "sip_bye_used": False,
+                "sip_bye_observation": "not-observed-by-receiver" if self.technology == "PJSIP" else "not-applicable",
+                "hgw_compatibility": "not-tested",
+                "cellular_call_end": "unconfirmed", "phone_local_audio_restored": "unconfirmed"}
+
+    def end_note(self, call, reason, confirmed):
+        return f"{reason} / 対象channel Hangup観測: {'確認' if confirmed else '未確認'}。PBX回収/携帯網終話は別。"
+
+    def close(self):
+        resources = self.resources or {}
+        try:
+            # All cleanup callbacks run even if endpoint finalization or a
+            # caller-provided measurement hook failed. PBX ownership is local.
+            with ExitStack() as cleanup:
+                directory = resources.get("directory")
+                if directory:
+                    def remove_directory():
+                        if any(resources.get(key) and resources[key].poll() is None
+                               for key in ("bridge", "asterisk")):
+                            raise RuntimeError("owned process exit unconfirmed; directory retained: " + str(directory))
+                        if directory.exists(): shutil.rmtree(directory)
+                    cleanup.callback(remove_directory)
+                if resources.get("log"): cleanup.callback(resources["log"].close)
+                if self.ami: cleanup.callback(self.ami.close)
+                if resources.get("local_caller"): cleanup.callback(resources["local_caller"].close)
+                for key in ("bridge", "asterisk"):
+                    if resources.get(key):
+                        if resources[key].stdout:
+                            def close_pipe_after_exit(process):
+                                if process.poll() is None:
+                                    raise RuntimeError("owned process pipe retained: " + str(process.pid))
+                                process.stdout.close()
+                            cleanup.callback(close_pipe_after_exit, resources[key])
+                        cleanup.callback(self.terminate, resources[key])
+                # Startup may fail before a call reaches after_finish. Close
+                # the peer first, then leave its archive explicitly incomplete.
+                archive = getattr(self, 'transcript_archive', None)
+                if archive is not None:
+                    def close_unfinished_archive():
+                        if archive.status == 'open': archive.finish(False, 0)
+                    cleanup.callback(close_unfinished_archive)
+                if resources.get("ai"): cleanup.callback(resources["ai"].close)
+                cleanup.callback(self.human.close)
+                # A pre-admission stop has no call for finish() to gate. Gate
+                # its owned peer before close() invalidates the binding, so the
+                # public handler can acknowledge media shutdown in that case too.
+                caller = resources.get("local_caller")
+                if caller is not None and caller.source == "external-pcm":
+                    caller.gate_external()
+                super().close()
+        finally:
+            self.pbx_stopped = bool(resources.get("asterisk") and resources["asterisk"].poll() is not None)
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--accept", action="store_true", help="start one owned private PBX with mock AI; never originates a caller")
+    p.add_argument("--technology", choices=tuple(INCOMING_CONTEXTS), default="Local")
+    p.add_argument("--wait-seconds", type=float, default=10)
+    p.add_argument("--max-elapsed", type=float, default=30)
+    p.add_argument("--mobile-profile", help="explicit JSON profile; generates noload config, never enables Bluetooth")
+    p.add_argument("--sip-profile", help="explicit SIP registration JSON; --accept starts registration to its configured target")
+    p.add_argument("--browser-port", type=int, help="explicit loopback mock-incoming browser port")
+    return p
+
+
+def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gpt-live-1", voice="marin",
+        media_deadline=None, max_usage_seconds=None, backend_model=None, human_factory=None,
+        browser_server_factory=None, connector_kind=None, local_caller=False, startup_diagnostic=None,
+        caller_source="phone-free", fixed_test_greeting=False, history_store=None,
+        conversation_seconds=None, on_connected=None, reception_audit=False):
+    if not all(math.isfinite(x) and x > 0 for x in (args.wait_seconds, args.max_elapsed)):
+        raise ValueError("finite positive bounds required")
+    if not args.accept:
+        return {"mode": "dry-run", "network_connections": 0, "pbx_started": False}
+    browser_port = getattr(args, "browser_port", None)
+    if browser_port is not None and (type(browser_port) is not int or not 1 <= browser_port <= 65535):
+        raise ValueError("explicit loopback browser port required")
+    if browser_port is not None and adapter_factory is not None and browser_server_factory is None:
+        raise ValueError("Live browser hosting requires the authorized incoming runner")
+    mobile_profile = None
+    if args.mobile_profile:
+        from mobile_profile import MobileProfile
+        mobile_profile = MobileProfile(**json.loads(Path(args.mobile_profile).read_text()))
+        mobile_profile.validate()
+        if args.technology != "Mobile": raise ValueError("Mobile profile requires Mobile technology")
+    sip_profile = None
+    if getattr(args, "sip_profile", None):
+        from sip_registration import RegistrationProfile
+        # The UI owns an immutable per-trial profile in memory; the existing
+        # standalone CLI retains its explicit protected-file entrypoint.
+        sip_profile = (args.sip_profile if isinstance(args.sip_profile, RegistrationProfile) else
+                       RegistrationProfile(**json.loads(Path(args.sip_profile).read_text())))
+        sip_profile.validate()
+        if args.technology != "PJSIP": raise ValueError("SIP registration profile requires PJSIP technology")
+    stop_event = stop_event if stop_event is not None else threading.Event()
+    result = {"mode": "incoming", "technology_requested": args.technology, "reason": "error",
+              "channel_end_confirmed": False, "cellular_call_end": "unconfirmed",
+              "real_ai_quality": "not-evaluated", "real_hfp_sco": "not-tested", "hgw_compatibility": "not-tested"}
+    lab.PRIVATE.joinpath("runs").mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="incoming-trial-", dir=lab.PRIVATE / "runs") as temp:
+        began = time.monotonic()
+        console = IncomingConsole(Path(temp), args.technology, args.wait_seconds, adapter_factory, mobile_profile, model, voice,
+                                  sip_profile=sip_profile, backend_model=backend_model,
+                                  human_factory=human_factory, connector_kind=connector_kind, local_caller=local_caller,
+                                  caller_source=caller_source, fixed_test_greeting=fixed_test_greeting,
+                                  history_store=history_store, conversation_seconds=conversation_seconds,
+                                  reception_audit=reception_audit)
+        try:
+            host = browser_server_factory or app.run_incoming_server
+            browser_server = host(console, browser_port) if browser_port is not None else None
+        except BaseException:
+            console.close()
+            raise
+        browser_thread = threading.Thread(target=browser_server.serve_forever, daemon=True) if browser_server else None
+        if browser_thread: browser_thread.start()
+        failures = []
+        def start():
+            try: console.action({"action": "start", "scenario": "speech"})
+            except Exception as error:
+                failures.append(type(error).__name__)
+                if startup_diagnostic is not None and not console.cancel.is_set():
+                    diagnostic = startup_diagnostic()
+                    if diagnostic.snapshot()["stage"] not in {None, "session_started"}:
+                        diagnostic.fail(error)
+        thread = None
+        readiness_reported = False
+        thread_started = False
+        try:
+            try:
+                thread = threading.Thread(target=start)
+                thread.start()
+                thread_started = True
+            except Exception:
+                if startup_diagnostic is not None:
+                    startup_diagnostic().fail(code="thread_start")
+                result["reason"] = "incoming-fault"
+            limit = min(began + args.max_elapsed, media_deadline) if media_deadline is not None else began + args.max_elapsed
+            connected_reported = False
+            while thread_started:
+                connected_at = console.conversation_started_at
+                if conversation_seconds is not None and connected_at is not None:
+                    limit = connected_at + conversation_seconds
+                    if not connected_reported:
+                        connected_reported = True
+                        if on_connected:
+                            on_connected(connected_at)
+                if time.monotonic() >= limit:
+                    result["reason"] = "incoming-timeout" if conversation_seconds is not None and connected_at is None else "elapsed-limit"
+                    break
+                if console.ready.is_set() and not readiness_reported:
+                    readiness_reported = True
+                    sip_address = getattr(console, "sip_bind_address", None)
+                    sip_port = getattr(console, "sip_port", None)
+                    print(json.dumps({"event": "incoming-ready", "status": "waiting-incoming",
+                                       "sip_loopback_port": sip_port if sip_address and ipaddress.IPv4Address(sip_address).is_loopback else None,
+                                       "sip_listen_address": sip_address, "sip_listen_port": sip_port,
+                                      "browser_url": f"http://127.0.0.1:{browser_port}/" if browser_port else None,
+                                      "technology": console.technology, "call_record_id": console.call_record_id,
+                                       "connection_generation": console.generation,
+                                       "mobile_module_prepared": console.mobile_module_prepared,
+                                      "owned_pbx_pid": console.resources["asterisk"].pid,
+                                      "private_config": str(console.resources["directory"] / "etc/asterisk.conf")}, ensure_ascii=False), flush=True)
+                if observer: observer("poll", console)
+                if console.managed_audio_failed or (console.local_caller and console.local_caller.external_failed):
+                    if console.managed_audio_failed and not console.media_faults:
+                        console.note_media_failure('managed-audio', 'managed-audio-failed')
+                    result["reason"] = "media-fault"
+                    break
+                if max_usage_seconds is not None and console.resources and console.resources.get("ai"):
+                    usage = console.resources["ai"].ai.usage_seconds
+                    if usage is not None and usage >= max_usage_seconds:
+                        result["reason"] = "usage-limit"
+                        break
+                if stop_event.is_set():
+                    result["reason"] = "interrupted"
+                    break
+                if not thread.is_alive():
+                    if failures:
+                        result["reason"] = "incoming-timeout" if failures[-1] == "TimeoutError" else "incoming-fault"
+                        break
+                    if console.call is None:
+                        if console.state == "ending":
+                            stop_event.wait(0.01)
+                            continue
+                        result["reason"] = console.summary["end_reason"] if console.summary else "incoming-fault"
+                        break
+                stop_event.wait(0.01)
+        except KeyboardInterrupt:
+            result["reason"] = "interrupted"
+        finally:
+            # Publish closing before gating or releasing any media. A watcher
+            # must not interpret the runner's own teardown as a route failure.
+            if observer:
+                try:
+                    observer("stopping", console)
+                except Exception:
+                    result["reason"] = "cleanup-unconfirmed"
+            console.cancel.set()
+            # Gate Live immediately, before waiting for SIP/startup cleanup.
+            # The peer owns session.close/finalization and remains single-use.
+            peer = console.resources.get("ai") if console.resources else None
+            if peer is not None:
+                try:
+                    peer.gate()
+                except Exception:
+                    result["reason"] = "cleanup-unconfirmed"
+            if thread_started:
+                thread.join(timeout=args.wait_seconds + 18)
+            if thread_started and thread.is_alive():
+                result["reason"] = "cleanup-unconfirmed"
+                for process in reversed(list(console.pending_processes)):
+                    console.terminate(process)
+                if console.ami: console.ami.close()
+                thread.join(timeout=5)
+            else:
+                with console.action_lock:
+                    console.request_finish("media-fault" if result["reason"] == "media-fault" else "local-end",
+                                           'incoming-runner', result['reason'])
+            try:
+                if observer: observer("finished", console)
+                if console.summary:
+                    result["identifiers"] = dict(console.summary["identifiers"])
+                    result["channel_observation"] = dict(console.summary["channel_observation"])
+                    result["channel_end_confirmed"] = console.summary["channel_observation"]["ended"]
+                    result["end_reason"] = console.summary["end_reason"]
+                    result["finalization"] = console.summary["ai_finalization"]
+                    result["media_observation"] = dict(console.summary["media_observation"])
+                    result["reception_fields"] = dict(console.summary["fields"])
+                    result["structured_reception"] = console.summary["structured_reception"]
+                    result["backend_usage"] = list(console.summary["backend_usage"])
+                    result["no_response"] = dict(console.no_response)
+                    result["media_diagnostic"] = copy.deepcopy(console.summary.get("media_diagnostic"))
+                if console.resources and console.resources.get("bridge") and console.resources["bridge"].poll() is None:
+                    result["media_observation"] = console.media()
+            finally:
+                if browser_server:
+                    browser_server.shutdown()
+                    browser_thread.join(timeout=3)
+                console.close()
+                result["owned_pbx_stopped"] = console.pbx_stopped
+                result["mobile_module_prepared"] = console.mobile_module_prepared
+                result["rejected_events"] = console.rejected_events
+                result["elapsed_seconds"] = round(time.monotonic() - began, 3)
+                if conversation_seconds is not None:
+                    start_at = console.conversation_started_at
+                    end_at = console.conversation_ended_at
+                    result["conversation_seconds"] = (round(max(0, end_at - start_at), 3)
+                        if start_at is not None and end_at is not None else None)
+    return result
+
+
+def run_authorized(args, key, connector, *, observer=None, stop_event=None, connector_kind="authorized-live-request", history_store=None):
+    """Only called after live_trial validates all explicit Live conditions.
+
+    The standalone receiver CLI remains mock-only. Injected local tests use the
+    same existing public Live runner; a boolean isn't actual user permission.
+    """
+    if getattr(args, "incoming_fixed_test_greeting", False) and connector_kind != "injected-test":
+        raise ValueError("fixed diagnostic greeting requires an injected test connector")
+    started = time.monotonic()
+    conversation_timed = getattr(args, "incoming_conversation_timed", False) is True
+    startup_grace, close_grace = api_budget.STARTUP_GRACE_SECONDS, api_budget.CLOSE_GRACE_SECONDS
+    deadline = started + args.max_elapsed + startup_grace + close_grace if conversation_timed else started + args.max_elapsed
+    # Reserve time for gating, session.close, channel end and owned cleanup.
+    # This is headroom, not a real-time scheduler or a guarantee of completion.
+    media_deadline = started + startup_grace if conversation_timed else deadline - min(10, args.max_elapsed / 4)
+    stop_event = stop_event if stop_event is not None else threading.Event()
+    box, adapters, watchdogs = [key], [], []
+    attempts = 0
+    diagnostic = StartupDiagnostics()
+    failed_diagnostic = None
+    capture_dir = getattr(args, "incoming_live_capture_directory", None)
+    del key
+    def abort():
+        if adapters and hasattr(adapters[0].transport, "abort"):
+            adapters[0].transport.abort()
+    def connected(at):
+        if not conversation_timed or not watchdogs:
+            return
+        old = watchdogs.pop()
+        old.cancel()
+        timer = threading.Timer(max(0, at + args.max_elapsed + close_grace - time.monotonic()), abort)
+        timer.daemon = True
+        timer.start()
+        watchdogs.append(timer)
+    def factory():
+        nonlocal attempts, diagnostic, failed_diagnostic
+        if attempts or stop_event.is_set() or time.monotonic() >= media_deadline:
+            raise RuntimeError("single incoming Live connection unavailable")
+        attempts += 1
+        diagnostic.mark("connect_attempt")
+        try:
+            adapter = connector(api_key=box.pop(), allow_network=True,
+                                open_timeout=min(5, max(0.001, media_deadline - time.monotonic())))
+        except Exception as error:
+            try:
+                safe = clean_startup_diagnostic(getattr(error, "startup_diagnostic", None))
+            except Exception:
+                safe = None
+            if safe and safe["stage"] is not None and safe["failure"] is not None:
+                failed_diagnostic = safe
+            else:
+                diagnostic.fail(error)
+            raise
+        existing = getattr(adapter, "startup_diagnostic", None)
+        if type(existing) is StartupDiagnostics and existing.snapshot()["stage"] is not None:
+            diagnostic = existing
+        else:
+            adapter.startup_diagnostic = diagnostic
+        diagnostic.mark("ws_established")
+        adapters.append(adapter)
+        if stop_event.is_set() or time.monotonic() >= media_deadline:
+            abort()
+            raise RuntimeError("incoming Live connection completed after stop")
+        if capture_dir is not None:
+            from api_setup import valid_live_capture_directory
+            if not valid_live_capture_directory(capture_dir):
+                raise RuntimeError("private Live capture unavailable")
+            adapter.enable_short_output_capture()
+        try:
+            timer = threading.Timer(max(0, deadline - time.monotonic()), abort)
+            timer.daemon = True
+            timer.start()
+        except Exception:
+            diagnostic.fail(code="thread_start")
+            raise
+        watchdogs.append(timer)
+        return adapter
+    result = {"mode": "live", "media_mode": "incoming", "reason": "error", "finalization": "unconfirmed",
+              "channel_end_confirmed": False}
+    try:
+        options = SimpleNamespace(accept=True, technology=args.incoming_technology,
+                                  wait_seconds=min(args.incoming_wait, args.max_elapsed),
+                                  max_elapsed=args.max_elapsed, mobile_profile=args.incoming_profile,
+                                  sip_profile=args.incoming_sip_profile,
+                                  browser_port=getattr(args, "incoming_browser_port", None))
+        result = run(options, observer=observer, stop_event=stop_event, adapter_factory=factory,
+                     model=args.model, voice=args.voice, media_deadline=media_deadline,
+                       max_usage_seconds=args.max_usage_seconds, backend_model=getattr(args, "backend_model", None),
+                       browser_server_factory=app.run_authorized_incoming_server, connector_kind=connector_kind,
+                        local_caller=getattr(args, "incoming_local_caller", False), startup_diagnostic=lambda: diagnostic,
+                        caller_source=getattr(args, "incoming_caller_source", "phone-free"),
+                         fixed_test_greeting=getattr(args, "incoming_fixed_test_greeting", False), history_store=history_store,
+                         conversation_seconds=args.max_elapsed if conversation_timed else None,
+                          on_connected=connected if conversation_timed else None,
+                          reception_audit=getattr(args, "incoming_reception_audit", False) is True)
+    except KeyboardInterrupt:
+        result["reason"] = "interrupted"
+    except Exception:
+        # Never expose connector/credential-bearing exceptions in a CLI receipt.
+        result["reason"] = "error"
+    finally:
+        box.clear()
+        if adapters:
+            adapter = adapters[0]
+            if not adapter.finalized and adapter.state in {"new", "starting", "active"}:
+                try: adapter.close(timeout=max(0, deadline - time.monotonic()))
+                except Exception: abort()
+            result["usage_seconds"] = adapter.usage_seconds
+            result["backend_usage"] = list(adapter.backend_usage)
+            result["structured_reception"] = "responses" if adapter.delegation_mode == "responses" else "not-connected-client-mode"
+            result["finalization"] = "closed" if adapter.finalized else "unconfirmed"
+            if capture_dir is not None:
+                captured = adapter.short_output_capture()
+                result["diagnostic_audio"] = {"saved": False, "pcmu_bytes": len(captured[0]) if captured else 0,
+                                              "pcm_bytes": len(captured[1]) if captured else 0}
+                if captured is not None:
+                    try:
+                        save_short_live_output(capture_dir, captured)
+                        result["diagnostic_audio"]["saved"] = True
+                    except OSError:
+                        pass  # A partial diagnostic is not a successful capture.
+        elif not attempts:
+            result["finalization"] = "not-started"
+        for timer in watchdogs:
+            timer.cancel()
+            timer.join(timeout=1)
+        elapsed = time.monotonic() - started
+        result.update(mode="live", media_mode="incoming", connection_attempts=attempts,
+                       monetary_cap_guaranteed=False, real_ai_quality="not-evaluated",
+                       call_end_reason=result.get("end_reason"), elapsed_seconds=round(elapsed, 3),
+                       elapsed_limit_exceeded=elapsed > (args.max_elapsed + startup_grace + close_grace if conversation_timed else args.max_elapsed),
+                       startup_diagnostic=failed_diagnostic or diagnostic.snapshot())
+    return result
+
+
+def main(argv=None, **hooks):
+    old_term = None
+    if threading.current_thread() is threading.main_thread():
+        old_term = signal.getsignal(signal.SIGTERM)
+        def interrupted(*_): raise KeyboardInterrupt
+        signal.signal(signal.SIGTERM, interrupted)
+    try:
+        result = run(parser().parse_args(argv), **hooks)
+    finally:
+        if old_term is not None: signal.signal(signal.SIGTERM, old_term)
+    print(json.dumps(result, ensure_ascii=False), flush=True)
+    if result["mode"] == "dry-run": return 0
+    return 0 if (result.get("channel_end_confirmed") and result.get("end_reason") not in {"media-fault", "end-unconfirmed"}
+                 and result.get("finalization") == "closed") else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

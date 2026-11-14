@@ -1,0 +1,1835 @@
+#!/usr/bin/env python3
+"""Loopback-only browser console for real Asterisk/Rust with synthetic SIP.
+
+The browser headset is an experimental WebAudio endpoint, not a real phone.
+The default is non-billing mock; the separate setup requires explicit Live
+conditions and never enables a trunk, registration or audio recording.
+"""
+import sys
+sys.dont_write_bytecode = True
+import argparse
+import base64
+import copy
+from collections import deque
+import json
+from pathlib import Path
+import queue
+import re
+import signal
+import socket
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from urllib.parse import urlsplit
+import uuid
+
+from websockets.sync.server import serve
+from websockets.http11 import Response
+from websockets.datastructures import Headers
+from websockets.exceptions import ConnectionClosed
+
+import check_poc as lab
+import media_diagnostics as md
+from voice_ai import OpenAILiveAdapter, encode_ulaw, decode_ulaw
+from live_transport import BoundedWebSocketTransport
+from speech_media import ClipCycle, load_clip
+
+WEB = lab.ROOT / "web"
+_UNCONFIRMED_COMPILERS = []
+
+
+def compiler_workspace_held(directory):
+    directory = Path(directory)
+    return any(workspace == directory or directory in workspace.parents
+               for _process, workspace in _UNCONFIRMED_COMPILERS)
+
+
+MEDIA_DISCARD_CAUSES = {"input_dropped": "入力queue上限超過", "output_dropped": "出力queue上限超過",
+                        "output_expired_bytes": "早着音声の期限切れ",
+                        "output_cleared_bytes": "交代または停止時のqueue破棄",
+                        "input_cleared": "交代または停止時のqueue破棄"}
+
+
+class BrowserPeer:
+    """Bounded in-memory human endpoint. Audio is never written to disk."""
+    def __init__(self):
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(0.1)
+        self.lock = threading.RLock()
+        self.owner = None
+        self.mode = None
+        self.ready = False
+        self.epoch = 0
+        self.inputs = deque(maxlen=5)
+        self.outputs = queue.Queue(maxsize=8)
+        self.reset_ack = threading.Event()
+        self.last_input = 0
+        self.received = self.sent = self.played = 0
+        self.stopped = threading.Event()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    @property
+    def port(self):
+        return self.sock.getsockname()[1]
+
+    def attach(self, owner, mode):
+        with self.lock:
+            if self.owner is not None:
+                raise ValueError("音声端点は別の画面で使用中です")
+            self.owner, self.mode = owner, mode
+            self.ready = False
+            self.inputs.clear()
+
+    def detach(self, owner):
+        with self.lock:
+            if self.owner is owner:
+                self.owner, self.mode, self.ready = None, None, False
+                self.inputs.clear()
+                self.flush_outputs()
+
+    def flush_outputs(self):
+        while True:
+            try:
+                self.outputs.get_nowait()
+            except queue.Empty:
+                return
+
+    def input(self, message):
+        if len(message) != 324:
+            raise ValueError("expected epoch + 160 PCM16 samples")
+        epoch = struct.unpack("!I", message[:4])[0]
+        with self.lock:
+            if epoch == self.epoch and self.ready:
+                self.inputs.append(message[4:])
+                self.last_input = time.monotonic()
+
+    def prepare(self, timeout=2):
+        with self.lock:
+            if not self.ready or self.owner is None or time.monotonic() - self.last_input > 1:
+                return False
+            self.epoch += 1
+            self.inputs.clear()
+            self.flush_outputs()
+            self.received = self.sent = self.played = 0
+            self.reset_ack.clear()
+        if not self.reset_ack.wait(timeout):
+            return False
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self.lock:
+                if self.ready and self.inputs and time.monotonic() - self.last_input < 0.5:
+                    return True
+            time.sleep(0.01)
+        return False
+
+    def run(self):
+        while not self.stopped.is_set():
+            try:
+                data, address = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with self.lock:
+                if len(data) != 320:
+                    continue
+                self.received += 1
+                try:
+                    self.outputs.put_nowait(struct.pack("!I", self.epoch) + data)
+                except queue.Full:
+                    self.flush_outputs()
+                has_input = bool(self.ready and self.inputs and time.monotonic() - self.last_input < 0.5)
+                reply = self.inputs.popleft() if has_input else bytes(320)
+                self.sock.sendto(reply, address)
+                # Silent PCM is valid media; fallback silence is not an input.
+                if has_input:
+                    self.sent += 1
+
+    def status(self):
+        with self.lock:
+            return {"ready": self.ready and time.monotonic() - self.last_input < 1,
+                    "mode": self.mode, "epoch": self.epoch, "to_browser": self.received,
+                    "from_browser": self.sent, "played_frames": self.played}
+
+    def close(self):
+        self.stopped.set()
+        self.thread.join(timeout=1)
+        self.sock.close()
+
+
+class MockLiveTransport:
+    """In-process, non-billing Live wire peer with an independent output clock."""
+    def __init__(self, fixture=None):
+        self.clip = ClipCycle(fixture) if fixture is not None else None
+        self.events = queue.Queue(maxsize=64)
+        self.inputs = deque(maxlen=500)
+        self.stop = threading.Event()
+        self.position = 0
+        self.dropped = 0
+        self.overflow = threading.Event()
+        self.thread = None
+
+    def emit(self, event):
+        try:
+            self.events.put_nowait(json.dumps(event))
+        except queue.Full:
+            self.dropped += 1
+            self.overflow.set()
+            self.stop.set()
+
+    def send(self, message):
+        event = json.loads(message)
+        kind = event["type"]
+        if kind == "session.start":
+            self.emit({"type": "session.started", "session": {"id": "loopback-mock"}})
+            self.thread = threading.Thread(target=self.produce, daemon=True)
+            self.thread.start()
+        elif kind == "session.input_audio.append":
+            self.inputs.append((time.monotonic(), decode_ulaw(base64.b64decode(event["audio"], validate=True))))
+        elif kind == "session.close":
+            # Deliberately late events exercise the real adapter's local audio
+            # gate and keep text associated with its originating AI segment.
+            self.stop.set()
+            self.emit({"type": "session.output_audio.delta", "delta": base64.b64encode(bytes([0x80]) * 160).decode()})
+            self.emit({"type": "session.output_transcript.delta", "delta": "遅着の模擬文字", "start_ms": 10, "end_ms": 20})
+            self.emit({"type": "session.usage.updated", "usage": {"seconds": 1}})
+            self.emit({"type": "session.closed", "usage": {"seconds": 2}})
+
+    def produce(self):
+        import math
+        # Each cycle includes split, combined and delayed deltas while the
+        # average remains 160 samples per 20 ms clock tick.
+        sizes = (160, 320, 0)
+        tick = 0
+        deadline = time.monotonic()
+        while not self.stop.is_set():
+            count = sizes[tick % len(sizes)]
+            samples = self.clip.take(count) if self.clip else [
+                round(9000 * math.sin(2 * math.pi * 660 * (self.position + i) / 8000))
+                for i in range(count)]
+            self.position += count
+            pcm = struct.pack("<" + "h" * count, *samples)
+            encoded = encode_ulaw(pcm)
+            parts = (encoded[:80], encoded[80:]) if count == 160 else (encoded,)
+            for part in parts:
+                if part:
+                    self.emit({"type": "session.output_audio.delta", "delta": base64.b64encode(part).decode()})
+            tick += 1
+            deadline += 0.02
+            self.stop.wait(max(0, deadline - time.monotonic()))
+
+    def recv(self, timeout):
+        try:
+            return self.events.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError("mock Live event timeout") from None
+
+    def close(self):
+        self.stop.set()
+        if self.thread:
+            self.thread.join(timeout=1)
+
+
+class LoopbackLiveServer:
+    """A per-call Live fixture speaking actual WebSocket on literal loopback."""
+    def __init__(self, fixture=None):
+        self.engine = MockLiveTransport(fixture)
+        self.commands = deque(maxlen=1000)
+        self.sent = deque(maxlen=1000)
+        self.connection = None
+        self.handler_thread = None
+        self.sender = None
+        self.finished = threading.Event()
+        self.closed_sent = threading.Event()
+        self.closing = threading.Event()
+        self.after_close = deque(maxlen=64)
+        self.server = serve(self.handle, "127.0.0.1", 0, compression=None,
+                            max_size=262144, close_timeout=0.5)
+        self.port = self.server.socket.getsockname()[1]
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def handle(self, ws):
+        self.handler_thread = threading.current_thread()
+        self.connection = ws
+        def output():
+            try:
+                while not self.finished.is_set():
+                    try:
+                        message = self.engine.recv(0.05)
+                    except TimeoutError:
+                        continue
+                    kind = json.loads(message)["type"]
+                    ws.send(message)
+                    self.sent.append(kind)
+                    if self.closing.is_set():
+                        self.after_close.append(kind)
+                    if kind == "session.closed":
+                        self.closed_sent.set()
+                        return
+            except (OSError, ConnectionClosed):
+                pass
+        self.sender = threading.Thread(target=output, daemon=True)
+        self.sender.start()
+        try:
+            while not self.finished.is_set():
+                if self.engine.overflow.is_set():
+                    # Never silently lose an audio or final event.
+                    self.abort()
+                    break
+                try:
+                    message = ws.recv(timeout=0.05)
+                except TimeoutError:
+                    continue
+                event = json.loads(message)
+                self.commands.append(event["type"])
+                if event["type"] == "session.close":
+                    self.closing.set()
+                self.engine.send(message)
+                if event["type"] == "session.close":
+                    self.closed_sent.wait(1)
+                    break
+        except (OSError, ConnectionClosed, ValueError, KeyError):
+            pass
+        finally:
+            self.finished.set()
+            self.engine.close()
+            if self.sender:
+                self.sender.join(timeout=1)
+
+    def abort(self):
+        self.finished.set()
+        if self.connection:
+            try:
+                self.connection.socket.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    def close(self):
+        self.abort()
+        self.engine.close()
+        self.server.shutdown()
+        self.thread.join(timeout=2)
+        if self.sender:
+            self.sender.join(timeout=1)
+        if self.handler_thread and self.handler_thread is not threading.current_thread():
+            self.handler_thread.join(timeout=2)
+
+
+class LiveMediaPeer:
+    """Shared bounded Live/PCM relay; a mock is only one possible transport."""
+    # A trial watchdog can end this wait earlier at its absolute deadline.
+    # The old one-second wait discarded delayed, otherwise receivable closed
+    # events despite the incoming runner reserving time for finalization.
+    FINALIZATION_WAIT_SECONDS = 3.0
+    def __init__(self, fixture=None, transport_mode="memory", transport_factory=None, wait_started=True,
+                 adapter_factory=None, model="gpt-live-1", voice="marin", backend_model=None, sock=None,
+                 live_greeting=None, transcript_archive=None):
+        self.server = None
+        self.transport = None
+        self.ai = None
+        self.sock = sock
+        try:
+            if adapter_factory:
+                self.ai = adapter_factory()
+                self.transport = self.ai.transport
+            elif transport_factory:
+                self.transport = transport_factory()
+                self.ai = OpenAILiveAdapter(self.transport)
+            elif transport_mode == "websocket":
+                self.server = LoopbackLiveServer(fixture)
+                self.ai = OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{self.server.port}/v1/live/sessions")
+                self.transport = BoundedWebSocketTransport(self.ai.transport)
+                self.ai.transport = self.transport
+            elif transport_mode == "memory":
+                self.transport = MockLiveTransport(fixture)
+                self.ai = OpenAILiveAdapter(self.transport)
+            else:
+                raise ValueError("unknown mock transport")
+            self.ai.transcript_archive = transcript_archive
+            self.live_greeting = adapter_factory is not None if live_greeting is None else live_greeting
+            self.ai.start(model=model, voice=voice, backend_model=backend_model, live_greeting=self.live_greeting)
+            if wait_started and self.ai.receive().kind != "started":
+                raise RuntimeError("mock Live startup failed")
+        except Exception:
+            try:
+                if self.transport:
+                    self.transport.close()
+                elif self.ai:
+                    self.ai.transport.close()
+            finally:
+                if self.sock:
+                    self.sock.close()
+                if self.server:
+                    self.server.close()
+            raise
+        self.lock = threading.RLock()
+        self.packets = 0
+        self.input_sent = 0
+        self.active = True
+        self.address = None
+        self.error = None
+        self.route_error = None
+        self.first_route_fault = None
+        self.last_input_received = None
+        self.last_input_sent = None
+        self.stopped = threading.Event()
+        self.receive_stopped = threading.Event()
+        self.finalizer = None
+        self.input_queue = queue.Queue(maxsize=25)
+        self.input_queue_created = md.clock()
+        self.input_dropped = 0
+        self.input_cleared = 0
+        self.input_highwater = 0
+        self.input_max_wait_ms = 0.0
+        self.pre_address_dropped_bytes = 0
+        self.pre_address_audio = bytearray()
+        self.first_voiced_output = False
+        self.output_audio_bytes = 0
+        self.output_to_bridge_bytes = 0
+        self.output_tracking = False
+        self.output_sequence = 0
+        # Local receive/send order, not a provider utterance ID or proof that
+        # the remote caller heard the audio. Old entries are simply unavailable.
+        self.output_timeline = deque(maxlen=8192)
+        self.delivery_health = None
+        self.input_speech_epoch = 0
+        self.last_input_speech = 0.0
+        self.last_output_send = 0.0
+        self.output_voice_epoch = 0
+        self.last_output_voice = 0.0
+        self.live_input_voiced_frames = 0
+        self.live_input_last_voiced = None
+        self.sender_stopped = threading.Event()
+        self.startup_ready = threading.Event()
+        if self.ai.state == "active":
+            self.startup_ready.set()
+        self.initialized = threading.Event()
+        self.sender = threading.Thread(target=self.send_input, daemon=True)
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.receiver = threading.Thread(target=self.receive, daemon=True)
+        try:
+            if self.sock is None:
+                self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                self.sock.bind(("127.0.0.1", 0))
+            self.sock.settimeout(0.1)
+            for thread in (self.sender, self.thread, self.receiver):
+                thread.start()
+            self.initialized.set()
+        except Exception:
+            self.stopped.set(); self.sender_stopped.set(); self.receive_stopped.set()
+            self.initialized.set()
+            for thread in (self.sender, self.thread, self.receiver):
+                if thread.ident is not None:
+                    thread.join(timeout=1)
+            if self.sock:
+                self.sock.close()
+            try:
+                self.ai.close(timeout=0.5)
+            except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError):
+                pass
+            finally:
+                if self.server:
+                    self.server.close()
+            raise
+
+    @property
+    def port(self):
+        return self.sock.getsockname()[1]
+
+    def output_dropped(self):
+        if self.server:
+            return self.server.engine.dropped
+        return getattr(self.transport, "dropped", None)
+
+    def enable_output_tracking(self, delivery_health=None):
+        with self.lock:
+            self.delivery_health = delivery_health
+            self.output_tracking = True
+            self.ai.transcript_observer = self._observe_transcript
+
+    def _observe_transcript(self, event):
+        with self.lock:
+            if self.output_tracking and not event.received_after_gate:
+                self.output_timeline.append(("caller" if event.kind == "caller_text" else "assistant",
+                                             event.arrival_sequence, event.text, self._delivery_health(), time.monotonic()))
+
+    def _delivery_health(self):
+        return self.delivery_health() if self.delivery_health else {"kind": "not-applicable"}
+
+    def _send_output(self, data, address):
+        # Called under the route lock. Tagged packets keep their individual
+        # identity even when Rust merges or splits them into 20 ms frames.
+        voiced = len(data) % 2 == 0 and sum(1 for (sample,) in struct.iter_unpack('<h', data) if abs(sample) >= 1200) >= 8
+        if self.output_tracking:
+            sequence = self.output_sequence + 1
+            self.sock.sendto(b"DMO1" + struct.pack("!Q", sequence) + data, address)
+            self.output_sequence = sequence
+            self.output_timeline.append(("audio", sequence, self._delivery_health(), voiced))
+        else:
+            self.sock.sendto(data, address)
+        self.output_to_bridge_bytes += len(data)
+        self.last_output_send = time.monotonic()
+        if voiced:
+            self.output_voice_epoch += 1
+            self.last_output_voice = self.last_output_send
+
+    def completion_observation(self):
+        with self.lock:
+            return {"active": self.active, "output_sequence": self.output_sequence,
+                    "last_output_send": self.last_output_send, "input_speech_epoch": self.input_speech_epoch,
+                    "last_input_speech": self.last_input_speech, "timeline": list(self.output_timeline),
+                    "output_voice_epoch": self.output_voice_epoch, "last_output_voice": self.last_output_voice,
+                    "live_input_voiced_frames": self.live_input_voiced_frames,
+                    "live_input_last_voiced": self.live_input_last_voiced,
+                    "delivery": self._delivery_health()}
+
+    @staticmethod
+    def text_output_context(text, events):
+        """Bound a quoted text span to following local output, not earlier speech.
+
+        This is a conservative receive/send association, not a provider text/PCM
+        alignment. In particular, audio preceding the last quoted delta cannot
+        by itself establish that a later text-only suffix was sent.
+        """
+        parts = [(index, item) for index, item in enumerate(events) if item[0] == "assistant"]
+        joined = "".join(item[2] for _, item in parts)
+        if not text or joined.count(text) != 1:
+            return None
+        start, end, position, spans, indices = joined.index(text), joined.index(text) + len(text), 0, [], []
+        for index, item in parts:
+            left, right = max(start, position), min(end, position + len(item[2]))
+            if left < right:
+                spans.append({"sequence": item[1], "start": left - position, "end": right - position})
+                indices.append(index)
+            position += len(item[2])
+        stop = next((index for index, _ in parts if index > indices[-1]), len(events))
+        audio = [(index, item) for index, item in enumerate(events)
+                 if indices[0] < index < stop and item[0] == "audio"]
+        if not audio or audio[-1][0] < indices[-1]:
+            return None
+        return {"text_spans": spans, "output_first": audio[0][1][1], "output_last": audio[-1][1][1],
+                "delivery_before": audio[0][1][2]}
+
+    def confirmation_context(self, question, spans, diagnostic=None):
+        """Locate a single question and the bounded local output interval at reply time."""
+        def rejected(stage):
+            if diagnostic is not None:
+                diagnostic["stage"] = stage
+            return None
+        with self.lock:
+            events = list(self.output_timeline)
+            first = spans[0][0]
+            answer = next((i for i, item in enumerate(events)
+                           if item[0] == "caller" and item[1] == first), None)
+            if answer is None:
+                return rejected("answer-not-retained")
+            last_answer = next((item for item in events[answer:] if item[0] == "caller" and item[1] == spans[-1][0]), None)
+            if last_answer is None:
+                return rejected("answer-end-not-retained")
+            # A provider may split a single caller turn across many deltas;
+            # the quoted evidence can begin in a later delta. Do not mistake
+            # an earlier delta of that same turn for the previous caller turn.
+            answer_start = answer
+            while True:
+                previous = next((i for i in range(answer_start - 1, -1, -1)
+                                 if events[i][0] in {"caller", "assistant"}), None)
+                if (previous is None or events[previous][0] != "caller" or
+                        events[previous][1] + 1 != events[answer_start][1]):
+                    break
+                answer_start = previous
+            preceding = next((i for i in range(answer_start - 1, -1, -1) if events[i][0] == "caller"), -1)
+            section = events[preceding + 1:answer_start]
+            parts = [item for item in section if item[0] == "assistant"]
+            text = "".join(item[2] for item in parts)
+            if diagnostic is not None:
+                # References only: never persist the model-supplied question or
+                # arbitrary text. A candidate interval is not delivery proof.
+                diagnostic["assistant_spans"] = [
+                    {"sequence": item[1], "start": 0, "end": len(item[2])}
+                    for item in parts[:100] if item[2]]
+                diagnostic["assistant_spans_truncated"] = len(parts) > 100
+                diagnostic["question_spans"] = []
+            if not question or text.count(question) != 1:
+                return rejected("question-not-unique")
+            if diagnostic is not None:
+                start, end, position = text.index(question), text.index(question) + len(question), 0
+                question_spans = []
+                for item in parts:
+                    left, right = max(start, position), min(end, position + len(item[2]))
+                    if left < right:
+                        question_spans.append({"sequence": item[1], "start": left - position, "end": right - position})
+                    position += len(item[2])
+                diagnostic["question_spans"] = question_spans[:100]
+                diagnostic["question_spans_truncated"] = len(question_spans) > 100
+                candidate = self.text_output_context(question, section)
+                if candidate is not None:
+                    diagnostic["output_candidate"] = {"first": candidate["output_first"], "last": candidate["output_last"]}
+            # Two different questions in the same assistant turn cannot share
+            # an unqualified yes. This is intentionally not an ASR assertion.
+            if len(re.findall(r"(?:か(?=[。．、,\s?？]|$)[。．\s]*[?？]*|[?？]+)", text)) > 1:
+                return rejected("multiple-questions")
+            # An affirmative shared recap followed by a different question is
+            # not the target of an unqualified reply, even when the recap has
+            # no question mark and the later question is the only one counted.
+            if re.search(r'という(?:こと|内容)ですね', question) and re.search(
+                    r'(?:か(?=[。．、,\s?？]|$)[。．\s]*[?？]*|[?？]+)', text):
+                return rejected("recap-followed-by-question")
+            output = self.text_output_context(question, section)
+            if output is None:
+                return rejected("output-interval-unavailable")
+            before, after = output["delivery_before"], events[answer][3]
+            if before.get("kind") == "external-pcm" or after.get("kind") == "external-pcm":
+                if not (before.get("healthy") and after.get("healthy")):
+                    return rejected("delivery-unhealthy")
+                if before.get("discard") != after.get("discard") or after.get("output_forwarded", 0) <= before.get("output_forwarded", 0):
+                    return rejected("delivery-changed")
+            # The backend may quote only the recap. Rust must also see later
+            # statements from this actual assistant turn, not a cropped quote
+            # that could hide a correction. Output/spans still bind the quote.
+            return {"question_context": text, "question_spans": output["text_spans"], "answer_spans": [
+                         {"sequence": seq, "start": start, "end": stop} for seq, start, stop in spans],
+                    "output_first": output["output_first"], "output_last": output["output_last"],
+                    "delivery_before": before, "delivery_at_reply": after,
+                    "answer_observed_at": last_answer[4]}
+
+    def run(self):
+        self.initialized.wait()
+        while not self.stopped.is_set():
+            try:
+                data, address = self.sock.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError as error:
+                if not self.stopped.is_set():
+                    self.gate(f"mock peer receive: {md.exception_class(error)}", fault_code='input-udp-receive', fault_exception=error)
+                return
+            try:
+                with self.lock:
+                    if self.active:
+                        self.packets += 1
+                        self.last_input_received = time.monotonic()
+                        self.address = address
+                        if len(data) % 2 == 0 and sum(1 for (sample,) in struct.iter_unpack("<h", data) if abs(sample) >= 1200) >= 8:
+                            self.input_speech_epoch += 1
+                            self.last_input_speech = time.monotonic()
+                        # Live may speak before the bridge learns its return
+                        # address. Release the bounded prefix in wire order.
+                        if self.pre_address_audio:
+                            for offset in range(0, len(self.pre_address_audio), 4096):
+                                part = self.pre_address_audio[offset:offset+4096]
+                                self._send_output(part, address)
+                            self.pre_address_audio.clear()
+                        try:
+                            self.input_queue.put_nowait((time.monotonic(), data))
+                            self.input_highwater = max(self.input_highwater, self.input_queue.qsize())
+                        except queue.Full as error:
+                            self.input_dropped += 1
+                            self.gate("mock Live input queue overflow", fault_code='input-queue-overflow', fault_exception=error)
+                            return
+            except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError) as error:
+                self.gate(f"mock peer input: {md.exception_class(error)}", fault_code='input-queue-or-udp', fault_exception=error)
+                return
+
+    def send_input(self):
+        self.initialized.wait()
+        next_send = 0.0
+        while not self.sender_stopped.is_set():
+            try:
+                queued_at, data = self.input_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+            if self.sender_stopped.is_set():
+                self.input_cleared += 1
+                return
+            try:
+                if not self.startup_ready.is_set():
+                    remaining = max(0, queued_at + 0.5 - time.monotonic())
+                    if not self.startup_ready.wait(remaining):
+                        self.input_max_wait_ms = max(self.input_max_wait_ms, (time.monotonic() - queued_at) * 1000)
+                        self.input_dropped += 1
+                        self.gate("mock Live session startup input wait exceeded 500ms", fault_code='startup-input-timeout')
+                        return
+                if self.sender_stopped.is_set():
+                    self.input_cleared += 1
+                    return
+                if self.sender_stopped.wait(max(0, next_send - time.monotonic())):
+                    self.input_cleared += 1
+                    return
+                sent_at = time.monotonic()
+                wait = sent_at - queued_at
+                self.input_max_wait_ms = max(self.input_max_wait_ms, wait * 1000)
+                if wait > 0.5:
+                    self.input_dropped += 1
+                    self.gate("mock Live input queue latency exceeded 500ms", fault_code='input-queue-stale')
+                    return
+                if not self.ai.append_audio(data):
+                    if self.sender_stopped.is_set():
+                        self.input_cleared += 1
+                        return
+                    self.input_dropped += 1
+                    self.gate("mock Live rejected captured input", fault_code='input-rejected')
+                    return
+                # The same threshold as the incoming activity observer, but at
+                # the actual Live send boundary after queue/drop decisions.
+                if len(data) % 2 == 0 and sum(1 for (sample,) in struct.iter_unpack('<h', data) if abs(sample) >= 1200) >= 8:
+                    with self.lock:
+                        self.live_input_voiced_frames += 1
+                        self.live_input_last_voiced = sent_at
+                self.input_sent += 1
+                self.last_input_sent = time.monotonic()
+                # A blocked send can complete long after sent_at. Pace from its
+                # completion too, so the next queued frame cannot follow at once.
+                next_send = max(next_send + 0.02, time.monotonic() + 0.019)
+            except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError) as error:
+                self.gate(f"Live input send: {md.exception_class(error)}", fault_code='live-input-send', fault_exception=error)
+                return
+
+    def receive(self):
+        self.initialized.wait()
+        while not self.receive_stopped.is_set():
+            try:
+                event = self.ai.receive(0.05)
+            except TimeoutError:
+                continue
+            except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError) as error:
+                detail = getattr(error, '_denwamate_receive_diagnostic', None)
+                # Preserve a known local classification, never an exception or
+                # provider message from an unrelated receive/callback failure.
+                label = (detail['branch'] if md.valid_live_receive(detail) else 'unknown')
+                code = (detail['server_code'] if label == 'server_error' else None)
+                description = f"Live receive: {label}" + (f" ({code})" if code else '')
+                self.gate(description, fault_code='live-receive', fault_exception=error)
+                return
+            if event.kind == "started":
+                self.startup_ready.set()
+            if event.kind == "closed":
+                self.gate("mock Live closed while audio route was active", fault_code='live-closed-active')
+                return
+            if event.kind == "audio" and event.audio:
+                self.output_audio_bytes += len(event.audio)
+                if not self.first_voiced_output and any(abs(sample) >= 500 for (sample,) in struct.iter_unpack("<h", event.audio)):
+                    self.first_voiced_output = True
+                try:
+                    for offset in range(0, len(event.audio), 4096):
+                        # A Live delta isn't a UDP packet and may exceed the
+                        # UDP size limit. Preserve all even PCM bytes in order.
+                        # Release the route lock between packets so gate/stop
+                        # doesn't wait for a whole large delta to be sent.
+                        with self.lock:
+                            if not (self.active and self.address):
+                                if self.active and not self.address:
+                                    if self.live_greeting:
+                                        remaining = event.audio[offset:]
+                                        if len(self.pre_address_audio) + len(remaining) > 32000:
+                                            raise ValueError("Live pre-address output capacity exceeded")
+                                        self.pre_address_audio.extend(remaining)
+                                    else:
+                                        self.pre_address_dropped_bytes += len(event.audio) - offset
+                                break
+                            # Rust reassembles arbitrary sample-aligned deltas.
+                            # Discarded pre-address audio must not impose a
+                            # frame phase on the first deliverable delta.
+                            self._send_output(event.audio[offset:offset+4096], self.address)
+                except (OSError, ValueError) as error:
+                    self.gate(f"mock peer send: {md.exception_class(error)}", fault_code='output-udp-send', fault_exception=error)
+                    return
+
+    def finalize(self):
+        self.sender.join(timeout=0.7)
+        if self.sender.is_alive() and hasattr(self.transport, "abort"):
+            self.transport.abort()
+            self.sender.join(timeout=1)
+        self.receiver.join(timeout=1)
+        if self.sender.is_alive():
+            self.error = self.error or "mock Live sender did not stop"
+            self.ai.state = "finalization-unconfirmed"
+            try:
+                self.transport.close()
+            finally:
+                if self.server:
+                    self.server.close()
+            return
+        if self.receiver.is_alive():
+            self.error = self.error or "mock Live receiver did not stop"
+            self.ai.state = "finalization-unconfirmed"
+            try:
+                if hasattr(self.transport, "abort"):
+                    self.transport.abort()
+                self.transport.close()
+            finally:
+                if self.server:
+                    self.server.close()
+            return
+        try:
+            self.ai.close(timeout=self.FINALIZATION_WAIT_SECONDS)
+        except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError) as error:
+            self.error = self.error or f"Live finalization: {md.exception_class(error)}"
+            self.ai.state = "finalization-unconfirmed"
+        finally:
+            if self.server:
+                self.server.close()
+
+    def media_queue_snapshot(self):
+        with self.lock:
+            return {**md.clock(), 'created_at_ms': self.input_queue_created['at_ms'],
+                    'created_monotonic_ms': self.input_queue_created['monotonic_ms'],
+                    'queued': self.input_queue.qsize(), 'capacity': self.input_queue.maxsize,
+                    'dropped': self.input_dropped, 'cleared': self.input_cleared,
+                    'packets': self.packets, 'input_sent': self.input_sent,
+                    'last_input_received_ms': md.millis(self.last_input_received),
+                    'last_input_sent_ms': md.millis(self.last_input_sent),
+                    'last_output_sent_ms': md.millis(self.last_output_send)}
+
+    def gate(self, error=None, *, fault_code='route-unspecified', fault_exception=None):
+        with self.lock:
+            if error is not None:
+                self.error = self.error or str(error)
+            if not self.active:
+                return
+            if error is not None and self.first_route_fault is None:
+                self.first_route_fault = {**md.fault('live-peer', fault_code, fault_exception),
+                                          'live_queue': self.media_queue_snapshot()}
+            # Only a failure of the active route can end the current call.
+            # Retired in-flight sends and finalization may fail independently
+            # while the human route is already carrying media.
+            self.route_error = self.error
+            self.active = False
+            self.pre_address_audio.clear()
+            # Do not wait for a proposal callback while holding route/owner
+            # locks. The receiver/finalizer retires pending results after the
+            # immediate local gate, before session.close.
+            self.ai.stop_audio(resolve_pending=False)
+            self.startup_ready.set()
+            self.receive_stopped.set()
+            self.sender_stopped.set()
+            while True:
+                try:
+                    self.input_queue.get_nowait()
+                    self.input_cleared += 1
+                except queue.Empty:
+                    break
+            self.finalizer = threading.Thread(target=self.finalize, daemon=True)
+            self.finalizer.start()
+
+    def close(self):
+        self.gate()
+        self.stopped.set()
+        self.thread.join(timeout=1)
+        if self.finalizer:
+            self.finalizer.join(timeout=self.FINALIZATION_WAIT_SECONDS + 3)
+            if self.finalizer.is_alive():
+                if hasattr(self.transport, "abort"):
+                    self.transport.abort()
+                if self.server:
+                    self.server.abort()
+                self.finalizer.join(timeout=1)
+        self.sock.close()
+
+
+# Preserve the existing injection seam and its callers; actual trials use the
+# transport-neutral name and never publish this engine through the mock UI.
+MockPeer = LiveMediaPeer
+
+
+class Console:
+    public_mock_only = True
+
+    def opening_note(self):
+        return "ローカル専用。電話回線・OpenAIには接続しません。"
+
+    def transport_mode(self):
+        return self.mock_transport
+
+    def make_peer(self, scenario, mode):
+        return MockPeer("prompt" if scenario == "speech" else None, transport_mode=mode, wait_started=False)
+
+    def ai_label(self, mode, scenario):
+        return f"Live契約mock・{'実ローカルWebSocket' if mode == 'websocket' else 'メモリ内'}・{'固定合成発話' if scenario == 'speech' else '合成トーン'}（非課金）"
+
+    def ai_event_kind(self):
+        return "模擬AI応対"
+
+    def ai_description(self):
+        return "模擬AI応対"
+
+    def human_observation_note(self):
+        return "双方向媒体とWorklet再生を観測。有人区間は録音・文字起こししません。"
+
+    def result_interpretation(self):
+        return "合成媒体・別投入テキストの試験結果。認識・理解・聴取品質の証明ではありません。"
+
+    def phone_label(self):
+        return "模擬SIP（実Asterisk）"
+
+    def __init__(self, workspace, mock_transport="memory", human_factory=None):
+        self.workspace = workspace
+        if mock_transport not in {"memory", "websocket"}:
+            raise ValueError("unknown mock transport")
+        self.mock_transport = mock_transport
+        self.lock = threading.RLock()
+        self.action_lock = threading.Lock()
+        self.cancel = threading.Event()
+        self.human = (BrowserPeer if human_factory is None else human_factory)()
+        self.call = None
+        self.state = "idle"
+        self.handoff = "未要求"
+        self.ending = None
+        self.scenario = "tone"
+        self.summary = None
+        self.events = deque(maxlen=60)
+        self.fields = {"name": "未取得", "purpose": "未取得", "callback": "未取得"}
+        self.serial = 0
+        self.closed = False
+        self.pending_processes = []
+        self.binary = workspace / "bridge"
+        try:
+            args = [str(lab.RUSTC), "--edition=2021", str(lab.ROOT / "src/main.rs"), "-o", str(self.binary)]
+            compiler = subprocess.Popen(args, env=lab.ENV)
+            try:
+                code = compiler.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                _UNCONFIRMED_COMPILERS.append((compiler, workspace))
+                print("compiler exit unconfirmed; held pid=" + str(compiler.pid) + " workspace=" + str(workspace), file=sys.stderr)
+                raise
+            if code:
+                raise subprocess.CalledProcessError(code, args)
+        except BaseException:
+            self.human.close()
+            raise
+        self.event("待機", self.opening_note())
+
+    def event(self, kind, text):
+        with self.lock:
+            self.serial += 1
+            self.events.append({"id": self.serial, "time": time.strftime("%H:%M:%S"), "kind": kind, "text": text})
+
+    def status(self):
+        with self.lock:
+            call = self.call
+            mode = call["mock_transport"] if call else self.transport_mode()
+            scenario = call["scenario"] if call else self.scenario
+            return {"state": self.state, "handoff": self.handoff, "end_reason": self.ending,
+                     "phone": self.phone_label(), "ai": self.ai_label(mode, scenario),
+                     "mock_transport": mode,
+                      "scenario": scenario, "summary": copy.deepcopy(self.summary),
+                     "mobile_observation": call["mobile_binding"].snapshot() if call and call.get("mobile_binding") else None,
+                    "human": self.human.status(), "fields": dict(self.fields), "events": copy.deepcopy(list(self.events)),
+                    "asterisk": bool(call and call["asterisk"].poll() is None),
+                    "rust": bool(call and call["bridge"].poll() is None),
+                      "ai_packets": call["ai"].packets if call else 0,
+                        "ai_input_dropped": call["ai"].input_dropped if call else 0,
+                       "ai_input_cleared": call["ai"].input_cleared if call else 0,
+                       "ai_input_highwater": call["ai"].input_highwater if call else 0,
+                       "ai_input_max_wait_ms": round(call["ai"].input_max_wait_ms, 2) if call else 0,
+                       "ai_pre_address_dropped_bytes": call["ai"].pre_address_dropped_bytes if call else 0,
+                       "ai_error": call["ai"].error if call else None,
+                       "ai_output_dropped": call["ai"].output_dropped() if call else 0,
+                     "old_ai_gated": bool(call and not call["ai"].active),
+                     "ai_finalization": call["ai"].ai.state if call else None,
+                    "scope": "実電話・実AI・実ヘッドセット品質・Windows/WSL2は未検証"}
+
+    def start_call(self, scenario="tone"):
+        if self.call or self.state == "starting":
+            raise ValueError("試験通話は既に進行中です")
+        if scenario not in {"tone", "speech"}:
+            raise ValueError("unknown synthetic audio scenario")
+        self.scenario, self.summary = scenario, None
+        self.state, self.ending, self.handoff = "starting", None, "未要求"
+        self.fields = {key: "未取得" for key in self.fields}
+        self.event("着信", "架空SIP端点から模擬着信を開始")
+        mode = self.transport_mode()
+        directory = Path(tempfile.mkdtemp(prefix="call-", dir=self.workspace))
+        processes = []
+        self.pending_processes = processes
+        caller = sip = log = media = ai = None
+        try:
+            ai, bridge, audio_port, control_port = self.prepare_media(directory, scenario, processes)
+            sip_port = lab.reserve_port(socket.SOCK_DGRAM)
+            rtp_port = 20000 + (lab.reserve_port(socket.SOCK_DGRAM) % 18000) * 2
+            lab.config(directory, sip_port, rtp_port, audio_port)
+            log_path = directory / "asterisk.log"
+            log = log_path.open("w", encoding="utf-8")
+            asterisk = subprocess.Popen([str(lab.ASTERISK), "-f", "-C", str(directory / "etc/asterisk.conf")],
+                                        stdout=log, stderr=subprocess.STDOUT, env=lab.ENV)
+            processes.append(asterisk)
+            lab.wait_for(lambda: self.cancel.is_set() or "Asterisk Ready." in log_path.read_text(errors="replace") or asterisk.poll() is not None, 15, "Asterisk startup timed out")
+            if self.cancel.is_set():
+                raise InterruptedError("test stop requested")
+            lab.check(asterisk.poll() is None, "Asterisk exited")
+            media = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            media.bind(("127.0.0.1", 0))
+            observation = {}
+            sip, local_port, call_id, to, ast_rtp = lab.start_sip(sip_port, media, cancel=self.cancel, observation=observation)
+            lab.require_loopback_udp(asterisk.pid, sip_port)
+            lab.require_loopback_udp(asterisk.pid, ast_rtp)
+            caller = lab.RtpCaller(media, ("127.0.0.1", ast_rtp), source=ClipCycle("caller") if scenario == "speech" else None)
+            if not ai.startup_ready.wait(2) or ai.ai.state != "active" or ai.route_error:
+                raise RuntimeError("mock Live session startup failed or timed out")
+            if self.cancel.is_set():
+                raise InterruptedError("test stop requested")
+            # Diagnostic signal only. Retain at most 10 seconds, never a recording.
+            caller.received = deque(maxlen=500)
+            self.call = {"asterisk": asterisk, "bridge": bridge, "ai": ai, "caller": caller,
+                         "call_record_id": str(uuid.uuid4()),
+                         "mock_transport": mode, "scenario": scenario,
+                         "sip": sip, "local_port": local_port, "call_id": call_id, "to": to,
+                         "sip_port": sip_port, "control_port": control_port, "log": log,
+                         "directory": directory, "since": time.monotonic(), "observation": observation}
+            self.state = "greeting"
+            self.event("応答", "SIP 200/ACK。Liveの挨拶・発声・聴取は未確認。" if getattr(self, "live_mode", False)
+                       else "SIP 200/ACK。入力取得後にRustから固定挨拶を送出します。聴取は未確認。")
+            self.event("試験素材", "架空の日本語合成発話を媒体として反復。受付文字は別投入です。" if scenario == "speech" else "530/660/900 Hzの合成トーンで媒体を診断")
+            threading.Thread(target=self.monitor, args=(self.call,), daemon=True).start()
+        except Exception:
+            if caller:
+                caller.close()
+            elif media:
+                media.close()
+            if sip:
+                sip.close()
+            for process in reversed(processes):
+                self.terminate(process)
+                if process.stdout is not None:
+                    process.stdout.close()
+            if ai:
+                ai.close()
+                if ai.input_dropped or ai.input_cleared or ai.route_error:
+                    self.event("媒体破棄", f"起動中 input_dropped={ai.input_dropped} input_cleared={ai.input_cleared} "
+                               f"max_wait_ms={ai.input_max_wait_ms:.1f} 原因={ai.route_error or '起動中断'}")
+            if log:
+                log.close()
+            import shutil
+            shutil.rmtree(directory)
+            self.state = "ended" if self.cancel.is_set() else "fault"
+            self.ending = "test-stop" if self.cancel.is_set() else "startup-fault"
+            self.event("試験停止" if self.cancel.is_set() else "障害", "模擬通話の起動を終了。端点は解放しました。")
+            raise
+        finally:
+            self.pending_processes = []
+
+    def prepare_media(self, directory, scenario, processes, audio_uuid=None, deferred_ai_port=None):
+        """Common bounded media/session preparation, independent of telephony."""
+        ai, bridge = None, None
+        try:
+            if deferred_ai_port is None:
+                ai = self.make_peer(scenario, self.transport_mode())
+            live = getattr(self, "live_greeting", getattr(self, "live_mode", False) or self.transport_mode() == "runner-injected")
+            greeting = "--live-audio" if live else str(lab.ROOT / "fixtures/greeting.wav")
+            args = [str(self.binary), "0", "0", str(ai.port if ai else deferred_ai_port), str(self.human.port), greeting]
+            if audio_uuid is not None:
+                args.append(audio_uuid)
+            bridge = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            processes.append(bridge)
+            startup = bridge.stdout.readline().strip()
+            lab.check(startup == "READY", "Rust did not start: " + startup)
+            ports = bridge.stdout.readline().strip().split()
+            lab.check(len(ports) == 3 and ports[0] == "PORTS", "Rust listener ports were not announced")
+            audio_port, control_port = map(int, ports[1:])
+            lab.check(0 < audio_port <= 65535 and 0 < control_port <= 65535 and audio_port != control_port,
+                      "Rust listener ports were invalid")
+            return ai, bridge, audio_port, control_port
+        except BaseException:
+            if bridge:
+                self.terminate(bridge)
+                bridge.stdout.close()
+            if ai:
+                ai.close()
+            raise
+
+    def telephony_end_reason(self, call):
+        return None
+
+    def media_failure_reason(self, call):
+        return "media-fault"
+
+    def end_channel(self, call):
+        lab.sip_bye(call["sip"], call["local_port"], call["call_id"], call["to"], call["sip_port"])
+        return True
+
+    def expect_channel_end(self, call):
+        lab.send_control(call["control_port"], "EXPECT_BYE")
+
+    def control(self, call, command):
+        return lab.send_control(call["control_port"], command)
+
+    def local_end_reason(self):
+        return "local-bye"
+
+    def response_owner_changed(self, call, owner):
+        pass
+
+    def before_ai_gate(self, call):
+        pass
+
+    def before_finish(self, call):
+        pass
+
+    def note_finish_request(self, call, reason, source, trigger=None):
+        pass
+
+    def note_media_monitor(self, call, telephony_reason):
+        pass
+
+    def request_finish(self, reason, source, trigger=None):
+        if self.call:
+            self.note_finish_request(self.call, reason, source, trigger)
+        self.finish(reason)
+
+    def after_bridge_stopped(self, call):
+        pass
+
+    def release_telephony(self, call):
+        call["caller"].close()
+        call["sip"].close()
+        self.terminate(call["asterisk"])
+
+    def release_call_files(self, call):
+        call["log"].close()
+        import shutil
+        shutil.rmtree(call["directory"])
+
+    def telephony_summary(self, call):
+        return None
+
+    def end_note(self, call, reason, confirmed):
+        return f"{reason} / SIP BYE応答: {'200確認' if confirmed else '未確認'}"
+
+    def restart_caller(self, call):
+        call["caller"].restart_source()
+
+    @staticmethod
+    def terminate(process):
+        if process.poll() is None:
+            process.terminate()
+        # Do not turn a bounded graceful shutdown into SIGKILL. The caller
+        # must retain dependent resources if this wait is unconfirmed.
+        process.wait(timeout=3)
+
+    def monitor(self, call):
+        while self.call is call:
+            time.sleep(0.1)
+            if self.call is not call:
+                return
+            telephony_reason = self.telephony_end_reason(call)
+            if call["bridge"].poll() is None:
+                try:
+                    media = dict(item.split("=", 1) for item in lab.send_control(call["control_port"], "MEDIA").split())
+                    previous = call["observation"]
+                    for key, cause in MEDIA_DISCARD_CAUSES.items():
+                        if int(media.get(key, "0")) > int(previous.get(key, "0")):
+                            self.event("媒体破棄", f"{key}: {media[key]}（{cause}）")
+                    call["observation"].update(media)
+                    with self.lock:
+                        live = getattr(self, "live_greeting", getattr(self, "live_mode", False) or self.transport_mode() == "runner-injected")
+                        if (self.call is call and self.state == "greeting" and
+                                (live or media.get("greeting_done") == "true") and not self.mobile_media_interrupted(call)):
+                            self.state = "mock-ai"
+                            first = int(media["first_input_ms"])
+                            logs = (call["directory"] / "asterisk.log").read_text(errors="replace")
+                            match = re.search(r"DENWAMATE_ANSWER_MS=(\d{13})", logs)
+                            if match:
+                                call["observation"]["asterisk_answer_ms"] = int(match.group(1))
+                                gap = f"{first - int(match.group(1))}ms"
+                            else:
+                                gap = "未観測"
+                            if live:
+                                self.event(self.ai_event_kind(), "Liveセッション開始。挨拶の発声・再生・聴取は未確認。")
+                            else:
+                                self.event(self.ai_event_kind(), f"固定挨拶の媒体送出完了。Asterisk応答直後→初回取得 {gap}（取得前は未保全）。相手の聴取は未確認。")
+                        if live and call["ai"].first_voiced_output and not call.get("live_voiced_observed"):
+                            call["live_voiced_observed"] = True
+                            self.event("Live音声観測", "Liveから有音PCMを受信。挨拶内容・再生・聴取は未確認。")
+                except (OSError, ValueError):
+                    pass
+            if telephony_reason or call["bridge"].poll() is not None or call["asterisk"].poll() is not None or call["ai"].route_error:
+                if self.action_lock.acquire(blocking=False):
+                    try:
+                        if self.call is call:
+                            self.note_media_monitor(call, telephony_reason)
+                            self.request_finish(telephony_reason or self.media_failure_reason(call), 'media-monitor')
+                    finally:
+                        self.action_lock.release()
+                    return
+                continue
+            if time.monotonic() - call["since"] > call.get("time_limit", 120):
+                if self.action_lock.acquire(blocking=False):
+                    try:
+                        if self.call is call:
+                            self.request_finish("time-limit", 'time-limit-monitor')
+                    finally:
+                        self.action_lock.release()
+                    return
+                continue
+            with self.lock:
+                if self.call is call and self.state == "human" and not self.human.status()["ready"]:
+                    self.handoff = "媒体切断・AIへ自動復帰しない"
+
+    def handover(self):
+        with self.lock:
+            if not self.call or self.state != "mock-ai":
+                raise ValueError(f"{self.ai_description()}中に交代できます")
+            call = self.call
+            if self.mobile_media_interrupted(call):
+                return
+            self.state, self.handoff = "preparing", "準備中"
+        self.event("交代準備", "ブラウザ音声の準備・キュー破棄の応答を待機")
+        prepared = self.human.prepare()
+        with self.lock:
+            if self.mobile_media_interrupted(call):
+                return
+            if not prepared:
+                self.state, self.handoff = "mock-ai", "準備失敗・元応対を維持"
+                self.event("交代失敗", f"人側音声を確認できず、{self.ai_description()}を維持")
+                return
+        try:
+            lab.check(self.control(call, "PREPARE") == "prepared:human", "Rust preparation failed")
+        except (OSError, ValueError, AssertionError):
+            # PREPARE only marks the human endpoint ready; it does not freeze
+            # reception, gate AI, or switch the route, even if its reply is
+            # lost after being applied. Do not strand the controls in preparing
+            # or claim that media is healthy when the response is unknown.
+            with self.lock:
+                if self.call is call and not self.mobile_media_interrupted(call):
+                    self.state, self.handoff = "mock-ai", "準備未確認・交代は実行していません"
+                    self.event("交代準備未確認", "Rustの準備応答を確認できません。通話状態を確認して再試行または終話してください。")
+            raise
+        # All preparation has succeeded. Gate and discard the old AI output
+        # before the bridge switches. Failure after this point never auto-resumes AI.
+        try:
+            self.before_ai_gate(call)
+        except (OSError, AssertionError, ValueError):
+            # A possibly failed freeze cannot safely be treated as an intact
+            # old route. Stop this relay and never auto-resume the old AI.
+            call["ai"].gate()
+            self.terminate(call["bridge"])
+            with self.lock:
+                self.state, self.handoff = "handoff-failed", "受付凍結未確認・AI停止を維持"
+            return
+        call["ai"].gate()
+        try:
+            lab.check(self.control(call, "HANDOFF") == "route:human", "Rust handoff failed")
+            if self.scenario == "speech":
+                self.restart_caller(call)
+            self.event("旧AI経路停止", "旧入力を停止し、待機音声を破棄。session終了は別に確認します。")
+            lab.wait_for(lambda: self.cancel.is_set() or self.mobile_media_interrupted(call) or (self.human.status()["to_browser"] >= 3 and self.human.status()["from_browser"] >= 3 and self.human.status()["played_frames"] >= 3),
+                         4, "browser bidirectional media/playback was not observed")
+            if self.cancel.is_set():
+                raise InterruptedError("test stop requested")
+        except InterruptedError:
+            raise
+        except Exception:
+            with self.lock:
+                if self.mobile_media_interrupted(call):
+                    return
+                self.state, self.handoff = "handoff-failed", "切替後の媒体未確認・AI停止を維持"
+                self.event("交代未成立", "媒体観測を確認できません。AIへ自動復帰せず終話操作を待ちます。")
+            return
+        with self.lock:
+            if self.mobile_media_interrupted(call):
+                return
+            self.state, self.handoff = "human", "成功（媒体観測・聴取品質未検証）"
+            if call.get("mobile_binding"):
+                call["mobile_binding"].owner = "human"
+            self.response_owner_changed(call, "human")
+            self.event("人側応対" if getattr(self, "live_mode", False) else "模擬人間応対", self.human_observation_note())
+
+    def mobile_media_interrupted(self, call):
+        with self.lock:
+            if self.call is not call:
+                return False
+            binding = call.get("mobile_binding")
+            if binding and not binding.healthy:
+                self.state, self.handoff = "mobile-media-lost", "媒体断・通話継続未確認・AIへ自動復帰しない"
+                return True
+            return False
+
+    def gate_mobile_media(self, binding):
+        """Local engine only; no hangup/restore claim about the cellular call."""
+        call = binding.call
+        call["ai"].gate()
+        binding.gate_confirmed = False
+        try:
+            lab.check(lab.send_control(call["control_port"], "MEDIA_LOST") == "gated:media", "media gate not acknowledged")
+            binding.gate_confirmed = True
+        except (AssertionError, OSError):
+            # If the queue gate cannot be confirmed, stop our local relay. This
+            # still says nothing about a phone's cellular call or audio fallback.
+            self.terminate(call["bridge"])
+        self.human.ready = False
+        with self.human.lock:
+            self.human.inputs.clear()
+            self.human.flush_outputs()
+        self.mobile_media_interrupted(call)
+        self.event("携帯境界の媒体停止", "正規化イベントで共通媒体を停止。実HFP・携帯網終話・本体復帰は未確認。")
+
+    def reception(self, scenario):
+        if self.state != "mock-ai" or not self.call:
+            raise ValueError("模擬受付イベントは模擬AI応対中のみです")
+        scripts = {
+            "example": [("SET name 架空の青木", "name", "確認待ち: 架空の青木"),
+                        ("CONFIRM name", "name", "確認済み（架空）: 架空の青木"),
+                        ("SET purpose 見積もりの相談", "purpose", "確認待ち: 見積もりの相談"),
+                        ("CONFIRM purpose", "purpose", "確認済み（架空）: 見積もりの相談"),
+                        ("REFUSE callback", "callback", "辞退")],
+            "correction": [("SET name 架空の春野", "name", "訂正・確認待ち: 架空の春野")],
+        }
+        if scenario not in scripts:
+            raise ValueError("unknown synthetic reception scenario")
+        for command, field, label in scripts[scenario]:
+            answer = lab.send_control(self.call["control_port"], command)
+            lab.check(not answer.startswith("error:"), "reception control rejected")
+            self.fields[field] = label
+            self.event("架空テキストイベント", f"{field}: {label}（音声認識ではありません）")
+
+    def finish(self, reason="local-bye"):
+        with self.lock:
+            call = self.call
+            if call:
+                self.before_finish(call)
+            self.call = None
+        if not call:
+            return
+        self.state = "ending"
+        self.human.ready = False
+        confirmed = False
+        try:
+            if reason != "media-fault":
+                self.expect_channel_end(call)
+            confirmed = self.end_channel(call)
+            lab.check(confirmed, "target channel end was not observed")
+            if reason != "media-fault":
+                # Release both a still-pending accept and a connected media loop.
+                if call["bridge"].poll() is None:
+                    try:
+                        self.control(call, "STOP")
+                    except OSError:
+                        pass  # It may have exited on the correlated EOF already.
+                call["bridge"].wait(timeout=4)
+                lab.check(call["bridge"].returncode == 0, "Rust ended abnormally")
+        except (AssertionError, OSError, subprocess.SubprocessError):
+            reason = "media-fault" if reason == "media-fault" else "end-unconfirmed"
+        finally:
+            self.release_telephony(call)
+            self.terminate(call["bridge"])
+            call["relay_diagnostic"] = call["bridge"].stdout.read(8192)
+            call["bridge"].stdout.close()
+            self.after_bridge_stopped(call)
+            call["ai"].close()
+            self.release_call_files(call)
+            self.human.inputs.clear()
+            self.human.flush_outputs()
+        self.before_terminal_summary(call)
+        self.state = "fault" if reason in {"media-fault", "end-unconfirmed"} else "ended"
+        self.ending = reason
+        adapter = call["ai"].ai
+        fragments = [{"call_record_id": call["call_record_id"], **fragment}
+                     for fragment in adapter.transcript_snapshot()]
+        received_count = adapter.transcript_count
+        if call.get("mobile_binding"):
+            call["mobile_binding"].local_resources_released = True
+        self.summary = {"scenario": call["scenario"], "end_reason": reason, "sip_bye_confirmed": confirmed if not call.get("incoming") else None,
+                        "channel_observation": self.telephony_summary(call),
+                        "mobile_observation": call["mobile_binding"].snapshot() if call.get("mobile_binding") else None,
+                        "identifiers": {"call_record_id": call["call_record_id"], "sip_call_id": call.get("call_id"),
+                                        "live_session_id": adapter.session_id, "ai_segment_id": adapter.ai_segment_id},
+                        "transcript_fragments": fragments,
+                        "transcript_window": {"capacity": adapter.transcripts.maxlen,
+                                              "received_count": received_count,
+                                              "retained_count": len(fragments),
+                                              "discarded_count": received_count - len(fragments)},
+                        "fields": dict(self.fields), "human_media": self.human.status(),
+                         "old_ai_gated": not call["ai"].active,
+                         "ai_finalization": call["ai"].ai.state,
+                         "ai_usage_seconds": call["ai"].ai.usage_seconds,
+                          "backend_usage": list(adapter.backend_usage),
+                          "delegation_diagnostics": list(adapter.delegation_diagnostics),
+                           "reception_audit": list(adapter.reception_audit),
+                           "reception_diagnostics": list(adapter.reception_diagnostics),
+                           "delegation_observation": adapter.delegation_observation(),
+                           "structured_reception": "responses" if adapter.delegation_mode == "responses" else "not-connected-client-mode",
+                          "mock_transport": call["mock_transport"],
+                            "ai_input_dropped": call["ai"].input_dropped,
+                           "ai_input_cleared": call["ai"].input_cleared,
+                           "ai_input_highwater": call["ai"].input_highwater,
+                           "ai_input_max_wait_ms": round(call["ai"].input_max_wait_ms, 2),
+                           "ai_pre_address_dropped_bytes": call["ai"].pre_address_dropped_bytes,
+                           "ai_error": call["ai"].error,
+                           "ai_output_dropped": call["ai"].output_dropped(),
+                          # Compatibility alias: all retained AI-segment text,
+                          # not a late-arrival classification or full history.
+                          "ai_late_text": [part["text"] for part in fragments if part["segment"] == "ai"],
+                         "media_observation": dict(call["observation"]),
+                          "interpretation": self.result_interpretation()}
+        self.after_finish(call)
+        self.event("終話" if self.state == "ended" else "障害終了", self.end_note(call, reason, confirmed))
+
+    def after_finish(self, call):
+        pass  # Incoming overrides this only after the actual terminal summary exists.
+
+    def before_terminal_summary(self, call):
+        pass
+
+    def validate_browser_action(self, command):
+        pass  # Ordinary mock console keeps its existing control contract.
+
+    def action(self, command, *, browser=False):
+        if command.get("action") == "stop":
+            if browser:
+                with self.lock:
+                    self.validate_browser_action(command)
+            self.cancel.set()
+            if not self.action_lock.acquire(blocking=False):
+                self.event("停止要求", "処理中の操作を中断後、試験端点を解放します。")
+                return
+            try:
+                self.request_finish("test-stop", 'console-stop')
+            finally:
+                self.action_lock.release()
+            return
+        if not self.action_lock.acquire(blocking=False):
+            raise ValueError("操作処理中です。少し待ってください。")
+        try:
+            if browser:
+                with self.lock:
+                    self.validate_browser_action(command)
+            self.cancel.clear()
+            action = command.get("action")
+            if action == "start":
+                self.start_call(command.get("scenario", "tone"))
+            elif action == "handoff":
+                self.handover()
+            elif action in {"hangup", "stop"}:
+                self.request_finish("test-stop" if action == "stop" else self.local_end_reason(), 'console-action')
+            elif action == "reception":
+                self.reception(command.get("scenario"))
+            else:
+                raise ValueError("unknown action")
+        except InterruptedError:
+            if not self.cancel.is_set():
+                raise
+            # A requested stop is a terminal control outcome, not a media error.
+            # start_call has already released its partially created endpoints.
+        finally:
+            if self.cancel.is_set() and self.call:
+                self.request_finish("test-stop", 'console-cancel')
+            self.action_lock.release()
+
+    def close(self):
+        self.closed = True
+        with self.action_lock:
+            self.request_finish("test-stop", 'console-close')
+        self.human.close()
+
+
+def run_server(console, port, *, setup_connector=None, setup_observer=None, setup_key_store=None, setup_history_store=None):
+    if not console.public_mock_only:
+        raise ValueError("a trial media engine cannot be exposed through the mock WebUI")
+    from api_setup import ConsoleSwitch, TrialSetup
+    from external_audio import ExternalAudio
+    from reception_history import ReceptionHistory
+    history_store = setup_history_store if setup_history_store is not None else ReceptionHistory()
+    audio = ExternalAudio(lab.PRIVATE / "runs" / f"dots-audio-{port}.json")
+    setup = TrialSetup(console, connector=setup_connector, observer=setup_observer, key_store=setup_key_store,
+                       audio=audio, port=port, history_store=history_store)
+    server = _serve_console(ConsoleSwitch(setup), port, setup=setup, history_store=history_store)
+    # The listener must be bound before touching a port-specific prior journal.
+    audio.recover()
+    server.setup = setup
+    shutdown = server.shutdown
+    def close_setup():
+        try:
+            setup.close()
+        finally:
+            shutdown()
+    server.shutdown = close_setup
+    return server
+
+
+def run_incoming_server(console, port):
+    # This separate host never changes the public mock guard. It cannot publish
+    # an injected Live connector or any other trial engine.
+    from incoming_trial import IncomingConsole
+    main_console = getattr(sys.modules.get("__main__"), "IncomingConsole", IncomingConsole)
+    if not isinstance(console, (IncomingConsole, main_console)) or console.adapter_factory is not None:
+        raise ValueError("incoming browser hosting requires the mock-only incoming receiver")
+    return _serve_console(console, port, history_store=console.history_store)
+
+
+def run_authorized_incoming_server(console, port):
+    # This host is reachable only through the explicit Live runner. The public
+    # mock hosts above keep their original guards and cannot start a Live call.
+    from incoming_trial import IncomingConsole
+    main_console = getattr(sys.modules.get("__main__"), "IncomingConsole", IncomingConsole)
+    if not isinstance(console, (IncomingConsole, main_console)) or console.adapter_factory is None:
+        raise ValueError("authorized incoming host requires its single Live receiver")
+    return _serve_console(console, port, history_store=console.history_store)
+
+
+def _serve_console(console, port, setup=None, history_store=None):
+    def trusted(connection, request):
+        # Exact numeric loopback host and browser Origin; None is never accepted
+        # for setup or for control of a UI-started Live trial.
+        try:
+            return (connection.remote_address[0] == "127.0.0.1" and
+                    request.headers.get("Host") == f"127.0.0.1:{port}" and
+                    request.headers.get("Origin") == f"http://127.0.0.1:{port}")
+        except Exception:
+            return False
+
+    def request(connection, request):
+        parsed = urlsplit(request.path)
+        if parsed.path == "/history-control":
+            if parsed.query or not trusted(connection, request):
+                return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
+            return None
+        if parsed.path == "/reception-history" or parsed.path.startswith("/reception-transcript/"):
+            origin = request.headers.get("Origin")
+            if (connection.remote_address[0] != "127.0.0.1" or
+                    request.headers.get("Host") != f"127.0.0.1:{port}" or parsed.query or
+                    origin not in (None, f"http://127.0.0.1:{port}")):
+                return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
+            try:
+                if history_store is None: raise ValueError("history unavailable")
+                records = history_store.read()
+                if parsed.path == "/reception-history":
+                    result = {"records": records, "last_write_status": history_store.last_write_status}
+                else:
+                    from reception_history import TranscriptArchive
+                    identity = parsed.path[len('/reception-transcript/'):]
+                    if not any(record['call_record_id'] == identity for record in records):
+                        raise ValueError('unknown call')
+                    result = TranscriptArchive.read(history_store.directory, identity)
+                body = json.dumps(result, ensure_ascii=False).encode()
+                code, text = 200, "OK"
+            except (OSError, ValueError, TypeError, UnicodeError):
+                body = b'{"error":"history-unavailable"}'
+                code, text = 503, "Service Unavailable"
+            return Response(code, text, Headers({"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(body)),
+                                                  "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+                                                  "Cross-Origin-Resource-Policy": "same-origin"}), body)
+        if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and parsed.path == "/status":
+            # A browser's same-origin GET may omit Origin. Still reject DNS
+            # rebinding, foreign Origin and queries before exposing Live text.
+            origin = request.headers.get("Origin")
+            if (connection.remote_address[0] != "127.0.0.1" or
+                    request.headers.get("Host") != f"127.0.0.1:{port}" or parsed.query or
+                    origin not in (None, f"http://127.0.0.1:{port}")):
+                return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
+        if parsed.path in {"/setup", "/trial-audio", "/external-caller"} or (setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and parsed.path in {"/control", "/audio"}):
+            if setup is None or parsed.query or not trusted(connection, request):
+                return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
+            if parsed.path in {"/setup", "/trial-audio", "/external-caller"}:
+                return None
+        if parsed.path in {"/control", "/audio"}:
+            return None
+        files = {"/": ("index.html", "text/html; charset=utf-8"),
+                 "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+                 "/audio-worklet.js": ("audio-worklet.js", "text/javascript; charset=utf-8"),
+                 "/style.css": ("style.css", "text/css; charset=utf-8")}
+        if parsed.path == "/status":
+            body = json.dumps(console.status(), ensure_ascii=False).encode()
+            mime = "application/json; charset=utf-8"
+        elif parsed.path == "/fixtures/operator.pcm":
+            # Fixed synthetic fixture only, not an arbitrary file/recording API.
+            body = load_clip("operator").tobytes()
+            if sys.byteorder != "little":
+                import array
+                data = array.array("h", load_clip("operator")); data.byteswap(); body = data.tobytes()
+            mime = "application/octet-stream"
+        elif parsed.path in files:
+            name, mime = files[parsed.path]
+            body = (WEB / name).read_bytes()
+        else:
+            return Response(404, "Not Found", Headers(), b"Not Found")
+        return Response(200, "OK", Headers({"Content-Type": mime, "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                                            "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"}), body)
+
+    def handler(ws):
+        path = urlsplit(ws.request.path).path
+        if path == "/history-control":
+            from reception_history import HistoryConflict
+            try:
+                command = json.loads(ws.recv(timeout=5))
+                if (history_store is None or not isinstance(command, dict) or
+                        set(command) != {"action", "call_record_id", "status", "expected_revision"} or
+                        command["action"] != "set-handling"):
+                    raise ValueError("invalid history action")
+                record = history_store.set_handling(command["call_record_id"], command["status"], command["expected_revision"])
+                reply = {"ok": True, "record": record}
+            except HistoryConflict:
+                reply = {"ok": False, "error": "conflict"}
+            except (ValueError, TypeError, KeyError, OSError, UnicodeError):
+                # A failure after replace can still have committed; the client
+                # must read the store again before offering another change.
+                reply = {"ok": False, "error": "unconfirmed"}
+            ws.send(json.dumps(reply, ensure_ascii=False))
+        elif path == "/setup" and setup is not None:
+            import secrets
+            token = secrets.token_urlsafe(32)
+            ws.send(json.dumps({"type": "ready", "token": token, **setup.snapshot()}))
+            try:
+                while not console.closed:
+                    try:
+                        command = json.loads(ws.recv(timeout=0.2))
+                    except TimeoutError:
+                        continue
+                    try:
+                        if not isinstance(command, dict) or not secrets.compare_digest(str(command.get("token", "")), token):
+                            raise ValueError("invalid token")
+                        action = command.get("action")
+                        candidates = None
+                        if action in {"audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"}:
+                            candidates = setup.audio_action(token, action, command.get("settings"))
+                        elif action == "prepare":
+                            setup.prepare(token, command.get("settings"))
+                        elif action == "save-key":
+                            setup.save_key(command.get("settings"))
+                        elif action == "delete-key":
+                            setup.delete_key()
+                        elif action == "reconcile-budget":
+                            setup.reconcile_budget(command.get("settings"))
+                        elif action == "register-budget-plan":
+                            setup.register_budget_plan(command.get("settings"))
+                        elif action == "start":
+                            setup.start(token)
+                        elif action == "start-test":
+                            setup.start(token, nonbilling=True)
+                        elif action == "cancel":
+                            setup.cancel(token)
+                        elif action == "reset":
+                            setup.reset()
+                        elif action == "clear-transcript":
+                            setup.clear_transcript(command.get("binding"))
+                        elif action != "status":
+                            raise ValueError("invalid action")
+                        ws.send(json.dumps({"type": "setup", "action": action, "ok": True,
+                                            **({"candidates": candidates} if candidates is not None else {}), **setup.snapshot()}))
+                    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError, RuntimeError):
+                        name = command.get("action") if isinstance(command, dict) else None
+                        if name not in ("prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
+                            name = None
+                        ws.send(json.dumps({"type": "setup", "action": name, "ok": False, **setup.snapshot()}))
+                    finally:
+                        # In particular do not retain a submitted key in the loop.
+                        command = None
+            finally:
+                setup.disconnected(token)
+        elif path == "/trial-audio" and setup is not None:
+            hello = json.loads(ws.recv(timeout=3))
+            with setup.lock:
+                target = setup.current
+                caller = getattr(target, "local_caller", None)
+                if (setup.phase != "running" or caller is None or caller.source != "phone-free" or hello.get("type") != "listen" or
+                        not target.browser_binding_current(hello) or hello.get("owner") != "ai" or
+                        target.browser_owner() != "ai"):
+                    raise ValueError("no current private caller to listen to")
+            ws.send(json.dumps({"type": "ready", "epoch": 0}))
+            while not console.closed and not caller.stop.is_set():
+                if not target.browser_binding_current(hello) or target.browser_owner() != "ai":
+                    break
+                try:
+                    ws.send(struct.pack("!I", 0) + caller.playback.get(timeout=0.1))
+                except queue.Empty:
+                    pass
+        elif path == "/external-caller" and setup is not None:
+            hello = json.loads(ws.recv(timeout=3))
+            with setup.lock:
+                target = setup.current
+                caller = getattr(target, "local_caller", None)
+                if (setup.phase not in {"starting", "running"} or caller is None or
+                        hello.get("type") != "external-pcm" or
+                        (hello.get("clock") == "browser-v1") != setup.browser_audio):
+                    raise ValueError("external caller unavailable")
+                caller.attach_external(hello)
+            try:
+                ready = {"type": "ready", "rate": 8000, "frame_samples": 160}
+                # A Windows browser and WSL do not share a monotonic clock.
+                # Expose this connection's server clock only for the browser
+                # adapter; existing native adapters retain their exact contract.
+                if hello.get("clock") == "browser-v1":
+                    ready["server_monotonic"] = time.monotonic()
+                ws.send(json.dumps(ready))
+                last_input, admitted, next_output = time.monotonic(), False, time.monotonic()
+                input_seen = output_ready = False
+                while not console.closed and not caller.stop.is_set() and not caller.external_gated:
+                    if not target.browser_binding_current(hello):
+                        break
+                    now = time.monotonic()
+                    if target.call is not None and not admitted:
+                        admitted, last_input = True, now
+                    if admitted and now - last_input > 1.0:
+                        raise ValueError("external input stopped")
+                    try:
+                        message = ws.recv(timeout=0.005)
+                        if isinstance(message, str):
+                            if json.loads(message) != {"type": "duplex-ready"} or output_ready:
+                                raise ValueError("invalid external readiness")
+                            output_ready = True
+                        else:
+                            try:
+                                fresh = caller.external_receive(message)
+                            except ValueError:
+                                # Stop can gate the caller after recv but before
+                                # this frame acquires its lock. Discard the frame
+                                # and deliver the existing stop acknowledgement.
+                                if caller.external_gated:
+                                    break
+                                raise
+                            if fresh:
+                                input_seen = True
+                                last_input = time.monotonic()
+                        if (input_seen and output_ready and time.monotonic() - last_input <= caller.MAX_AGE and
+                                not caller.external_ready.is_set()):
+                            try:
+                                caller.mark_external_ready()
+                            except ValueError:
+                                # Readiness can lose the same race to stop as a
+                                # received frame; never admit it after the gate.
+                                if caller.external_gated:
+                                    break
+                                raise
+                    except TimeoutError:
+                        pass
+                    now = time.monotonic()
+                    if now >= next_output:
+                        frame = caller.external_next_output()
+                        if frame:
+                            ws.send(struct.pack("!d", frame[0]) + frame[1])
+                            with caller.external_lock:
+                                caller.external_counts["output_forwarded"] += 1
+                                caller.last_external_output = time.monotonic()
+                            next_output = max(next_output + 0.02, time.monotonic() + 0.019)
+                if caller.external_gated:
+                    ws.send(json.dumps({"type": "stopped"}))
+            except Exception as error:
+                caller.detach_external(error)
+                raise
+            finally:
+                caller.detach_external()
+        elif path == "/control":
+            while not console.closed:
+                # A mock connection may predate the Live transition. Recheck on
+                # every iteration rather than inheriting its None-Origin grant.
+                if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and not trusted(ws, ws.request):
+                    break
+                ws.send(json.dumps({"type": "status", **console.status()}, ensure_ascii=False))
+                try:
+                    command = json.loads(ws.recv(timeout=0.2))
+                except TimeoutError:
+                    continue
+                try:
+                    if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and not trusted(ws, ws.request):
+                        break
+                    if setup:
+                        console.action(command, browser=True, trusted_browser=trusted(ws, ws.request))
+                    else:
+                        console.action(command, browser=True)
+                    ws.send(json.dumps({"type": "result", "ok": True}))
+                except (ValueError, OSError, AssertionError, RuntimeError, ConnectionClosed, KeyError, TypeError) as error:
+                    detail = "操作を拒否しました。通話の状態と接続を確認してください。" if getattr(console, "live_mode", False) else str(error)
+                    ws.send(json.dumps({"type": "result", "ok": False, "error": detail}, ensure_ascii=False))
+        elif path == "/audio":
+            if setup and setup.snapshot()["phase"] == "finished":
+                return
+            peer = console.human
+            hello = json.loads(ws.recv(timeout=3))
+            if hello.get("type") != "ready" or hello.get("mode") not in {"synthetic", "speech", "microphone"} or hello.get("rate") != 8000:
+                raise ValueError("invalid audio handshake")
+            with console.lock:
+                if hasattr(console, "validate_browser_audio"):
+                    console.validate_browser_audio(hello)
+                peer.attach(ws, hello["mode"])
+                with peer.lock:
+                    peer.ready = True
+                    epoch = peer.epoch
+            ws.send(json.dumps({"type": "ready", "epoch": epoch}))
+            try:
+                while not console.closed:
+                    if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and not trusted(ws, ws.request):
+                        break
+                    if hasattr(console, "browser_binding_current") and not console.browser_binding_current(hello):
+                        break
+                    with peer.lock:
+                        current_epoch = peer.epoch
+                    if epoch != current_epoch:
+                        epoch = current_epoch
+                        ws.send(json.dumps({"type": "reset", "epoch": epoch}))
+                    try:
+                        message = ws.recv(timeout=0.005)
+                        if isinstance(message, bytes):
+                            peer.input(message)
+                        else:
+                            event = json.loads(message)
+                            if event.get("epoch") == epoch:
+                                if event.get("type") == "reset_ack":
+                                    peer.reset_ack.set()
+                                elif event.get("type") == "played":
+                                    peer.played += int(event.get("frames", 0))
+                    except TimeoutError:
+                        pass
+                    try:
+                        ws.send(peer.outputs.get_nowait())
+                    except queue.Empty:
+                        pass
+            finally:
+                peer.detach(ws)
+
+    def safe_handler(ws):
+        try:
+            handler(ws)
+        except (ConnectionClosed, ValueError, OSError, json.JSONDecodeError):
+            pass
+
+    # Basic local-only boundary, not a production authorization design.
+    origins = [None, f"http://127.0.0.1:{port}", f"http://localhost:{port}"]
+    logger = None
+    max_message_bytes = 8192
+    if setup is not None:
+        import logging
+        from api_budget import MAX_BYTES
+        # Reconciliation carries evidence for all retained attempts, including
+        # multibyte text. Accept any ledger-sized submission plus its command
+        # envelope; field validation and the durable ledger limit still apply.
+        max_message_bytes += MAX_BYTES
+        # Setup frames contain keys. Never attach this host's connections to
+        # ambient DEBUG loggers, which log received WebSocket frame payloads.
+        logger = logging.Logger("denwamate.local.setup", level=logging.WARNING)
+        logger.addHandler(logging.NullHandler())
+        logger.propagate = False
+    return serve(safe_handler, "127.0.0.1", port, process_request=request, origins=origins,
+                 compression=None, max_size=max_message_bytes, close_timeout=1, logger=logger)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--mock-transport", choices=("memory", "websocket"), default="websocket",
+                        help="non-billing Live mock: actual loopback websocket (default) or in-process memory")
+    parser.add_argument("--adopt-prepared-desktop", action="store_true",
+                        help="arm a verified, unused port-owned preparation before a manual Dots start")
+    args = parser.parse_args()
+    for path in (lab.PRIVATE / "runs", lab.PRIVATE / "logs"):
+        path.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="console-", dir=lab.PRIVATE / "runs") as temp:
+        console = Console(Path(temp), mock_transport=args.mock_transport)
+        try:
+            with run_server(console, args.port) as server:
+                if args.adopt_prepared_desktop:
+                    if server.setup.audio.phase != "prepared" or server.setup.phase != "idle":
+                        raise RuntimeError("verified prepared audio required")
+                    server.setup.audio.arm_desktop()
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    signal.signal(signum, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+                print(f"DenwaMate local PoC http://127.0.0.1:{args.port} / Ctrl-C to stop", flush=True)
+                server.serve_forever()
+        finally:
+            console.close()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,1311 @@
+"""Persistent, deliberately fail-closed campaign observations, not an invoice."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
+
+from private_store import PrivateKeyStore
+
+
+LIMIT = Decimal('30')
+RESERVE = Decimal('1')
+LIVE_PER_MINUTE = Decimal('0.05')
+# Observed cumulative seconds, not verified final usage or invoice amounts.
+HISTORY = (None, 0, 54, 54, 54)
+DEFAULT_DIRECTORY = Path(os.environ.get('DENWAMATE_PRIVATE', '/home/user/_temp/DenwaMate')) / 'budget-private'
+MAX_BYTES = 1024 * 1024
+MAX_RECORDS = 2000
+TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'total_tokens', 'cached_tokens', 'cache_write_tokens')
+HISTORY_EARLIEST = '2026-11-10T00:00:00Z'  # Earlier than all five recorded local trials.
+HISTORY_LATEST = '2026-11-11T16:39:38Z'    # After the five, not a provider billing cutoff.
+OUTPUT_TOKENS = 1024
+CONVERSATION_SECONDS = 300
+CONVERSATION_USAGE_SECONDS = 420
+STARTUP_GRACE_SECONDS = 60
+CLOSE_GRACE_SECONDS = 20
+PLAN_FIELDS = ('input_tokens', 'calls', 'plan_basis', 'delay_seconds', 'delay_calls', 'delay_basis', 'price_confirmed')
+AGGREGATE_FIELDS = {'kind', 'source', 'organization', 'project', 'period_start', 'period_end', 'observed_at',
+                    'amount', 'history_included', 'account_confirmed', 'records', 'coverage_evidence'}
+PLAN_PRICE_FIELDS = ('live_price_source', 'responses_price_source', 'price_conditions', 'price_observed_at')
+PLAN_SUBMISSION_FIELDS = {'organization', 'project', 'conditions', *PLAN_FIELDS, *PLAN_PRICE_FIELDS}
+RISK_FIELDS = {'attempt_id', 'source_ref', 'source_sha256', 'conditions', 'observed_at',
+                'live_max_seconds', 'responses_max_calls', 'responses_max_input_tokens',
+                'responses_max_output_tokens', 'live_basis', 'responses_basis'}
+HISTORICAL_RISK_FIELDS = {'kind', 'source_ref', 'source_sha256', 'observation', 'basis',
+                          'live_seconds', 'response_calls', 'response_input_tokens', 'response_output_tokens',
+                          'stop_observed_responses'}
+OBSERVATION_FIELDS = ('source', 'organization', 'project', 'period_start', 'period_end', 'observed_at', 'amount')
+RISK_CONDITIONS = ('model', 'voice', 'backend', 'backend_model', 'media', 'source', 'managed_audio',
+                   'incoming_technology', 'incoming_local_caller', 'incoming_external_consent',
+                   'incoming_profile', 'incoming_sip_profile', 'allow_backend_charges', 'incoming_wait',
+                   'elapsed', 'usage', 'output_tokens', 'retry', 'live_usd_per_minute',
+                   'input_usd_per_million', 'output_usd_per_million', 'input_multiplier',
+                   'output_multiplier', 'live_multiplier')
+
+
+def _runtime_fingerprint():
+    """Bind plans to the actual runner/adapter/budget source, not just model names."""
+    directory = Path(__file__).parent
+    digest = hashlib.sha256()
+    for name in ('api_budget.py', 'api_setup.py', 'poc_server.py', 'live_trial.py', 'incoming_trial.py',
+                 'voice_ai.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
+                 'external_audio.py', 'external_pcm_bridge.py', 'desktop_dots_trial.py',
+                 'dots_nonbilling_probe.py'):
+        digest.update(name.encode('ascii') + b'\0' + (directory / name).read_bytes() + b'\0')
+    # IncomingConsole compiles this source for each call. A plan bound only to
+    # Python could otherwise silently admit different reception/media code.
+    digest.update(b'../src/main.rs\0' + (directory.parent / 'src' / 'main.rs').read_bytes() + b'\0')
+    return digest.hexdigest()
+
+
+# A running server must not register or use a plan for source changed underneath it.
+_LOADED_FINGERPRINT = _runtime_fingerprint()
+
+
+def developer_plan_conditions(scenario='dots', sip_binding=None):
+    """Public conditions for one captured natural-conversation trial."""
+    conditions = {'model': 'gpt-live-1', 'voice': 'harema', 'backend': 'responses',
+            'backend_model': 'gpt-6-luna', 'media': 'incoming', 'source': 'external-pcm',
+            'managed_audio': True, 'incoming_technology': 'Local', 'incoming_local_caller': True,
+            'incoming_external_consent': True, 'incoming_profile': None, 'incoming_sip_profile': None,
+            'allow_backend_charges': True, 'elapsed': CONVERSATION_SECONDS, 'usage': CONVERSATION_USAGE_SECONDS, 'incoming_wait': 30,
+            'output_tokens': OUTPUT_TOKENS, 'retry': False,
+            'live_usd_per_minute': str(LIVE_PER_MINUTE), 'input_usd_per_million': '0.125',
+            'output_usd_per_million': '0.5', 'input_multiplier': '4.4', 'output_multiplier': '3.3',
+            'live_multiplier': '1.1', 'runtime_sha256': _LOADED_FINGERPRINT}
+    if scenario == 'pjsip':
+        if not isinstance(sip_binding, str) or not re.fullmatch(r'[0-9a-f]{32}', sip_binding):
+            raise ValueError('captured PJSIP binding required')
+        conditions.update(source='pjsip', managed_audio=False, incoming_technology='PJSIP',
+                          incoming_local_caller=False, incoming_external_consent=False,
+                          incoming_sip_profile=sip_binding)
+    elif scenario == 'browser' and sip_binding is None:
+        conditions.update(managed_audio=False)
+    elif scenario != 'dots' or sip_binding is not None:
+        raise ValueError('unknown developer plan scenario')
+    return conditions
+
+
+def _expected_plan_conditions(conditions):
+    if isinstance(conditions, dict) and conditions.get('source') == 'pjsip':
+        return developer_plan_conditions('pjsip', conditions.get('incoming_sip_profile'))
+    if isinstance(conditions, dict) and conditions.get('source') == 'external-pcm' and conditions.get('managed_audio') is False:
+        return developer_plan_conditions('browser')
+    return developer_plan_conditions()
+
+
+def _now():
+    return datetime.now(timezone.utc)
+
+
+def _utc(value):
+    if not isinstance(value, str) or not re.fullmatch(r'\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d)?Z', value):
+        raise ValueError('UTC timestamp required')
+    try:
+        return datetime.fromisoformat(value[:-1] + '+00:00')
+    except ValueError:
+        raise ValueError('invalid UTC timestamp') from None
+
+
+def _stamp():
+    return _now().isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def _text(value, minimum=1, maximum=160):
+    if (not isinstance(value, str) or not minimum <= len(value.strip()) <= maximum or
+            any(ord(char) < 32 for char in value) or re.search(r'\bsk-[A-Za-z0-9_-]+', value)):
+        raise ValueError('invalid description')
+    return value.strip()
+
+
+def _scope(item):
+    for key in ('organization', 'project'):
+        value = _text(item[key], 2, 80).casefold()
+        unknown_or_mixed = (value in {'none', 'all', '全体', '全project'} or
+            not any(char.isalnum() for char in value) or
+            re.search(r'(?:^|[\s_\-/])(?:unknown|unconfirmed|mixed|multiple)(?:$|[\s_\-/])|'
+                      r'(?:^|[\s_\-/])all[\s_\-/]+projects?(?:$|[\s_\-/])|不明|未確認|混在|複数|すべて|全て', value) or
+            (key == 'project' and re.search(r'[,，、;/|+]', value)))
+        if unknown_or_mixed:
+            raise ValueError('unidentified or mixed scope')
+
+
+def _developer_plan(plan):
+    """Validate stored evidence structurally; applicability is checked separately."""
+    expected_fields = PLAN_SUBMISSION_FIELDS | {'kind', 'captured_at', 'revision', 'record_ids'}
+    if (not isinstance(plan, dict) or set(plan) not in (expected_fields, expected_fields | {'unconfirmed_bounds'},
+                                                        expected_fields | {'historical_risk'}) or
+            plan['kind'] != 'developer-v1' or not isinstance(plan['revision'], str) or
+            not re.fullmatch(r'[0-9a-f]{32}', plan['revision'])):
+        raise ValueError('invalid developer plan')
+    ids = plan['record_ids']
+    if (not isinstance(ids, list) or len(ids) > MAX_RECORDS or
+            any(not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{32}', ident) for ident in ids) or
+            len(ids) != len(set(ids))):
+        raise ValueError('invalid plan attempt boundary')
+    _scope(plan)
+    for key in ('plan_basis', 'delay_basis', 'price_conditions'):
+        value = _text(plan[key], 30, 300)
+        if re.search(r'\b(?:unknown|unconfirmed|tbd)\b|不明|未確認', value, re.IGNORECASE):
+            raise ValueError('plan evidence incomplete')
+    for key, source in (('live_price_source', 'https://developers.openai.com/api/docs/models/gpt-live-1'),
+                        ('responses_price_source', 'https://developers.openai.com/api/docs/models/gpt-6-luna')):
+        if _text(plan[key], 20, 300) != source:
+            raise ValueError('price source required')
+    captured, priced = _utc(plan['captured_at']), _utc(plan['price_observed_at'])
+    if priced > captured:
+        raise ValueError('price capture after plan')
+    conditions = plan['conditions']
+    expected = _expected_plan_conditions(conditions)
+    if not isinstance(conditions, dict) or set(conditions) != set(expected):
+        raise ValueError('invalid plan conditions')
+    for key, value in expected.items():
+        if type(conditions[key]) is not type(value):
+            raise ValueError('invalid plan condition type')
+        if isinstance(value, str):
+            _text(conditions[key], 1, 160)
+    if not re.fullmatch(r'[0-9a-f]{64}', conditions['runtime_sha256']):
+        raise ValueError('invalid plan runtime')
+    if (type(plan['input_tokens']) is not int or not 1 <= plan['input_tokens'] <= 922000 or
+            type(plan['calls']) is not int or not 1 <= plan['calls'] <= 1000 or
+            type(plan['delay_calls']) is not int or not 1 <= plan['delay_calls'] <= 1000 or
+            _number(plan['delay_seconds']) is None or not 0 < Decimal(str(plan['delay_seconds'])) <= 3600 or
+            plan['price_confirmed'] is not True):
+        raise ValueError('invalid plan assumptions')
+    if 'unconfirmed_bounds' in plan:
+        bounds = plan['unconfirmed_bounds']
+        if not isinstance(bounds, list) or len(bounds) > MAX_RECORDS:
+            raise ValueError('invalid unconfirmed bounds')
+        seen = set()
+        for bound in bounds:
+            if not isinstance(bound, dict) or set(bound) != RISK_FIELDS:
+                raise ValueError('invalid unconfirmed bound')
+            ident = bound['attempt_id']
+            if ident not in ids or ident in seen:
+                raise ValueError('invalid bound attempt')
+            seen.add(ident)
+            _text(bound['source_ref'], 20, 300)
+            if not isinstance(bound['source_sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', bound['source_sha256']):
+                raise ValueError('invalid bound source fingerprint')
+            for name in ('live_basis', 'responses_basis'):
+                basis = _text(bound[name], 40, 300)
+                if re.search(r'\b(?:unknown|unconfirmed|tbd)\b|不明|未確認', basis, re.IGNORECASE):
+                    raise ValueError('unconfirmed bound lacks evidence')
+            if _utc(bound['observed_at']) > captured:
+                raise ValueError('bound evidence captured after plan')
+            bound_conditions = bound['conditions']
+            expected_conditions = {key: plan['conditions'][key] for key in RISK_CONDITIONS}
+            if (not isinstance(bound_conditions, dict) or bound_conditions != expected_conditions or
+                    any(type(bound_conditions[key]) is not type(value) for key, value in expected_conditions.items())):
+                raise ValueError('bound conditions mismatch')
+            if (_number(bound['live_max_seconds']) is None or
+                    not 0 < Decimal(str(bound['live_max_seconds'])) <= 86400 or
+                    type(bound['responses_max_calls']) is not int or not 1 <= bound['responses_max_calls'] <= 1000 or
+                    type(bound['responses_max_input_tokens']) is not int or not 1 <= bound['responses_max_input_tokens'] <= 922000 or
+                    type(bound['responses_max_output_tokens']) is not int or
+                    not OUTPUT_TOKENS <= bound['responses_max_output_tokens'] <= 1000000):
+                raise ValueError('invalid bound limits')
+    if 'historical_risk' in plan:
+        risk = plan['historical_risk']
+        if not isinstance(risk, dict) or set(risk) != HISTORICAL_RISK_FIELDS or risk['kind'] != 'historical-stress-v1':
+            raise ValueError('invalid historical risk assumption')
+        _text(risk['source_ref'], 20, 300)
+        if not isinstance(risk['source_sha256'], str) or not re.fullmatch(r'[0-9a-f]{64}', risk['source_sha256']):
+            raise ValueError('invalid historical risk source fingerprint')
+        _text(risk['basis'], 40, 300)
+        observation = risk['observation']
+        if not isinstance(observation, dict) or set(observation) != set(OBSERVATION_FIELDS):
+            raise ValueError('invalid risk observation')
+        _scope(observation)
+        start, end, observed = (_utc(observation[k]) for k in ('period_start', 'period_end', 'observed_at'))
+        if (observation['source'] not in ('dashboard', 'csv-view') or
+                (observation['organization'], observation['project']) != (plan['organization'], plan['project']) or
+                not start < end <= observed <= captured or _number(observation['amount']) is None):
+            raise ValueError('invalid risk observation')
+        if (_number(risk['live_seconds']) is None or not 0 < Decimal(str(risk['live_seconds'])) <= 86400 or
+                type(risk['response_calls']) is not int or not 1 <= risk['response_calls'] <= 1000 or
+                type(risk['response_input_tokens']) is not int or not 1 <= risk['response_input_tokens'] <= 922000 or
+                type(risk['response_output_tokens']) is not int or not OUTPUT_TOKENS <= risk['response_output_tokens'] <= 1000000 or
+                (risk['stop_observed_responses'] is not None and
+                 (type(risk['stop_observed_responses']) is not int or risk['stop_observed_responses'] != 10))):
+            raise ValueError('invalid historical risk assumptions')
+    return plan
+
+
+def _developer_plan_applicable(plan, now, organization=None, project=None):
+    if (not plan or plan.get('kind') != 'developer-v1' or
+            (organization is not None and (plan['organization'], plan['project']) != (organization, project)) or
+            plan['conditions'] != _expected_plan_conditions(plan['conditions']) or _runtime_fingerprint() != _LOADED_FINGERPRINT):
+        return False
+    captured, priced = _utc(plan['captured_at']), _utc(plan['price_observed_at'])
+    risk = plan.get('historical_risk')
+    return (priced <= captured <= now and now - priced <= timedelta(hours=24) and now - captured <= timedelta(hours=24) and
+            (not risk or (_utc(risk['observation']['observed_at']) <= now and
+                          now - _utc(risk['observation']['observed_at']) <= timedelta(hours=24))) and
+            all(_utc(bound['observed_at']) <= now and now - _utc(bound['observed_at']) <= timedelta(hours=24)
+                for bound in plan.get('unconfirmed_bounds', [])))
+
+
+def _risk_plan_identity(plan):
+    """The same economic assumptions cannot be reused by relabelling evidence."""
+    risk = plan['historical_risk']
+    conditions = {key: value for key, value in plan['conditions'].items() if key != 'runtime_sha256'}
+    if conditions['source'] == 'pjsip':
+        # A new captured profile identity is not a new economic risk assumption.
+        conditions['incoming_sip_profile'] = 'captured-pjsip-profile'
+    identity = {'organization': plan['organization'], 'project': plan['project'], 'conditions': conditions,
+                'input_tokens': plan['input_tokens'], 'calls': plan['calls'],
+                'delay_seconds': str(Decimal(str(plan['delay_seconds'])).normalize()), 'delay_calls': plan['delay_calls'],
+                'live_seconds': str(Decimal(str(risk['live_seconds'])).normalize()),
+                'response_calls': risk['response_calls'], 'response_input_tokens': risk['response_input_tokens'],
+                'response_output_tokens': risk['response_output_tokens'],
+                'stop_observed_responses': risk['stop_observed_responses']}
+    return hashlib.sha256(json.dumps(identity, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+
+
+def _risk_plan_identities(plan):
+    """Recognize the same historical exposure across both supported media routes.
+
+    Keep the original Dots identity so already-consumed historical plans do not
+    become reusable when PJSIP support is introduced.
+    """
+    route_fields = ('source', 'managed_audio', 'incoming_technology', 'incoming_local_caller',
+                    'incoming_external_consent', 'incoming_sip_profile')
+    identities = set()
+    for route in (developer_plan_conditions(), developer_plan_conditions('browser'), developer_plan_conditions('pjsip', '0' * 32)):
+        conditions = dict(plan['conditions'])
+        conditions.update({key: route[key] for key in route_fields})
+        identities.add(_risk_plan_identity({**plan, 'conditions': conditions}))
+    return identities
+
+
+def _validate_reconciliation(item, records):
+    """Validate the stored, user-transcribed evidence; never assert provider authenticity."""
+    if isinstance(item, dict) and item.get('kind') == 'aggregate-v1':
+        return _validate_aggregate(item, records)
+    keys = {'source', 'organization', 'project', 'period_start', 'period_end', 'observed_at',
+            'amount', 'history', 'records', 'input_tokens', 'calls', 'plan_basis',
+            'delay_seconds', 'delay_calls', 'delay_basis', 'price_confirmed', 'account_confirmed'}
+    if not isinstance(item, dict) or set(item) != keys or item['source'] not in ('dashboard', 'csv-view'):
+        raise ValueError('invalid reconciliation')
+    _text(item['organization'], 2, 80); _text(item['project'], 2, 80)
+    _text(item['plan_basis'], 20, 300)
+    _text(item['delay_basis'], 20, 300)
+    start, end, observed = (_utc(item[k]) for k in ('period_start', 'period_end', 'observed_at'))
+    if not start < end <= observed or _number(item['amount']) is None:
+        raise ValueError('invalid period or amount')
+    if item['price_confirmed'] is not True or item['account_confirmed'] is not True:
+        raise ValueError('scope and pricing confirmation required')
+    if (type(item['input_tokens']) is not int or not 1 <= item['input_tokens'] <= 922000 or
+            type(item['calls']) is not int or not 1 <= item['calls'] <= 1000 or
+            type(item['delay_calls']) is not int or not 1 <= item['delay_calls'] <= 1000 or
+            _number(item['delay_seconds']) is None or not 0 < Decimal(str(item['delay_seconds'])) <= 3600):
+        raise ValueError('invalid estimate assumptions')
+    history = item['history']
+    refs = item['records']
+    if not isinstance(history, list) or len(history) != len(HISTORY) or not isinstance(refs, list) or len(refs) > MAX_RECORDS:
+        raise ValueError('invalid evidence list')
+    evidence, previous = [], None
+    for entry in history:
+        if not isinstance(entry, dict) or set(entry) != {'when', 'evidence'}:
+            raise ValueError('invalid historical evidence')
+        when = _utc(entry['when'])
+        if (not start <= when <= end or not _utc(HISTORY_EARLIEST) <= when <= _utc(HISTORY_LATEST) or
+                (previous is not None and when < previous)):
+            raise ValueError('historical evidence outside period')
+        previous = when
+        evidence.append(_text(entry['evidence'], 12, 200))
+    if len(set(evidence)) != len(evidence):
+        raise ValueError('distinct historical evidence required')
+    seen = set()
+    ids = {record['id'] for record in records}
+    for entry in refs:
+        if (not isinstance(entry, dict) or set(entry) != {'id', 'when', 'evidence'} or
+                entry['id'] not in ids or entry['id'] in seen or not start <= _utc(entry['when']) <= end):
+            raise ValueError('invalid attempt evidence')
+        seen.add(entry['id']); _text(entry['evidence'], 12, 200)
+    return item
+
+
+def _validate_aggregate(item, records):
+    """One explicit aggregate attestation, not a provider-verified invoice."""
+    if set(item) != AGGREGATE_FIELDS | {'plan'} or item['source'] not in ('dashboard', 'csv-view'):
+        raise ValueError('invalid aggregate reconciliation')
+    _scope(item)
+    start, end, observed = (_utc(item[k]) for k in ('period_start', 'period_end', 'observed_at'))
+    if not start < end <= observed or _number(item['amount']) is None:
+        raise ValueError('invalid period or amount')
+    if item['history_included'] is not True or item['account_confirmed'] is not True:
+        raise ValueError('aggregate scope and inclusion unconfirmed')
+    _text(item['coverage_evidence'], 20, 300)
+    refs = item['records']
+    if (not isinstance(refs, list) or len(refs) > MAX_RECORDS or
+            any(not isinstance(ref, str) for ref in refs) or len(refs) != len(set(refs)) or
+            set(refs) - {record['id'] for record in records}):
+        raise ValueError('invalid aggregate attempt references')
+    plan = item['plan']
+    if plan is not None:
+        if isinstance(plan, dict) and plan.get('kind') == 'developer-v1':
+            _developer_plan(plan)
+            # Cost observations and developer plans have independent capture
+            # times. Applicability and attempt boundaries are checked at use.
+            if (plan['organization'], plan['project']) != (item['organization'], item['project']):
+                raise ValueError('plan scope mismatch')
+        elif not isinstance(plan, dict) or set(plan) != set(PLAN_FIELDS) | {'captured_at'}:
+            raise ValueError('invalid retained plan')
+        else:
+            _text(plan['plan_basis'], 20, 300); _text(plan['delay_basis'], 20, 300)
+            if (type(plan['input_tokens']) is not int or not 1 <= plan['input_tokens'] <= 922000 or
+                    type(plan['calls']) is not int or not 1 <= plan['calls'] <= 1000 or
+                    type(plan['delay_calls']) is not int or not 1 <= plan['delay_calls'] <= 1000 or
+                    _number(plan['delay_seconds']) is None or not 0 < Decimal(str(plan['delay_seconds'])) <= 3600 or
+                    plan['price_confirmed'] is not True or _utc(plan['captured_at']) > observed):
+                raise ValueError('invalid retained plan')
+    return item
+
+
+def _included_ids(item):
+    return set(item['records']) if item.get('kind') == 'aggregate-v1' else {ref['id'] for ref in item['records']}
+
+
+def _retained_plan(old, item, now):
+    if not old or (old['organization'], old['project']) != (item['organization'], item['project']):
+        return None
+    if old.get('kind') == 'aggregate-v1':
+        plan = old['plan']
+    else:
+        plan = {**{key: old[key] for key in PLAN_FIELDS}, 'captured_at': old['observed_at']}
+    if plan is None or now - _utc(plan['captured_at']) > timedelta(hours=24):
+        return None
+    return plan.copy()
+
+
+def _aggregate_attempts_ok(records, times, start, end, *, observed_before=None, allow_unconfirmed=False):
+    seen = {}
+    for record in records:
+        result = record['result']
+        stamps = times.get(record['id'])
+        if (record['status'] != 'finished' or record['model'] != 'gpt-live-1' or
+                record['backend'] != 'gpt-6-luna' or not stamps or not stamps['finished'] or
+                not start <= _utc(stamps['started']) <= _utc(stamps['finished']) <= end or
+                # Seconds-only stamps cannot prove an attempt finished before
+                # a cost observation in that very same second.
+                (observed_before is not None and _utc(stamps['finished']) >= observed_before) or
+                result['finalization'] not in (('closed', 'not-started', 'unconfirmed') if allow_unconfirmed else ('closed', 'not-started')) or
+                (result['finalization'] == 'not-started' and
+                 (result['connection_attempts'] != 0 or result['live_seconds'] not in (None, 0) or result['responses']))):
+            return False
+        for response in result['responses']:
+            i, o, total = (response[key] for key in ('input_tokens', 'output_tokens', 'total_tokens'))
+            cached, write = (response[key] for key in ('cached_tokens', 'cache_write_tokens'))
+            if ((i is not None and o is not None and total is not None and total != i + o) or
+                    (total is not None and ((i is not None and i > total) or (o is not None and o > total))) or
+                    (i is not None and cached is not None and cached > i) or
+                    (i is not None and write is not None and write > i) or
+                    (i is not None and cached is not None and write is not None and cached + write > i) or
+                    (total is not None and sum(_token_floors(response)) > total)):
+                return False
+            previous = seen.setdefault(response['id_hash'], response)
+            if previous != response:
+                return False
+    return True
+
+
+def _token_floors(item):
+    """Derive lower bounds without filling in missing provider usage fields."""
+    i, o, total = (item[key] for key in ('input_tokens', 'output_tokens', 'total_tokens'))
+    minimum_input = max(i or 0, (item['cached_tokens'] or 0) + (item['cache_write_tokens'] or 0))
+    minimum_output = o or 0
+    if total is not None:
+        if o is not None:
+            minimum_input = max(minimum_input, total - o)
+        if i is not None:
+            minimum_output = max(minimum_output, total - i)
+    return minimum_input, minimum_output
+
+
+def _usage_within_bounds(item, max_input, max_output):
+    minimum_input, minimum_output = _token_floors(item)
+    # If the split is absent, the retained total still cannot exceed the
+    # combined bounds. A known component tightens that comparison further.
+    upper_input = item['input_tokens'] if item['input_tokens'] is not None else max_input
+    upper_output = item['output_tokens'] if item['output_tokens'] is not None else max_output
+    return (minimum_input <= max_input and minimum_output <= max_output and
+            (item['total_tokens'] is None or item['total_tokens'] <= upper_input + upper_output))
+
+
+def _unconfirmed_reserves(plan, records, times, now):
+    """Charge the whole independently bounded exposure, even if already reflected.
+
+    Evidence is developer attestation, not provider verification. A requested
+    stop time or the generic margin by itself is not a bound on an unclosed
+    remote session. Every such attempt needs its own two source-backed bounds.
+    """
+    unknown = [r for r in records if r['result']['finalization'] == 'unconfirmed']
+    if not unknown:
+        return (Decimal(0), Decimal(0)) if not plan or not plan.get('unconfirmed_bounds') else None
+    if not plan or plan.get('kind') != 'developer-v1':
+        return None
+    bounds = {bound['attempt_id']: bound for bound in plan.get('unconfirmed_bounds', [])}
+    if set(bounds) != {r['id'] for r in unknown}:
+        return None
+    live, responses = Decimal(0), Decimal(0)
+    for record in unknown:
+        bound, result = bounds[record['id']], record['result']
+        stamps = times.get(record['id'])
+        if (not stamps or not stamps['finished'] or _utc(bound['observed_at']) < _utc(stamps['finished']) or
+                _utc(bound['observed_at']) > now or now - _utc(bound['observed_at']) > timedelta(hours=24) or
+                record['model'] != bound['conditions']['model'] or record['backend'] != bound['conditions']['backend_model'] or
+                result['connection_attempts'] != 1 or
+                (result['live_seconds'] is not None and Decimal(str(result['live_seconds'])) > Decimal(str(bound['live_max_seconds']))) or
+                len({r['id_hash'] for r in result['responses']}) > bound['responses_max_calls'] or
+                any(not _usage_within_bounds(r, bound['responses_max_input_tokens'], bound['responses_max_output_tokens'])
+                    for r in result['responses'])):
+            return None
+        live += LIVE_PER_MINUTE * Decimal('1.1') * Decimal(str(bound['live_max_seconds'])) / 60
+        responses += (Decimal(bound['responses_max_input_tokens']) * Decimal('.55') +
+                      Decimal(bound['responses_max_output_tokens']) * Decimal('1.65')) * bound['responses_max_calls'] / 1000000
+    return live, responses
+
+
+def _historical_risk(plan, records):
+    """Stress reserve, not an upper bound, for all prior potentially unreflected usage."""
+    risk = plan['historical_risk']
+    known_seconds = sum(Decimal(value) for value in HISTORY if value is not None)
+    responses = {}
+    for record in records:
+        result = record['result']
+        if result['live_seconds'] is not None:
+            known_seconds += Decimal(str(result['live_seconds']))
+        for response in result['responses']:
+            responses[response['id_hash']] = response
+    count = max(risk['response_calls'], len(responses))
+    max_input, max_output = risk['response_input_tokens'], risk['response_output_tokens']
+    for response in responses.values():
+        input_floor, output_floor = _token_floors(response)
+        max_input, max_output = max(max_input, input_floor), max(max_output, output_floor)
+        if response['total_tokens'] is not None:
+            max_input = max(max_input, response['total_tokens'] - max_output)
+    seconds = max(Decimal(str(risk['live_seconds'])), known_seconds)
+    live = LIVE_PER_MINUTE * Decimal('1.1') * seconds / 60
+    responses_cost = (Decimal(max_input) * Decimal('.55') + Decimal(max_output) * Decimal('1.65')) * count / 1000000
+    return live, responses_cost, {'live_seconds': float(seconds), 'response_calls': count,
+                                  'response_input_tokens': max_input, 'response_output_tokens': max_output}
+
+
+def _projection(item):
+    # Conservative price assumptions: long-context 2x input / 1.5x output,
+    # Fast 2x and region 1.1x; price cache writes at the higher input rate.
+    # Counts are explicit assumptions, not a server-enforced delegation cap.
+    input_rate, output_rate = Decimal('.125') * 2 * 2 * Decimal('1.1'), Decimal('.5') * Decimal('1.5') * 2 * Decimal('1.1')
+    per_call = (Decimal(item['input_tokens']) * input_rate + Decimal(OUTPUT_TOKENS) * output_rate) / 1000000
+    live_per_second = LIVE_PER_MINUTE * Decimal('1.1') / 60
+    # Legacy plans did not capture a time setting. Their current admission
+    # uses today's bounded scenario rather than an obsolete 60-second quote.
+    live_seconds = item.get('conditions', {}).get('usage', CONVERSATION_USAGE_SECONDS)
+    return (live_per_second * Decimal(str(live_seconds)), per_call * item['calls'],
+            live_per_second * Decimal(str(item['delay_seconds'])) + per_call * item['delay_calls'])
+
+
+def _delayed_components(plan):
+    live, response, delayed = _projection(plan)
+    delayed_live = LIVE_PER_MINUTE * Decimal('1.1') * Decimal(str(plan['delay_seconds'])) / 60
+    return live, response, delayed_live, delayed - delayed_live
+
+
+def _observed_floor(records):
+    """Known Live reference and observed response maxima, not complete billing."""
+    live = sum(Decimal(value) for value in HISTORY if value is not None) * LIVE_PER_MINUTE / 60
+    max_input, max_calls = 0, 1  # The fifth historical trial observed one response.
+    for record in records:
+        result = record['result']
+        if result is None:
+            continue
+        if record['model'] == 'gpt-live-1' and result['live_seconds'] is not None:
+            live += Decimal(str(result['live_seconds'])) * LIVE_PER_MINUTE / 60
+        max_calls = max(max_calls, len({response['id_hash'] for response in result['responses']}))
+        max_input = max([max_input] + [_token_floors(response)[0] for response in result['responses']])
+    return live, max_input, max_calls
+
+
+def _number(value):
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        result = Decimal(str(value))
+        return result if result.is_finite() and 0 <= result <= Decimal('1000000000') else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+
+
+def _count(value):
+    return value if type(value) is int and 0 <= value <= 1000000000 else None
+
+
+def decide(actual_total, next_estimate, reserve=RESERVE):
+    """Arithmetic helper only; an unknown amount must never authorize a run."""
+    actual, planned, margin = (_number(value) for value in (actual_total, next_estimate, reserve))
+    if actual is None or planned is None or margin is None:
+        return {'allowed': False, 'remaining_usd': None, 'shortfall_usd': None, 'reason': 'unknown'}
+    remaining = LIMIT - actual
+    shortfall = max(Decimal(0), planned + margin - remaining)
+    return {'allowed': shortfall == 0, 'remaining_usd': float(remaining),
+            'shortfall_usd': float(shortfall), 'reason': 'within_plan' if shortfall == 0 else 'insufficient'}
+
+
+def _usage(raw):
+    """Keep only provider counts and a one-way response identity, never payloads."""
+    if not isinstance(raw, dict):
+        return None
+    response_id, usage = raw.get('response_id'), raw.get('usage')
+    if not isinstance(response_id, str) or not 1 <= len(response_id) <= 512 or not isinstance(usage, dict):
+        return None
+    details = usage.get('input_tokens_details')
+    details = details if isinstance(details, dict) else {}
+    return {'id_hash': hashlib.sha256(response_id.encode('utf-8', 'strict')).hexdigest(),
+            'input_tokens': _count(usage.get('input_tokens')),
+            'output_tokens': _count(usage.get('output_tokens')),
+            'total_tokens': _count(usage.get('total_tokens')),
+            'cached_tokens': _count(details.get('cached_tokens')),
+            'cache_write_tokens': _count(details.get('cache_write_tokens'))}
+
+
+def _complete_usage(item):
+    values = [item[name] for name in TOKEN_FIELDS]
+    if any(value is None for value in values):
+        return False
+    i, o, total, cached, write = values
+    return total == i + o and cached + write <= i
+
+
+def _safe_result(result):
+    result = result if isinstance(result, dict) else {}
+    attempts = _count(result.get('connection_attempts'))
+    if attempts is not None and attempts > 1:
+        attempts = None
+    raw_seconds = result.get('usage_seconds')
+    seconds = _number(raw_seconds) if type(raw_seconds) in (int, float) else None
+    responses = result.get('backend_usage')
+    invalid = not isinstance(responses, list) or len(responses) > 1000
+    items = []
+    if not invalid:
+        for raw in responses:
+            try:
+                item = _usage(raw)
+            except (UnicodeError, TypeError, ValueError):
+                item = None
+            if item is None:
+                invalid = True
+            else:
+                items.append(item)
+    finalization = result.get('finalization')
+    return {'connection_attempts': attempts,
+            'finalization': finalization if finalization in ('closed', 'unconfirmed', 'not-started') else 'unconfirmed',
+            'live_seconds': float(seconds) if seconds is not None else None,
+            'responses_invalid_or_missing': invalid, 'responses': items}
+
+
+def _validate(data):
+    if not isinstance(data, dict) or type(data.get('version')) is not int:
+        raise ValueError('invalid budget ledger')
+    if data['version'] == 1 and set(data) == {'version', 'attempts'}:
+        pass
+    elif data['version'] == 2 and set(data) == {'version', 'attempts', 'times', 'reconciliation'}:
+        pass
+    elif data['version'] == 3 and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan'}:
+        pass
+    elif data['version'] == 4 and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan', 'reconciliation_history'}:
+        pass
+    elif data['version'] == 5 and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan',
+                                                'reconciliation_history', 'consumed_risk_plans'}:
+        pass
+    else:
+        raise ValueError('invalid budget ledger')
+    records = data['attempts']
+    if not isinstance(records, list) or len(records) > MAX_RECORDS:
+        raise ValueError('invalid budget ledger')
+    seen = set()
+    for record in records:
+        if not isinstance(record, dict) or set(record) != {'id', 'status', 'model', 'backend', 'result'}:
+            raise ValueError('invalid budget ledger')
+        ident = record['id']
+        if not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{32}', ident) or ident in seen:
+            raise ValueError('invalid budget ledger')
+        seen.add(ident)
+        if record['status'] not in ('pending', 'finished') or record['model'] not in ('gpt-live-1', 'other') or record['backend'] not in ('gpt-6-luna', 'other', 'none'):
+            raise ValueError('invalid budget ledger')
+        result = record['result']
+        if record['status'] == 'pending':
+            if result is not None:
+                raise ValueError('invalid budget ledger')
+            continue
+        if not isinstance(result, dict) or set(result) != {'connection_attempts', 'finalization', 'live_seconds', 'responses_invalid_or_missing', 'responses'}:
+            raise ValueError('invalid budget ledger')
+        if ((result['connection_attempts'] is not None and _count(result['connection_attempts']) not in (0, 1)) or
+                result['finalization'] not in ('closed', 'unconfirmed', 'not-started') or
+                (result['live_seconds'] is not None and
+                 (type(result['live_seconds']) not in (int, float) or _number(result['live_seconds']) is None)) or
+                type(result['responses_invalid_or_missing']) is not bool or
+                not isinstance(result['responses'], list) or len(result['responses']) > 1000):
+            raise ValueError('invalid budget ledger')
+        for item in result['responses']:
+            if (not isinstance(item, dict) or set(item) != {'id_hash', *TOKEN_FIELDS} or
+                    not isinstance(item['id_hash'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['id_hash']) or
+                    any(item[name] is not None and _count(item[name]) is None for name in TOKEN_FIELDS)):
+                raise ValueError('invalid budget ledger')
+    if data['version'] in (2, 3, 4, 5):
+        times = data['times']
+        if not isinstance(times, dict) or set(times) - seen:
+            raise ValueError('invalid attempt timestamps')
+        for ident, stamps in times.items():
+            if not isinstance(stamps, dict) or set(stamps) != {'started', 'finished'}:
+                raise ValueError('invalid attempt timestamps')
+            started = _utc(stamps['started'])
+            if stamps['finished'] is not None and _utc(stamps['finished']) < started:
+                raise ValueError('invalid attempt timestamps')
+            record = next(record for record in records if record['id'] == ident)
+            if (record['status'] == 'pending') != (stamps['finished'] is None):
+                raise ValueError('invalid attempt timestamps')
+        if data['reconciliation'] is not None:
+            _validate_reconciliation(data['reconciliation'], records)
+        if data['version'] in (3, 4, 5) and data['developer_plan'] is not None:
+            _developer_plan(data['developer_plan'])
+        if data['version'] in (4, 5):
+            history = data['reconciliation_history']
+            if not isinstance(history, list) or len(history) > MAX_RECORDS:
+                raise ValueError('invalid reconciliation history')
+            for item in history:
+                _validate_reconciliation(item, records)
+        if data['version'] == 5:
+            consumed = data['consumed_risk_plans']
+            if (not isinstance(consumed, list) or len(consumed) > MAX_RECORDS or
+                    any(not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{64}', ident) for ident in consumed) or
+                    len(set(consumed)) != len(consumed)):
+                raise ValueError('invalid consumed risk plans')
+    return records
+
+
+def _empty():
+    return {'version': 2, 'attempts': [], 'times': {}, 'reconciliation': None}
+
+
+def _upgrade(data):
+    if data['version'] == 1:
+        return {'version': 2, 'attempts': data['attempts'], 'times': {}, 'reconciliation': None}
+    return data
+
+
+class PriorBudgetRequired(ValueError):
+    """A portable session must not silently replace prior history with an empty ledger."""
+
+
+class BudgetLedger:
+    """An atomic pre-run intent and sanitized observations in a separate private directory.
+
+    An unfinished intent survives crashes and excludes later paid starts. File
+    and directory permissions protect against accidents, not this same OS user.
+    """
+    def __init__(self, directory=None):
+        self.require_prior = directory is None and os.environ.get('DENWAMATE_REQUIRE_PRIOR_BUDGET') == '1'
+        self.directory = Path(directory) if directory is not None else DEFAULT_DIRECTORY
+        self._directory_store = PrivateKeyStore(self.directory)
+
+    @staticmethod
+    def _file(directory, name, flags, mode=0o600):
+        fd = os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, mode, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or
+                    stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1):
+                raise ValueError('unsafe budget file')
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def _active(self, directory):
+        try:
+            fd = self._file(directory, 'active', os.O_RDONLY)
+        except FileNotFoundError:
+            return None
+        try:
+            raw = os.read(fd, 33).decode('ascii')
+        finally:
+            os.close(fd)
+        if not re.fullmatch(r'[0-9a-f]{32}', raw):
+            raise ValueError('invalid active budget marker')
+        return raw
+
+    def _mark_active(self, directory, ident):
+        # The pending ledger record is already durable. A partial marker also
+        # fails closed if creating or syncing it is interrupted.
+        fd = os.open('active', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=directory)
+        try:
+            os.fchmod(fd, 0o600)
+            payload = ident.encode('ascii')
+            while payload:
+                count = os.write(fd, payload)
+                if count <= 0:
+                    raise OSError('budget marker write failed')
+                payload = payload[count:]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory)
+
+    def _reconciliation_dirty(self, directory):
+        if directory is None:
+            return False
+        try:
+            fd = self._file(directory, 'reconciliation-pending', os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+        os.close(fd)
+        return True
+
+    def _mark_reconciliation_dirty(self, directory):
+        fd = self._file(directory, 'reconciliation-pending', os.O_WRONLY | os.O_CREAT)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory)
+
+    def _plan_dirty(self, directory):
+        if directory is None:
+            return False
+        try:
+            fd = self._file(directory, 'plan-pending', os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+        os.close(fd)
+        return True
+
+    def _mark_plan_dirty(self, directory):
+        fd = self._file(directory, 'plan-pending', os.O_WRONLY | os.O_CREAT)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory)
+
+    def _clear_plan_dirty(self, directory):
+        try:
+            os.unlink('plan-pending', dir_fd=directory)
+            os.fsync(directory)
+        except OSError:
+            try:
+                self._mark_plan_dirty(directory)
+            except OSError:
+                pass
+            raise
+
+    def _locked(self, create, operation):
+        try:
+            directory = self._directory_store._directory(create=create and not self.require_prior)
+        except FileNotFoundError:
+            if self.require_prior:
+                raise PriorBudgetRequired('prior budget history is required') from None
+            if not create:
+                return operation(None, _empty(), None)
+            raise
+        try:
+            lock = self._file(directory, 'ledger.lock', os.O_RDWR | os.O_CREAT)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                try:
+                    fd = self._file(directory, 'ledger.json', os.O_RDONLY)
+                except FileNotFoundError:
+                    if self.require_prior:
+                        raise PriorBudgetRequired('prior budget history is required') from None
+                    data = _empty()
+                else:
+                    try:
+                        if os.fstat(fd).st_size > MAX_BYTES:
+                            raise ValueError('budget ledger too large')
+                        with os.fdopen(fd, 'r', encoding='utf-8') as source:
+                            fd = None
+                            data = json.load(source)
+                            _validate(data)
+                            data = _upgrade(data)
+                    finally:
+                        if fd is not None:
+                            os.close(fd)
+                active = self._active(directory)
+                if active is not None and not any(record['id'] == active for record in data['attempts']):
+                    raise ValueError('orphaned active budget marker')
+                return operation(directory, data, active)
+            finally:
+                os.close(lock)
+        finally:
+            os.close(directory)
+
+    def _write(self, directory, data):
+        _validate(data)
+        encoded = json.dumps(data, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+        if len(encoded) > MAX_BYTES:
+            raise ValueError('budget ledger too large')
+        temp = '.ledger-' + secrets.token_hex(16)
+        created = False
+        try:
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                         0o600, dir_fd=directory)
+            created = True
+            try:
+                os.fchmod(fd, 0o600)
+                while encoded:
+                    count = os.write(fd, encoded)
+                    if count <= 0:
+                        raise OSError('budget write failed')
+                    encoded = encoded[count:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.replace(temp, 'ledger.json', src_dir_fd=directory, dst_dir_fd=directory)
+            created = False
+            os.fsync(directory)
+        finally:
+            if created:
+                try:
+                    os.unlink(temp, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+
+    def begin(self, model, backend_model):
+        def add(directory, data, active):
+            return self._begin_locked(directory, data, active, model, backend_model)
+        return self._locked(True, add)
+
+    def _begin_locked(self, directory, data, active, model, backend_model, risk_identity=None):
+        records = data['attempts']
+        if (self._reconciliation_dirty(directory) or active is not None or len(records) >= MAX_RECORDS or
+                any(record['status'] == 'pending' for record in records)):
+            raise ValueError('unresolved paid trial')
+        ident = secrets.token_hex(16)
+        records.append({'id': ident, 'status': 'pending',
+                        'model': 'gpt-live-1' if model == 'gpt-live-1' else 'other',
+                        'backend': 'none' if backend_model is None else 'gpt-6-luna' if backend_model == 'gpt-6-luna' else 'other',
+                        'result': None})
+        data['times'][ident] = {'started': _stamp(), 'finished': None}
+        if risk_identity is not None:
+            consumed = data.get('consumed_risk_plans', [])
+            if risk_identity in consumed or len(consumed) >= MAX_RECORDS:
+                raise ValueError('historical risk plan already consumed')
+            data.update(version=5, developer_plan=data.get('developer_plan'),
+                        reconciliation_history=data.get('reconciliation_history', []),
+                        consumed_risk_plans=[*consumed, risk_identity])
+        self._write(directory, data)
+        self._mark_active(directory, ident)
+        return ident
+
+    def admit(self, model, voice, backend_model, elapsed, usage, *, media=None, source=None,
+              managed_audio=None, incoming_wait=None, incoming_technology=None, incoming_local_caller=None,
+              incoming_external_consent=None, incoming_profile=None, incoming_sip_profile=None,
+              allow_backend_charges=None, capture_policy=False, browser_audio=False):
+        """Check the current ledger and reserve an intent in the same cross-server lock."""
+        def add(directory, data, active):
+            view = _snapshot(data['attempts'], active, data)
+            if (self._reconciliation_dirty(directory) or self._plan_dirty(directory) or not view['allowed'] or (model, voice, backend_model, elapsed, usage) !=
+                    ('gpt-live-1', 'harema', 'gpt-6-luna', CONVERSATION_SECONDS, CONVERSATION_USAGE_SECONDS)):
+                raise ValueError('paid trial budget is unresolved')
+            plan = data.get('developer_plan')
+            if incoming_technology == 'PJSIP' and (not plan or plan['conditions']['source'] != 'pjsip'):
+                # A legacy unbound reconciliation cannot authorize a new real
+                # telephone route merely because its arithmetic is within $30.
+                raise ValueError('captured PJSIP developer plan required')
+            if browser_audio and (not plan or plan['conditions'] != developer_plan_conditions('browser')):
+                raise ValueError('browser caller developer plan required')
+            if plan:
+                conditions = plan['conditions']
+                if (media, source, managed_audio, incoming_wait) != (conditions['media'], conditions['source'],
+                        conditions['managed_audio'], conditions['incoming_wait']):
+                    raise ValueError('paid trial settings differ from plan')
+                if (incoming_technology, incoming_local_caller, incoming_external_consent, incoming_profile,
+                        incoming_sip_profile, allow_backend_charges) != (
+                        conditions['incoming_technology'], conditions['incoming_local_caller'],
+                        conditions['incoming_external_consent'], conditions['incoming_profile'],
+                        conditions['incoming_sip_profile'], conditions['allow_backend_charges']):
+                    raise ValueError('paid trial settings differ from plan')
+            risk_identity = _risk_plan_identity(plan) if plan and 'historical_risk' in plan else None
+            if risk_identity and _risk_plan_identities(plan) & set(data.get('consumed_risk_plans', [])):
+                raise ValueError('historical risk plan already consumed')
+            ident = self._begin_locked(directory, data, active, model, backend_model, risk_identity)
+            policy = plan['historical_risk']['stop_observed_responses'] if risk_identity else None
+            return (ident, policy) if capture_policy else ident
+        return self._locked(True, add)
+
+    def register_plan(self, submission):
+        """Register developer evidence only; never create a cost attestation or start a trial."""
+        def save(directory, data, active):
+            # A failed plan update must not revive an old plan after a later cost reconciliation.
+            self._mark_plan_dirty(directory)
+            if not isinstance(submission, dict) or set(submission) not in (PLAN_SUBMISSION_FIELDS, PLAN_SUBMISSION_FIELDS | {'unconfirmed_bounds'},
+                                                                            PLAN_SUBMISSION_FIELDS | {'historical_risk'}):
+                raise ValueError('invalid developer plan submission')
+            item = json.loads(json.dumps({**submission, 'kind': 'developer-v1',
+                                          'captured_at': _stamp(), 'revision': secrets.token_hex(16),
+                                          'record_ids': [record['id'] for record in data['attempts']]}))
+            _developer_plan(item)
+            now = _now()
+            if not _developer_plan_applicable(item, now):
+                raise ValueError('plan conditions or price capture unconfirmed')
+            if active is not None or any(record['status'] == 'pending' for record in data['attempts']):
+                raise ValueError('unfinished intent')
+            old = data['reconciliation']
+            if old and (old['organization'], old['project']) != (item['organization'], item['project']):
+                raise ValueError('plan scope differs from reconciliation')
+            if 'historical_risk' in item and _risk_plan_identities(item) & set(data.get('consumed_risk_plans', [])):
+                raise ValueError('historical risk plan already consumed')
+            _, observed_input, observed_calls = _observed_floor(data['attempts'])
+            if 'historical_risk' not in item and (item['input_tokens'] < observed_input or item['calls'] < observed_calls):
+                raise ValueError('plan contradicts observed usage')
+            if 'unconfirmed_bounds' in item and _unconfirmed_reserves(item, data['attempts'], data['times'], now) is None:
+                raise ValueError('unconfirmed attempt bounds do not apply')
+            data.update(version=data['version'] if data['version'] in (4, 5) else 3, developer_plan=item)
+            self._write(directory, data)
+            self._clear_plan_dirty(directory)
+        return self._locked(True, save)
+
+    def reconcile(self, submission):
+        def save(directory, data, active):
+            # This marker precedes validation and replace. A failed update cannot
+            # silently leave a previously eligible snapshot usable after restart.
+            self._mark_reconciliation_dirty(directory)
+            records = data['attempts']
+            aggregate = isinstance(submission, dict) and submission.get('kind') == 'aggregate-v1'
+            now = _now()
+            if aggregate:
+                if set(submission) != AGGREGATE_FIELDS:
+                    raise ValueError('invalid aggregate submission')
+                registered = data.get('developer_plan')
+                if registered is not None:
+                    if (registered['organization'], registered['project']) != (submission['organization'], submission['project']):
+                        raise ValueError('aggregate scope differs from developer plan')
+                    plan = (registered.copy() if not self._plan_dirty(directory) and
+                            registered['record_ids'] == [record['id'] for record in records] and
+                            _developer_plan_applicable(registered, now, submission['organization'], submission['project'])
+                            else None)
+                else:
+                    plan = _retained_plan(data['reconciliation'], submission, now)
+                item = {**submission, 'plan': plan}
+                _validate_aggregate(item, records)
+                if plan and 'historical_risk' in plan:
+                    expected = plan['historical_risk']['observation']
+                    if any((Decimal(str(expected[key])) != Decimal(str(item[key])) if key == 'amount'
+                            else expected[key] != item[key]) for key in OBSERVATION_FIELDS):
+                        raise ValueError('risk observation differs from reconciliation')
+            else:
+                item = _validate_reconciliation(submission, records)
+            if active is not None or any(r['status'] == 'pending' for r in records):
+                raise ValueError('unfinished intent')
+            covered = _included_ids(item)
+            risk_plan = aggregate and plan and 'historical_risk' in plan
+            if {r['id'] for r in records} != covered and not (risk_plan and covered <= {r['id'] for r in records}):
+                raise ValueError('attempt boundary changed')
+            start, end, observed = (_utc(item[k]) for k in ('period_start', 'period_end', 'observed_at'))
+            if (start > _utc(HISTORY_EARLIEST) or end < _utc(HISTORY_LATEST) or
+                    observed > now or now - observed > timedelta(hours=24)):
+                raise ValueError('period or capture inadequate')
+            observed_live, observed_input, observed_calls = _observed_floor(
+                [r for r in records if r['id'] in covered] if risk_plan else records)
+            if (Decimal(str(item['amount'])) < observed_live or
+                    (not aggregate and (item['input_tokens'] < observed_input or item['calls'] < observed_calls))):
+                raise ValueError('amount or plan contradicts observed usage')
+            if aggregate:
+                if not _aggregate_attempts_ok([r for r in records if r['id'] in covered], data['times'], start, end, observed_before=observed, allow_unconfirmed=True):
+                    raise ValueError('aggregate attempts not established')
+                if risk_plan and not _aggregate_attempts_ok(records, data['times'], start, now, allow_unconfirmed=True):
+                    raise ValueError('risk attempt observations inconsistent')
+            else:
+                for record in records:
+                    result = record['result']
+                    if (result['finalization'] not in ('closed', 'not-started') or
+                            (result['finalization'] == 'not-started' and result['connection_attempts'] != 0)):
+                        raise ValueError('attempt termination unconfirmed')
+                    times = data['times'].get(record['id'])
+                    if times and (_utc(times['started']) < start or _utc(times['finished']) > end):
+                        raise ValueError('attempt outside period')
+                    if times:
+                        ref = next(ref for ref in item['records'] if ref['id'] == record['id'])
+                        when = _utc(ref['when'])
+                        if not _utc(times['started']) <= when <= end:
+                            raise ValueError('attempt reference outside recorded boundary')
+            old = data['reconciliation']
+            if old and (item['organization'] != old['organization'] or item['project'] != old['project'] or
+                        start > _utc(old['period_start']) or end < _utc(old['period_end']) or
+                        observed < _utc(old['observed_at']) or Decimal(str(item['amount'])) < Decimal(str(old['amount']))):
+                raise ValueError('scope or cumulative amount regressed')
+            # Copy through JSON: the caller cannot mutate the durable evidence after validation.
+            if data['version'] not in (4, 5):
+                data.update(version=4, developer_plan=data.get('developer_plan'), reconciliation_history=[])
+            if old is not None and old != item:
+                data['reconciliation_history'].append(old)
+            data['reconciliation'] = json.loads(json.dumps(item, ensure_ascii=True))
+            self._write(directory, data)
+            try:
+                os.unlink('reconciliation-pending', dir_fd=directory)
+                os.fsync(directory)
+            except OSError:
+                try:
+                    self._mark_reconciliation_dirty(directory)
+                except OSError:
+                    pass
+                raise
+        return self._locked(True, save)
+
+    def finish(self, ident, result):
+        safe = _safe_result(result)
+        def finish_record(directory, data, active):
+            records = data['attempts']
+            matches = [record for record in records if record['id'] == ident and record['status'] == 'pending']
+            if len(matches) != 1 or active != ident:
+                raise ValueError('unresolved paid trial not found')
+            matches[0].update(status='finished', result=safe)
+            if ident in data['times']:
+                data['times'][ident]['finished'] = _stamp()
+            self._write(directory, data)
+            # Keep this separate marker until the replacement AND its directory
+            # sync succeed. Even a post-rename failure remains unresolved.
+            os.unlink('active', dir_fd=directory)
+            os.fsync(directory)
+        self._locked(False, finish_record)
+
+    def snapshot(self):
+        try:
+            def view(directory, data, active):
+                result = _snapshot(data['attempts'], active, data)
+                if self._reconciliation_dirty(directory):
+                    result.update(allowed=False, reason='reconciliation_unconfirmed',
+                                  actual_total_usd=None, remaining_usd=None, shortfall_usd=None,
+                                  unreflected_reserve_usd=None, unreflected_live_usd=None,
+                                  unreflected_responses_usd=None, historical_risk=None,
+                                  historical_risk_live_usd=None, historical_risk_responses_usd=None,
+                                  stop_margin_usd=None, planned_total_usd=None, planned_headroom_usd=None)
+                if self._plan_dirty(directory):
+                    result.update(allowed=False, plan_registration={'status': 'unconfirmed'},
+                                  next_live_60s_estimate_usd=None, next_live_estimate_usd=None, next_responses_estimate_usd=None,
+                                  unreflected_reserve_usd=None, unreflected_live_usd=None,
+                                  unreflected_responses_usd=None, historical_risk=None,
+                                  historical_risk_live_usd=None, historical_risk_responses_usd=None,
+                                  stop_margin_usd=None, planned_total_usd=None, planned_headroom_usd=None)
+                    if not result['pending_attempts'] and not self._reconciliation_dirty(directory):
+                        result['reason'] = 'plan_unconfirmed'
+                return result
+            return self._locked(False, view)
+        except PriorBudgetRequired:
+            result = _snapshot([])
+            result.update(ledger_status='unavailable', attempts=None, live_usage_seconds=None,
+                          observed_live_estimate_usd=None, observed_responses=None, pending_attempts=None,
+                          attempt_observations=None, reason='prior_history_required')
+            return result
+        except (OSError, ValueError, UnicodeError, TypeError, json.JSONDecodeError, RecursionError):
+            result = _snapshot([])
+            result.update(ledger_status='unavailable', attempts=None, live_usage_seconds=None,
+                          observed_live_estimate_usd=None, observed_responses=None, pending_attempts=None,
+                          attempt_observations=None, reason='ledger_unavailable')
+            return result
+
+
+def _snapshot(records, active=None, data=None):
+    seconds = list(HISTORY)
+    live_cost = sum(Decimal(value) for value in HISTORY if value is not None) * LIVE_PER_MINUTE / 60
+    unique, duplicates, conflicts, malformed = {}, 0, 0, 0
+    pending = int(active is not None and not any(record['id'] == active and record['status'] == 'pending' for record in records))
+    observations = []
+    for record in records:
+        result = record['result']
+        if record['status'] == 'pending':
+            pending += 1
+            seconds.append(None)
+            observations.append({'status': 'pending', 'model': record['model'], 'backend': record['backend'],
+                                 'connection_attempts': None, 'finalization': 'unconfirmed', 'live_seconds': None,
+                                 'responses_received': None, 'response_records_partial': True,
+                                 'responses_completeness': 'unconfirmed', 'journal_incomplete': True})
+            continue
+        value = result['live_seconds']
+        seconds.append(value)
+        observations.append({'status': 'finished', 'model': record['model'], 'backend': record['backend'],
+                             'connection_attempts': result['connection_attempts'], 'finalization': result['finalization'],
+                             'live_seconds': value, 'responses_received': len(result['responses']),
+                             'response_records_partial': result['responses_invalid_or_missing'] or
+                             any(not _complete_usage(item) for item in result['responses']),
+                             'responses_completeness': 'unconfirmed' if record['backend'] != 'none' else 'not-configured',
+                             'journal_incomplete': active == record['id']})
+        if value is not None and record['model'] == 'gpt-live-1':
+            live_cost += Decimal(str(value)) * LIVE_PER_MINUTE / 60
+        if result['responses_invalid_or_missing']:
+            malformed += 1
+        for item in result['responses']:
+            ident = item['id_hash']
+            if ident in unique:
+                duplicates += 1
+                if unique[ident][0] != item or unique[ident][1] != record['backend']:
+                    conflicts += 1
+            else:
+                unique[ident] = (item, record['backend'])
+    partial = sum(not _complete_usage(item) for item, _ in unique.values())
+    known_input = sum(item['input_tokens'] for item, _ in unique.values() if item['input_tokens'] is not None)
+    known_output = sum(item['output_tokens'] for item, _ in unique.values() if item['output_tokens'] is not None)
+    response_cost = Decimal(0)
+    estimable = bool(unique) and not partial and not conflicts and not malformed
+    for item, model in unique.values():
+        if model != 'gpt-6-luna' or item['input_tokens'] is None or item['input_tokens'] > 272000:
+            estimable = False
+            continue
+        if _complete_usage(item):
+            uncached = item['input_tokens'] - item['cached_tokens'] - item['cache_write_tokens']
+            response_cost += (Decimal(uncached) * Decimal('.10') + Decimal(item['cached_tokens']) * Decimal('.01') +
+                              Decimal(item['cache_write_tokens']) * Decimal('.125') + Decimal(item['output_tokens']) * Decimal('.50')) / 1000000
+    view = {
+        'limit_usd': 30, 'attempts': len(HISTORY) + len(records), 'live_usage_seconds': seconds,
+        'observed_live_estimate_usd': float(live_cost), 'responses_usage': 'incomplete_or_unknown',
+        'observed_responses': {'unique': len(unique), 'duplicates': duplicates, 'conflicts': conflicts,
+                               'partial': partial, 'malformed_or_missing_runs': malformed,
+                               'input_tokens_known': known_input, 'output_tokens_known': known_output,
+                               'standard_reference_usd': float(response_cost) if estimable else None},
+        'ledger_status': 'pending' if pending else 'ready', 'pending_attempts': pending, 'attempt_observations': observations,
+        'actual_total_usd': None, 'next_live_60s_estimate_usd': None, 'next_live_estimate_usd': None, 'next_responses_estimate_usd': None,
+        'reserve_usd': float(RESERVE), **decide(None, None), 'monetary_cap_guaranteed': False,
+    }
+    data = data or _empty()
+    item = data.get('reconciliation')
+    registered = data.get('developer_plan')
+    applicable = bool(registered and registered['record_ids'] == [record['id'] for record in records] and
+                      _developer_plan_applicable(registered, _now()))
+    view['plan_registration'] = ({'status': 'registered' if applicable else 'expired_or_changed',
+                                  'organization': registered['organization'], 'project': registered['project'],
+                                  'captured_at': registered['captured_at'],
+                                  'price_observed_at': registered['price_observed_at']} if registered else None)
+    view.update(reconciliation=None, unreflected_reserve_usd=None,
+                unreflected_live_usd=None, unreflected_responses_usd=None,
+                historical_risk=None, historical_risk_live_usd=None, historical_risk_responses_usd=None,
+                stop_margin_usd=None, planned_total_usd=None, planned_headroom_usd=None,
+                reconciliation_history=[{key: old[key] for key in ('source', 'organization', 'project', 'period_start', 'period_end', 'observed_at', 'amount')}
+                                        for old in data.get('reconciliation_history', [])],
+                record_references=[{'id': record['id'], 'status': record['status'],
+                                    'finalization': record['result']['finalization'] if record['result'] else 'unconfirmed',
+                                    **data.get('times', {}).get(record['id'], {'started': None, 'finished': None})}
+                                   for record in records])
+    if item is None:
+        view['reason'] = 'unreconciled' if not pending else 'pending'
+        return view
+    aggregate = item.get('kind') == 'aggregate-v1'
+    plan = item['plan'] if aggregate else item
+    if registered is not None and (not aggregate or plan != registered or not applicable or
+                                   (registered['organization'], registered['project']) !=
+                                   (item['organization'], item['project'])):
+        plan = None
+    if plan and plan.get('kind') == 'developer-v1':
+        view['plan_conditions'] = plan['conditions'].copy()
+    summary_keys = ('source', 'organization', 'project', 'period_start', 'period_end', 'observed_at', 'amount')
+    view['reconciliation'] = {key: item[key] for key in summary_keys}
+    view['actual_total_usd'] = float(Decimal(str(item['amount'])))
+    if plan:
+        view['reconciliation'].update({key: plan[key] for key in PLAN_FIELDS if key != 'price_confirmed'})
+        effective_plan = plan
+        if 'historical_risk' in plan:
+            _, observed_input, observed_calls = _observed_floor(records)
+            effective_plan = {**plan, 'input_tokens': max(plan['input_tokens'], observed_input),
+                              'calls': max(plan['calls'], observed_calls)}
+        live, response, delayed_live, delayed_responses = _delayed_components(effective_plan)
+        live_seconds = plan.get('conditions', {}).get('usage', CONVERSATION_USAGE_SECONDS)
+        view.update(next_live_estimate_usd=float(live), next_live_60s_estimate_usd=float(live) if live_seconds == 60 else None,
+                    next_responses_estimate_usd=float(response),
+                    unreflected_reserve_usd=None)
+    if pending:
+        view['reason'] = 'pending'
+        return view
+    covered = _included_ids(item)
+    risk_plan = aggregate and plan and 'historical_risk' in plan
+    if {r['id'] for r in records} != covered and not (risk_plan and covered <= {r['id'] for r in records}):
+        # A newer attempt may have unreported or incomplete usage. A projection
+        # made before it started cannot establish that its charge is included.
+        view.update(reason='unreflected_unknown', unreflected_reserve_usd=None)
+        return view
+    start, end, observed = (_utc(item[k]) for k in ('period_start', 'period_end', 'observed_at'))
+    if (start > _utc(HISTORY_EARLIEST) or end < _utc(HISTORY_LATEST) or observed > _now()):
+        view['reason'] = 'period_inadequate'
+        return view
+    if aggregate:
+        if not _aggregate_attempts_ok([r for r in records if r['id'] in covered], data.get('times', {}), start, end, observed_before=observed, allow_unconfirmed=True):
+            view['reason'] = 'termination_unconfirmed'
+            return view
+        if risk_plan and not _aggregate_attempts_ok(records, data.get('times', {}), start, _now(), allow_unconfirmed=True):
+            view['reason'] = 'termination_unconfirmed'
+            return view
+    else:
+        for record in records:
+            result, times = record['result'], data.get('times', {}).get(record['id'])
+            if (result['finalization'] not in ('closed', 'not-started') or
+                    (result['finalization'] == 'not-started' and result['connection_attempts'] != 0)):
+                view['reason'] = 'termination_unconfirmed'
+                return view
+            if times:
+                ref = next(ref for ref in item['records'] if ref['id'] == record['id'])
+                if not (start <= _utc(times['started']) <= _utc(ref['when']) <= end and
+                        _utc(times['finished']) <= end):
+                    view['reason'] = 'period_inadequate'
+                    return view
+    if _now() - observed > timedelta(hours=24):
+        view['reason'] = 'stale'
+        return view
+    actual = Decimal(str(item['amount']))
+    observed_live, observed_input, observed_calls = _observed_floor(
+        [r for r in records if r['id'] in covered] if risk_plan else records)
+    if actual < observed_live:
+        view['reason'] = 'observed_conflict'
+        return view
+    if plan is None or (aggregate and (_now() - _utc(plan['captured_at']) > timedelta(hours=24) or
+                         ('historical_risk' not in plan and
+                          (plan['input_tokens'] < observed_input or plan['calls'] < observed_calls)))):
+        view.update(reason='plan_unconfirmed', actual_total_usd=float(actual),
+                    next_responses_estimate_usd=None, unreflected_reserve_usd=None)
+        return view
+    if 'historical_risk' not in plan and (plan['input_tokens'] < observed_input or plan['calls'] < observed_calls):
+        view['reason'] = 'observed_conflict'
+        return view
+    if 'historical_risk' in plan:
+        expected = plan['historical_risk']['observation']
+        if (not aggregate or any((Decimal(str(expected[key])) != Decimal(str(item[key])) if key == 'amount'
+                                  else expected[key] != item[key]) for key in OBSERVATION_FIELDS) or
+                _risk_plan_identities(plan) & set(data.get('consumed_risk_plans', []))):
+            view['reason'] = 'plan_unconfirmed'
+            return view
+        extra_live, extra_responses, effective = _historical_risk(plan, records)
+        exposure = extra_live, extra_responses
+        view.update(historical_risk={'classification': 'assumption_not_bound',
+                                     'source_ref': plan['historical_risk']['source_ref'],
+                                     'source_sha256': plan['historical_risk']['source_sha256'],
+                                     'basis': plan['historical_risk']['basis'],
+                                     'assumed': {key: plan['historical_risk'][key] for key in
+                                                 ('live_seconds', 'response_calls', 'response_input_tokens', 'response_output_tokens', 'stop_observed_responses')},
+                                     'effective': effective,
+                                     'next_input_tokens': effective_plan['input_tokens'], 'next_calls': effective_plan['calls']},
+                    historical_risk_live_usd=float(extra_live), historical_risk_responses_usd=float(extra_responses),
+                    stop_margin_usd=float(delayed_live + delayed_responses))
+    else:
+        exposure = _unconfirmed_reserves(plan, records, data.get('times', {}), _now())
+    if exposure is None:
+        view.update(reason='termination_unconfirmed', unreflected_reserve_usd=None)
+        return view
+    extra_live, extra_responses = exposure
+    reserved_live, reserved_responses = delayed_live + extra_live, delayed_responses + extra_responses
+    view.update(unreflected_live_usd=float(reserved_live), unreflected_responses_usd=float(reserved_responses),
+                 unreflected_reserve_usd=float(reserved_live + reserved_responses),
+                 unconfirmed_bounds=plan.get('unconfirmed_bounds', []),
+                 **decide(actual + reserved_live + reserved_responses, live + response))
+    if 'historical_risk' in plan:
+        total = actual + reserved_live + reserved_responses + live + response + RESERVE
+        view.update(planned_total_usd=float(total), planned_headroom_usd=float(LIMIT - total))
+    return view
+
+
+def snapshot():
+    return BudgetLedger().snapshot()
