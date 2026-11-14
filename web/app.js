@@ -752,7 +752,7 @@ function dotsRender() {
     "対象を識別できない場合は停止し、準備を解除してください。音声が届くことや聴取できたことは別の確認です。";
 }
 const sipInputs = ["sip-registrar", "sip-registrar-port", "sip-user", "sip-password", "sip-client-host", "sip-bind", "sip-media", "sip-identify", "sip-expiration", "sip-client-user", "sip-client-port", "sip-port", "sip-rtp-port", "sip-consent"];
-const setupInputs = ["api-key", "api-model", "api-voice", "api-backend", "api-backend-model", "api-elapsed", "api-usage", "api-spec", "api-live-consent", "api-backend-consent", "api-source", "api-external-consent", ...sipInputs];
+const setupInputs = ["api-key", "api-model", "api-voice", "api-backend", "api-backend-model", "api-elapsed", "api-usage", "api-spec", "api-live-consent", "api-backend-consent", "api-private-proxy", "api-source", "api-external-consent", ...sipInputs];
 function missingSetup() {
   const missing = [];
   if (!$("api-key").value.trim() && !($("api-use-saved").checked && setupKeyState === "saved")) missing.push("利用キー");
@@ -760,6 +760,7 @@ function missingSetup() {
   if (!$("api-voice").value.trim()) missing.push("音声");
   if (!$("api-backend").value) missing.push("受付backendの選択");
   if ($("api-backend").value === "responses" && !$("api-backend-model").value.trim()) missing.push("Responsesモデル");
+  if ($("api-private-proxy").checked && ($("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna")) missing.push("私的指示用のgpt-6-luna");
   for (const id of ["api-elapsed", "api-usage"]) {
     const value = Number($(id).value);
     if (!Number.isFinite(value) || value <= 0 || value > 420) missing.push(id === "api-elapsed" ? "停止までの経過時間（420秒以内）" : "usage停止時間（420秒以内）");
@@ -804,6 +805,7 @@ function setupRender(status, ok = true) {
   const responses = $("api-backend").value === "responses";
   $("api-backend-model").disabled = !editable || !responses;
   $("api-backend-consent").disabled = !editable || !responses;
+  $("api-private-proxy").disabled = !editable || !responses;
   $("api-external-consent").disabled = !editable || !["external-pcm", "browser-pcm"].includes($("api-source").value);
   const pjsip = $("api-source").value === "pjsip", pjsipPrepared = setupPhase === "prepared" && !!setupPjsipBinding;
   $("sip-fields").hidden = !pjsip && !pjsipPrepared;
@@ -877,7 +879,7 @@ function setupSend(action, settings, fields = {}) {
   return true;
 }
 $("api-mode").onchange = () => { $("api-fields").hidden = $("api-mode").value !== "live"; $("api-key").value = ""; $("sip-password").value = ""; setupRender({phase: setupPhase}); };
-$("api-backend").onchange = () => { if ($("api-backend").value !== "responses") { $("api-backend-model").value = ""; $("api-backend-consent").checked = false; } setupRender({phase: setupPhase}); };
+$("api-backend").onchange = () => { if ($("api-backend").value !== "responses") { $("api-backend-model").value = ""; $("api-backend-consent").checked = false; $("api-private-proxy").checked = false; } setupRender({phase: setupPhase}); };
 $("api-source").onchange = () => { if (!["external-pcm", "browser-pcm"].includes($("api-source").value)) $("api-external-consent").checked = false; if ($("api-source").value !== "pjsip") { $("sip-password").value = ""; $("sip-consent").checked = false; } setupRender({phase: setupPhase}); };
 for (const id of [...setupInputs, "api-use-saved"]) $(id).addEventListener("input", () => setupRender({phase: setupPhase}));
 for (const id of budgetInputs) $(id).addEventListener("input", () => { budgetDirty = true; setupRender({phase: setupPhase}); });
@@ -907,7 +909,7 @@ $("api-check").onclick = () => {
     backend: $("api-backend").value, backend_model: $("api-backend-model").value.trim(), source: $("api-source").value,
     elapsed: Number($("api-elapsed").value), usage: Number($("api-usage").value),
     spec_reviewed: $("api-spec").checked, live_consent: $("api-live-consent").checked, backend_consent: $("api-backend-consent").checked,
-    use_saved_key: $("api-use-saved").checked};
+    private_proxy: $("api-private-proxy").checked, use_saved_key: $("api-use-saved").checked};
   if (settings.source === "external-pcm") { settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = true; }
   if (settings.source === "browser-pcm") { settings.source = "external-pcm"; settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = false; settings.browser_audio = true; }
   if (settings.source === "pjsip") {

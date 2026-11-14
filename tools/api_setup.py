@@ -77,6 +77,7 @@ class TrialSetup:
         self.current = None
         self.result = None
         self.stop_event = None
+        self.private_budget = None
         self.thread = None
         self.mock_actions = 0
         self.active_test_backend = None
@@ -110,6 +111,10 @@ class TrialSetup:
                         'gpt-live-1', 'harema', 'gpt-6-luna', api_budget.CONVERSATION_SECONDS, api_budget.CONVERSATION_USAGE_SECONDS):
                     budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 conditions = budget.get('plan_conditions')
+                if getattr(args, 'incoming_private_proxy', False) and not conditions:
+                    budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
+                if conditions and bool(set(conditions) & set(api_budget.PRIVATE_RESPONSE_CONDITIONS)) != getattr(args, 'incoming_private_proxy', False):
+                    budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 if (args.incoming_technology == 'PJSIP' or getattr(args, 'incoming_browser_audio', False)) and not conditions:
                     budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 if conditions and (args.media, args.incoming_caller_source, args.incoming_managed_audio, args.incoming_wait) != (
@@ -128,6 +133,7 @@ class TrialSetup:
                      "managed_audio": bool(self.prepared and self.prepared[0].incoming_managed_audio),
                      "pjsip_plan_binding": (getattr(self.prepared[0], 'incoming_sip_profile_binding', None)
                                              if self.prepared else None),
+                     "private_proxy_selected": bool(self.prepared and getattr(self.prepared[0], 'incoming_private_proxy', False)),
                     "live_audio_capture": bool(self.prepared and getattr(self.prepared[0], "incoming_live_capture_directory", None)),
                     "reception_audit": bool(self.prepared and getattr(self.prepared[0], "incoming_reception_audit", False)),
                     "external_audio": audio}
@@ -262,7 +268,7 @@ class TrialSetup:
         expected = {"key", "model", "voice", "backend", "backend_model", "elapsed", "usage",
                     "live_consent", "backend_consent", "spec_reviewed"}
         if (not isinstance(data, dict) or not expected <= set(data) or
-                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent"}):
+                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy"}):
             raise ValueError("invalid settings")
         # The new permission field is not a formerly accepted legacy setting.
         if "external_audio_consent" in data and data.get("source") != "external-pcm":
@@ -319,6 +325,9 @@ class TrialSetup:
                 raise ValueError("invalid model or voice")
         backend = data["backend"]
         backend_model = data["backend_model"]
+        private_proxy = data.pop('private_proxy', False)
+        if type(private_proxy) is not bool or (private_proxy and (backend != 'responses' or backend_model != 'gpt-6-luna')):
+            raise ValueError('invalid private Responses selection')
         if backend not in ("client", "responses") or not isinstance(backend_model, str):
             raise ValueError("invalid backend")
         if backend == "responses":
@@ -360,6 +369,7 @@ class TrialSetup:
         args.incoming_live_capture_directory = capture
         args.incoming_fixed_test_greeting = fixed_test_greeting
         args.incoming_reception_audit = reception_audit
+        args.incoming_private_proxy = private_proxy
         live_trial.validate(args)
         with self.lock:
             if self.phase != "idle":
@@ -407,6 +417,7 @@ class TrialSetup:
                                                                   incoming_sip_profile=getattr(args, 'incoming_sip_profile_binding', args.incoming_sip_profile),
                                                                   allow_backend_charges=args.allow_backend_charges,
                                                                   browser_audio=getattr(args, 'incoming_browser_audio', False),
+                                                                  private_proxy=args.incoming_private_proxy,
                                                                   capture_policy=True)
                     except (OSError, ValueError, UnicodeError, TypeError):
                         raise ValueError("paid trial budget is unresolved") from None
@@ -414,10 +425,12 @@ class TrialSetup:
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.stop_event = threading.Event()
+                self.private_budget = (api_budget.PrivateResponsesBudget(self.budget_ledger, budget_run_id, self.stop_event)
+                                       if budget_run_id is not None and args.incoming_private_proxy else None)
                 self.phase = "starting"
                 try:
                     self.thread = threading.Thread(target=self._run, args=(args, key_input, connector, budget_run_id,
-                                                                          response_stop_limit), daemon=True)
+                                                                          response_stop_limit, self.private_budget), daemon=True)
                     self.thread.start()
                 except BaseException as error:
                     key_input.clear()
@@ -442,7 +455,7 @@ class TrialSetup:
             finally:
                 self.mock.action_lock.release()
 
-    def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None):
+    def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None):
         managed = getattr(args, "incoming_managed_audio", False) is True
         retain_audit = getattr(args, "incoming_reception_audit", False) is True
         reception_audit = None
@@ -469,7 +482,9 @@ class TrialSetup:
                 reception_diagnostics = copy.deepcopy(rows) if isinstance(rows, list) else None
             if response_stop_limit is not None and stage == "poll" and not stopping:
                 try:
-                    response_stop_requested = observed_responses_reached(console.status(), response_stop_limit)
+                    private_count = private_budget.count() if private_budget is not None else 0
+                    remaining = response_stop_limit - private_count
+                    response_stop_requested = remaining <= 0 or observed_responses_reached(console.status(), remaining)
                 except Exception:
                     response_observation_failed = True
                 if response_stop_requested or response_observation_failed:
@@ -501,8 +516,11 @@ class TrialSetup:
                 self.observer(stage, console)
         result = None
         try:
-            result = live_trial.run(args, connector=connector, stdin=key_input,
-                                    stop_event=self.stop_event, observer=observe, history_store=self.history_store)
+            options = {'connector': connector, 'stdin': key_input, 'stop_event': self.stop_event,
+                       'observer': observe, 'history_store': self.history_store}
+            if private_budget is not None:
+                options['private_budget'] = private_budget
+            result = live_trial.run(args, **options)
             # No exception text, transcripts, backend data or input settings.
             reason = result.get("reason")
             if managed_audio_failed and reason == 'interrupted':
@@ -544,6 +562,12 @@ class TrialSetup:
             visible = {"reason": "error", "finalization": "unconfirmed",
                        "startup_diagnostic": clean_startup_diagnostic({"failure": "unknown"})}
         finally:
+            if private_budget is not None:
+                self.stop_event.set()
+                try:
+                    private_budget.seal()
+                except Exception:
+                    pass  # finish atomically seals too; failures retain the pending intent.
             key_input.clear()
             if hasattr(args, 'incoming_sip_profile_binding'):
                 args.incoming_sip_profile = None
@@ -581,7 +605,7 @@ class TrialSetup:
             self.phase = "finished"
 
     def cancel(self, owner):
-        caller = peer = None
+        caller = peer = private_budget = None
         with self.lock:
             if self.phase == "prepared" and self.owner == owner:
                 self._clear_prepared()
@@ -592,6 +616,7 @@ class TrialSetup:
             elif self.phase in {"starting", "running", "stopping"}:
                 self.phase = "stopping"
                 self.stop_event.set()
+                private_budget = self.private_budget
                 if self.current is not None:
                     self.current.cancel.set()
                     caller = getattr(self.current, "local_caller", None)
@@ -606,6 +631,11 @@ class TrialSetup:
         # lock while acquiring their media locks. A startup without either
         # object is still cancelled by the event and the console cancel flag.
         errors = []
+        if private_budget is not None:
+            try:
+                private_budget.seal()
+            except Exception:
+                errors.append('private accounting')
         for obj, method in ((caller, "gate_external"), (peer, "gate")):
             if obj is not None:
                 try:
@@ -645,6 +675,7 @@ class TrialSetup:
             if self.phase != "finished" or (self.thread and self.thread.is_alive()):
                 raise ValueError("trial is not finished")
             self.current, self.result, self.thread, self.stop_event = None, None, None, None
+            self.private_budget = None
             self.active_test_backend = None
             self.phase = "idle"
 

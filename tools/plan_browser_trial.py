@@ -46,11 +46,11 @@ def _capture_observation(plan, budget):
     plan['historical_risk']['observation'] = current
 
 
-def submit(port, plan):
+def submit(port, plan, *, private_proxy=False):
     if not isinstance(plan, dict) or 'conditions' in plan:
         raise ValueError('developer plan must omit conditions')
     captured = copy.deepcopy(plan)
-    captured['conditions'] = api_budget.developer_plan_conditions('browser')
+    captured['conditions'] = api_budget.developer_plan_conditions('browser', private_proxy=private_proxy)
     origin = f'http://127.0.0.1:{port}'
     with connect(f'ws://127.0.0.1:{port}/setup', origin=origin, proxy=None, open_timeout=3, close_timeout=1) as ws:
         ready = json.loads(ws.recv(timeout=5))
@@ -67,6 +67,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--plan', type=Path, required=True, help='developer-reviewed private JSON, without conditions or secrets')
+    parser.add_argument('--private-proxy', action='store_true', help='include the additional bounded private Responses assumption')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('invalid port')
@@ -75,7 +76,7 @@ def main():
             raise ValueError('plan too large')
         with args.plan.open(encoding='utf-8') as source:
             plan = json.load(source)
-        submit(args.port, plan)
+        submit(args.port, plan, private_proxy=args.private_proxy)
     except Exception:
         print('Plan not registered. Save a current provider observation in the UI; verify reviewed assumptions, scope, prices and server state.')
         raise SystemExit(1) from None

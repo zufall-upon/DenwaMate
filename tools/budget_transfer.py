@@ -31,7 +31,7 @@ CONDITION_FIELDS = ('model', 'voice', 'backend', 'backend_model', 'media', 'sour
                     'managed_audio', 'incoming_technology', 'incoming_wait', 'elapsed', 'usage',
                     'output_tokens', 'retry', 'live_usd_per_minute', 'input_usd_per_million',
                     'output_usd_per_million', 'input_multiplier', 'output_multiplier', 'live_multiplier',
-                    'runtime_sha256')
+                    'runtime_sha256', *api_budget.PRIVATE_RESPONSE_CONDITIONS)
 
 
 def _digest(value):
@@ -91,11 +91,13 @@ def build_transfer(ledger):
         history = data.get('reconciliation_history', [])
         observations = [*history, data['reconciliation']]
         converted = [_observation(item) for item in observations]
-        portable = {'version': 5, 'attempts': copy.deepcopy(data['attempts']),
+        portable = {'version': 6 if data['version'] == 6 else 5, 'attempts': copy.deepcopy(data['attempts']),
                     'times': copy.deepcopy(data.get('times', {})),
                     'reconciliation': converted[-1], 'developer_plan': None,
                     'reconciliation_history': converted[:-1],
                     'consumed_risk_plans': copy.deepcopy(data.get('consumed_risk_plans', []))}
+        if data['version'] == 6:
+            portable['private_journals'] = copy.deepcopy(data['private_journals'])
         api_budget._validate(portable)
         metadata = [{'coverage_evidence_sha256': _digest(item['coverage_evidence']),
                      'plan': _plan_summary(item.get('plan'))} for item in observations]
@@ -110,7 +112,7 @@ def _validate_transfer(item):
         raise ValueError('invalid transfer format')
     data = item['ledger']
     api_budget._validate(data)
-    if (data['version'] != 5 or data['developer_plan'] is not None or data['reconciliation'] is None or
+    if (data['version'] not in (5, 6) or data['developer_plan'] is not None or data['reconciliation'] is None or
             any(record['status'] != 'finished' for record in data['attempts'])):
         raise ValueError('invalid transfer state')
     observations = [*data['reconciliation_history'], data['reconciliation']]

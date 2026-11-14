@@ -22,7 +22,7 @@ from typing import Protocol
 from urllib.parse import urlsplit
 import uuid
 from websockets.exceptions import ConnectionClosed, InvalidStatus
-from api_budget import OUTPUT_TOKENS
+from api_budget import OUTPUT_TOKENS, PRIVATE_RESPONSE_INPUT_BYTES
 import media_diagnostics as md
 
 RECEPTION_INSTRUCTIONS = ("固定挨拶はアプリが再生するため繰り返さない。氏名・用件・折り返し先について、"
@@ -164,9 +164,8 @@ class PrivateResponsesUsage:
 class PrivateResponsesTransport:
     """Single-attempt Responses transport; an external budget lease is mandatory.
 
-    This is not an admission or a capability switch. The paid runner must
-    first provide a ledger-backed lease and include this call in its final
-    usage record; until then the incoming console leaves this route disabled.
+    This is not an admission or a capability switch. The paid runner provides
+    a ledger-backed lease before a request can construct an HTTPS connection.
     No prompt, provider error body, credential or exception text is logged.
     """
     MAX_RESPONSE_BYTES = 262144
@@ -191,11 +190,14 @@ class PrivateResponsesTransport:
             payload = json.dumps(request, ensure_ascii=False, allow_nan=False).encode('utf-8')
         except (TypeError, ValueError, UnicodeError):
             raise ValueError('invalid private Responses request') from None
-        if len(payload) > 65536:
+        if len(payload) > PRIVATE_RESPONSE_INPUT_BYTES:
             raise ValueError('private Responses request too large')
         # Reserve before constructing a connection. A timed-out or cancelled
         # call may still be billable, so never return its lease as unused.
-        lease = self._reserve()
+        try:
+            lease = self._reserve()
+        except Exception:
+            raise ValueError('private Responses admission unavailable') from None
         connection, result, usage = None, None, None
         try:
             connection = http.client.HTTPSConnection('api.openai.com', timeout=self._timeout)

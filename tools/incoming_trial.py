@@ -155,7 +155,7 @@ class IncomingConsole(app.Console):
                  model="gpt-live-1", voice="marin", sip_profile=None, backend_model=None,
                   human_factory=None, connector_kind=None, local_caller=False, caller_source="phone-free",
                   fixed_test_greeting=False, history_store=None, conversation_seconds=None,
-                  reception_audit=False):
+                  reception_audit=False, private_proxy_admitted=False):
         if technology not in INCOMING_CONTEXTS or not math.isfinite(wait_seconds) or wait_seconds <= 0:
             raise ValueError("explicit supported technology and finite wait required")
         self.technology, self.wait_seconds, self.adapter_factory = technology, wait_seconds, adapter_factory
@@ -181,9 +181,10 @@ class IncomingConsole(app.Console):
         self.live_mode = adapter_factory is not None
         self.live_greeting = self.live_mode and not fixed_test_greeting
         self.connector_kind = connector_kind or ("authorized-live-request" if self.live_mode else "mock-websocket")
-        # A real separate Responses call still needs an admitted cost plan and
-        # safe output recovery. Admit only the captured local test connector.
-        self._private_proxy_enabled = bool(adapter_factory is not None and self.connector_kind == "injected-test" and backend_model is not None)
+        # The production capability exists only after a matching plan and
+        # durable paid intent. Local injected adapters keep their own fixture.
+        self._private_proxy_enabled = bool(adapter_factory is not None and backend_model is not None and
+                                           (private_proxy_admitted or self.connector_kind == "injected-test"))
         # The fixture's label isn't a real Responses model or billing consent.
         self.backend_model = backend_model if adapter_factory else "local-mock-backend"
         self.reception_identity = None
@@ -1786,7 +1787,7 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
         media_deadline=None, max_usage_seconds=None, backend_model=None, human_factory=None,
         browser_server_factory=None, connector_kind=None, local_caller=False, startup_diagnostic=None,
         caller_source="phone-free", fixed_test_greeting=False, history_store=None,
-        conversation_seconds=None, on_connected=None, reception_audit=False):
+        conversation_seconds=None, on_connected=None, reception_audit=False, private_proxy_admitted=False):
     if not all(math.isfinite(x) and x > 0 for x in (args.wait_seconds, args.max_elapsed)):
         raise ValueError("finite positive bounds required")
     if not args.accept:
@@ -1823,7 +1824,7 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                                   human_factory=human_factory, connector_kind=connector_kind, local_caller=local_caller,
                                   caller_source=caller_source, fixed_test_greeting=fixed_test_greeting,
                                   history_store=history_store, conversation_seconds=conversation_seconds,
-                                  reception_audit=reception_audit)
+                                  reception_audit=reception_audit, private_proxy_admitted=private_proxy_admitted)
         try:
             host = browser_server_factory or app.run_incoming_server
             browser_server = host(console, browser_port) if browser_port is not None else None
@@ -1968,7 +1969,7 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
     return result
 
 
-def run_authorized(args, key, connector, *, observer=None, stop_event=None, connector_kind="authorized-live-request", history_store=None):
+def run_authorized(args, key, connector, *, observer=None, stop_event=None, connector_kind="authorized-live-request", history_store=None, private_budget=None):
     """Only called after live_trial validates all explicit Live conditions.
 
     The standalone receiver CLI remains mock-only. Injected local tests use the
@@ -2009,8 +2010,14 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         attempts += 1
         diagnostic.mark("connect_attempt")
         try:
-            adapter = connector(api_key=box.pop(), allow_network=True,
+            api_key = box.pop()
+            adapter = connector(api_key=api_key, allow_network=True,
                                 open_timeout=min(5, max(0.001, media_deadline - time.monotonic())))
+            adapters.append(adapter)
+            if private_budget is not None:
+                adapter.private_response_create = voice_ai.PrivateResponsesTransport(
+                    api_key, reserve=private_budget.reserve, settle=private_budget.settle)
+            del api_key
         except Exception as error:
             try:
                 safe = clean_startup_diagnostic(getattr(error, "startup_diagnostic", None))
@@ -2027,7 +2034,6 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         else:
             adapter.startup_diagnostic = diagnostic
         diagnostic.mark("ws_established")
-        adapters.append(adapter)
         if stop_event.is_set() or time.monotonic() >= media_deadline:
             abort()
             raise RuntimeError("incoming Live connection completed after stop")
@@ -2062,7 +2068,8 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                          fixed_test_greeting=getattr(args, "incoming_fixed_test_greeting", False), history_store=history_store,
                          conversation_seconds=args.max_elapsed if conversation_timed else None,
                           on_connected=connected if conversation_timed else None,
-                          reception_audit=getattr(args, "incoming_reception_audit", False) is True)
+                          reception_audit=getattr(args, "incoming_reception_audit", False) is True,
+                          private_proxy_admitted=private_budget is not None)
     except KeyboardInterrupt:
         result["reason"] = "interrupted"
     except Exception:

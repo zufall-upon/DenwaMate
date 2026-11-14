@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import secrets
 import stat
+import threading
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -25,6 +26,15 @@ TOKEN_FIELDS = ('input_tokens', 'output_tokens', 'total_tokens', 'cached_tokens'
 HISTORY_EARLIEST = '2026-11-10T00:00:00Z'  # Earlier than all five recorded local trials.
 HISTORY_LATEST = '2026-11-11T16:39:38Z'    # After the five, not a provider billing cutoff.
 OUTPUT_TOKENS = 1024
+# The request size is enforced locally. The token figure is a conservative
+# planning assumption, not a provider-enforced input-token or dollar cap.
+PRIVATE_RESPONSE_CALLS = 4
+PRIVATE_RESPONSE_INPUT_BYTES = 65536
+PRIVATE_RESPONSE_INPUT_TOKENS = 65536
+PRIVATE_RESPONSE_CONDITIONS = {'private_response_calls': PRIVATE_RESPONSE_CALLS,
+                               'private_response_input_bytes': PRIVATE_RESPONSE_INPUT_BYTES,
+                               'private_response_input_tokens': PRIVATE_RESPONSE_INPUT_TOKENS,
+                               'private_response_output_tokens': OUTPUT_TOKENS}
 CONVERSATION_SECONDS = 300
 CONVERSATION_USAGE_SECONDS = 420
 STARTUP_GRACE_SECONDS = 60
@@ -68,7 +78,7 @@ def _runtime_fingerprint():
 _LOADED_FINGERPRINT = _runtime_fingerprint()
 
 
-def developer_plan_conditions(scenario='dots', sip_binding=None):
+def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_proxy=False):
     """Public conditions for one captured natural-conversation trial."""
     conditions = {'model': 'gpt-live-1', 'voice': 'harema', 'backend': 'responses',
             'backend_model': 'gpt-6-luna', 'media': 'incoming', 'source': 'external-pcm',
@@ -79,6 +89,10 @@ def developer_plan_conditions(scenario='dots', sip_binding=None):
             'live_usd_per_minute': str(LIVE_PER_MINUTE), 'input_usd_per_million': '0.125',
             'output_usd_per_million': '0.5', 'input_multiplier': '4.4', 'output_multiplier': '3.3',
             'live_multiplier': '1.1', 'runtime_sha256': _LOADED_FINGERPRINT}
+    if type(private_proxy) is not bool:
+        raise ValueError('invalid private Responses mode')
+    if private_proxy:
+        conditions.update(PRIVATE_RESPONSE_CONDITIONS)
     if scenario == 'pjsip':
         if not isinstance(sip_binding, str) or not re.fullmatch(r'[0-9a-f]{32}', sip_binding):
             raise ValueError('captured PJSIP binding required')
@@ -93,11 +107,12 @@ def developer_plan_conditions(scenario='dots', sip_binding=None):
 
 
 def _expected_plan_conditions(conditions):
+    private = isinstance(conditions, dict) and bool(set(conditions) & set(PRIVATE_RESPONSE_CONDITIONS))
     if isinstance(conditions, dict) and conditions.get('source') == 'pjsip':
-        return developer_plan_conditions('pjsip', conditions.get('incoming_sip_profile'))
+        return developer_plan_conditions('pjsip', conditions.get('incoming_sip_profile'), private_proxy=private)
     if isinstance(conditions, dict) and conditions.get('source') == 'external-pcm' and conditions.get('managed_audio') is False:
-        return developer_plan_conditions('browser')
-    return developer_plan_conditions()
+        return developer_plan_conditions('browser', private_proxy=private)
+    return developer_plan_conditions(private_proxy=private)
 
 
 def _now():
@@ -256,6 +271,10 @@ def _risk_plan_identity(plan):
     """The same economic assumptions cannot be reused by relabelling evidence."""
     risk = plan['historical_risk']
     conditions = {key: value for key, value in plan['conditions'].items() if key != 'runtime_sha256'}
+    # Adding a private-call budget must not make a consumed historical-risk
+    # assumption reusable under a new label.
+    for key in PRIVATE_RESPONSE_CONDITIONS:
+        conditions.pop(key, None)
     if conditions['source'] == 'pjsip':
         # A new captured profile identity is not a new economic risk assumption.
         conditions['incoming_sip_profile'] = 'captured-pjsip-profile'
@@ -440,14 +459,16 @@ def _usage_within_bounds(item, max_input, max_output):
             (item['total_tokens'] is None or item['total_tokens'] <= upper_input + upper_output))
 
 
-def _unconfirmed_reserves(plan, records, times, now):
+def _unconfirmed_reserves(plan, records, times, now, private_journals=None):
     """Charge the whole independently bounded exposure, even if already reflected.
 
     Evidence is developer attestation, not provider verification. A requested
     stop time or the generic margin by itself is not a bound on an unclosed
     remote session. Every such attempt needs its own two source-backed bounds.
     """
-    unknown = [r for r in records if r['result']['finalization'] == 'unconfirmed']
+    private_journals = private_journals or {}
+    unknown = [r for r in records if r['result']['finalization'] == 'unconfirmed' or
+               _private_uncertain(private_journals.get(r['id']), r['result']['responses'])]
     if not unknown:
         return (Decimal(0), Decimal(0)) if not plan or not plan.get('unconfirmed_bounds') else None
     if not plan or plan.get('kind') != 'developer-v1':
@@ -464,7 +485,7 @@ def _unconfirmed_reserves(plan, records, times, now):
                 record['model'] != bound['conditions']['model'] or record['backend'] != bound['conditions']['backend_model'] or
                 result['connection_attempts'] != 1 or
                 (result['live_seconds'] is not None and Decimal(str(result['live_seconds'])) > Decimal(str(bound['live_max_seconds']))) or
-                len({r['id_hash'] for r in result['responses']}) > bound['responses_max_calls'] or
+                len(result['responses']) + _private_missing(private_journals.get(record['id'])) > bound['responses_max_calls'] or
                 any(not _usage_within_bounds(r, bound['responses_max_input_tokens'], bound['responses_max_output_tokens'])
                     for r in result['responses'])):
             return None
@@ -474,7 +495,7 @@ def _unconfirmed_reserves(plan, records, times, now):
     return live, responses
 
 
-def _historical_risk(plan, records):
+def _historical_risk(plan, records, private_journals=None):
     """Stress reserve, not an upper bound, for all prior potentially unreflected usage."""
     risk = plan['historical_risk']
     known_seconds = sum(Decimal(value) for value in HISTORY if value is not None)
@@ -485,7 +506,11 @@ def _historical_risk(plan, records):
             known_seconds += Decimal(str(result['live_seconds']))
         for response in result['responses']:
             responses[response['id_hash']] = response
-    count = max(risk['response_calls'], len(responses))
+    # Unknown private attempts are calls, not zero responses. Distinct observed
+    # ids and absent receipts are kept separate, without inventing provider ids.
+    observed_attempts = sum(len(r['result']['responses']) + _private_missing((private_journals or {}).get(r['id']))
+                            for r in records if r['result'] is not None)
+    count = max(risk['response_calls'], len(responses), observed_attempts)
     max_input, max_output = risk['response_input_tokens'], risk['response_output_tokens']
     for response in responses.values():
         input_floor, output_floor = _token_floors(response)
@@ -505,11 +530,16 @@ def _projection(item):
     # Counts are explicit assumptions, not a server-enforced delegation cap.
     input_rate, output_rate = Decimal('.125') * 2 * 2 * Decimal('1.1'), Decimal('.5') * Decimal('1.5') * 2 * Decimal('1.1')
     per_call = (Decimal(item['input_tokens']) * input_rate + Decimal(OUTPUT_TOKENS) * output_rate) / 1000000
+    private = item.get('conditions', {})
+    private_cost = Decimal(0)
+    if 'private_response_calls' in private:
+        private_cost = (Decimal(private['private_response_input_tokens']) * input_rate +
+                        Decimal(private['private_response_output_tokens']) * output_rate) * private['private_response_calls'] / 1000000
     live_per_second = LIVE_PER_MINUTE * Decimal('1.1') / 60
     # Legacy plans did not capture a time setting. Their current admission
     # uses today's bounded scenario rather than an obsolete 60-second quote.
     live_seconds = item.get('conditions', {}).get('usage', CONVERSATION_USAGE_SECONDS)
-    return (live_per_second * Decimal(str(live_seconds)), per_call * item['calls'],
+    return (live_per_second * Decimal(str(live_seconds)), per_call * item['calls'] + private_cost,
             live_per_second * Decimal(str(item['delay_seconds'])) + per_call * item['delay_calls'])
 
 
@@ -519,7 +549,7 @@ def _delayed_components(plan):
     return live, response, delayed_live, delayed - delayed_live
 
 
-def _observed_floor(records):
+def _observed_floor(records, private_journals=None):
     """Known Live reference and observed response maxima, not complete billing."""
     live = sum(Decimal(value) for value in HISTORY if value is not None) * LIVE_PER_MINUTE / 60
     max_input, max_calls = 0, 1  # The fifth historical trial observed one response.
@@ -529,7 +559,7 @@ def _observed_floor(records):
             continue
         if record['model'] == 'gpt-live-1' and result['live_seconds'] is not None:
             live += Decimal(str(result['live_seconds'])) * LIVE_PER_MINUTE / 60
-        max_calls = max(max_calls, len({response['id_hash'] for response in result['responses']}))
+        max_calls = max(max_calls, len(result['responses']) + _private_missing((private_journals or {}).get(record['id'])))
         max_input = max([max_input] + [_token_floors(response)[0] for response in result['responses']])
     return live, max_input, max_calls
 
@@ -584,6 +614,35 @@ def _complete_usage(item):
     return total == i + o and cached + write <= i
 
 
+def _private_missing(journal):
+    return sum(entry['usage'] is None for entry in journal['attempts']) if journal else 0
+
+
+def _private_unknown(journal):
+    if not journal:
+        return False
+    ids = []
+    for entry in journal['attempts']:
+        usage = entry['usage']
+        if (usage is None or not _complete_usage(usage) or
+                usage['input_tokens'] > journal['input_tokens'] or usage['output_tokens'] > journal['output_tokens']):
+            return True
+        ids.append(usage['id_hash'])
+    return len(ids) != len(set(ids))
+
+
+def _private_uncertain(journal, responses):
+    if _private_unknown(journal):
+        return True
+    if not journal:
+        return False
+    private_ids = [e['usage']['id_hash'] for e in journal['attempts'] if e['usage'] is not None]
+    # The finished result contains the journal entries plus managed receipts.
+    # An id shared by those independent paths cannot prove two billed calls.
+    result_ids = [item['id_hash'] for item in responses]
+    return any(result_ids.count(ident) > private_ids.count(ident) for ident in set(private_ids))
+
+
 def _safe_result(result):
     result = result if isinstance(result, dict) else {}
     attempts = _count(result.get('connection_attempts'))
@@ -625,6 +684,9 @@ def _validate(data):
     elif data['version'] == 5 and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan',
                                                 'reconciliation_history', 'consumed_risk_plans'}:
         pass
+    elif data['version'] == 6 and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan',
+                                                'reconciliation_history', 'consumed_risk_plans', 'private_journals'}:
+        pass
     else:
         raise ValueError('invalid budget ledger')
     records = data['attempts']
@@ -659,7 +721,7 @@ def _validate(data):
                     not isinstance(item['id_hash'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['id_hash']) or
                     any(item[name] is not None and _count(item[name]) is None for name in TOKEN_FIELDS)):
                 raise ValueError('invalid budget ledger')
-    if data['version'] in (2, 3, 4, 5):
+    if data['version'] in (2, 3, 4, 5, 6):
         times = data['times']
         if not isinstance(times, dict) or set(times) - seen:
             raise ValueError('invalid attempt timestamps')
@@ -674,20 +736,46 @@ def _validate(data):
                 raise ValueError('invalid attempt timestamps')
         if data['reconciliation'] is not None:
             _validate_reconciliation(data['reconciliation'], records)
-        if data['version'] in (3, 4, 5) and data['developer_plan'] is not None:
+        if data['version'] in (3, 4, 5, 6) and data['developer_plan'] is not None:
             _developer_plan(data['developer_plan'])
-        if data['version'] in (4, 5):
+        if data['version'] in (4, 5, 6):
             history = data['reconciliation_history']
             if not isinstance(history, list) or len(history) > MAX_RECORDS:
                 raise ValueError('invalid reconciliation history')
             for item in history:
                 _validate_reconciliation(item, records)
-        if data['version'] == 5:
+        if data['version'] in (5, 6):
             consumed = data['consumed_risk_plans']
             if (not isinstance(consumed, list) or len(consumed) > MAX_RECORDS or
                     any(not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{64}', ident) for ident in consumed) or
                     len(set(consumed)) != len(consumed)):
                 raise ValueError('invalid consumed risk plans')
+        if data['version'] == 6:
+            journals = data['private_journals']
+            if not isinstance(journals, dict) or set(journals) - seen:
+                raise ValueError('invalid private Responses journals')
+            for ident, journal in journals.items():
+                record = next(record for record in records if record['id'] == ident)
+                if (not isinstance(journal, dict) or set(journal) != {'max_calls', 'input_bytes', 'input_tokens', 'output_tokens', 'sealed', 'attempts'} or
+                        type(journal['max_calls']) is not int or not 1 <= journal['max_calls'] <= 64 or
+                        any(type(journal[k]) is not int or not 1 <= journal[k] <= 1000000
+                            for k in ('input_bytes', 'input_tokens', 'output_tokens')) or type(journal['sealed']) is not bool or
+                        not isinstance(journal['attempts'], list) or len(journal['attempts']) > journal['max_calls'] or
+                        (record['status'] == 'finished' and not journal['sealed'])):
+                    raise ValueError('invalid private Responses journal')
+                leases = set()
+                for entry in journal['attempts']:
+                    if (not isinstance(entry, dict) or set(entry) != {'id', 'settled', 'usage'} or
+                            not isinstance(entry['id'], str) or not re.fullmatch(r'[0-9a-f]{32}', entry['id']) or
+                            entry['id'] in leases or type(entry['settled']) is not bool or
+                            (not entry['settled'] and entry['usage'] is not None)):
+                        raise ValueError('invalid private Responses attempt')
+                    leases.add(entry['id'])
+                    usage = entry['usage']
+                    if usage is not None and (not isinstance(usage, dict) or set(usage) != {'id_hash', *TOKEN_FIELDS} or
+                            not isinstance(usage['id_hash'], str) or not re.fullmatch(r'[0-9a-f]{64}', usage['id_hash']) or
+                            any(usage[name] is not None and _count(usage[name]) is None for name in TOKEN_FIELDS)):
+                        raise ValueError('invalid private Responses usage')
     return records
 
 
@@ -703,6 +791,46 @@ def _upgrade(data):
 
 class PriorBudgetRequired(ValueError):
     """A portable session must not silently replace prior history with an empty ledger."""
+
+
+class PrivateResponsesBudget:
+    """Per-run capability; the durable ledger, not this object, owns leases."""
+    def __init__(self, ledger, ident, stop_event):
+        self.ledger, self.ident, self.stop_event = ledger, ident, stop_event
+        self.lock = threading.Lock()
+        self.closed = False
+        self.attempts = 0
+
+    def reserve(self):
+        with self.lock:
+            if self.closed or self.stop_event.is_set():
+                raise ValueError('private Responses stopped')
+            try:
+                token = self.ledger.reserve_private(self.ident)
+                self.attempts += 1
+                return token
+            except Exception:
+                self.stop_event.set()
+                raise ValueError('private Responses admission unavailable') from None
+
+    def count(self):
+        with self.lock:
+            return self.attempts
+
+    def settle(self, token, usage):
+        try:
+            confirmed = self.ledger.settle_private(self.ident, token, usage)
+        except Exception:
+            self.stop_event.set()
+            raise ValueError('private Responses accounting unconfirmed') from None
+        if not confirmed:
+            self.stop_event.set()
+            raise ValueError('private Responses accounting unconfirmed')
+
+    def seal(self):
+        with self.lock:
+            self.closed = True
+            self.ledger.seal_private(self.ident)
 
 
 class BudgetLedger:
@@ -883,7 +1011,7 @@ class BudgetLedger:
             return self._begin_locked(directory, data, active, model, backend_model)
         return self._locked(True, add)
 
-    def _begin_locked(self, directory, data, active, model, backend_model, risk_identity=None):
+    def _begin_locked(self, directory, data, active, model, backend_model, risk_identity=None, private_proxy=False):
         records = data['attempts']
         if (self._reconciliation_dirty(directory) or active is not None or len(records) >= MAX_RECORDS or
                 any(record['status'] == 'pending' for record in records)):
@@ -898,9 +1026,17 @@ class BudgetLedger:
             consumed = data.get('consumed_risk_plans', [])
             if risk_identity in consumed or len(consumed) >= MAX_RECORDS:
                 raise ValueError('historical risk plan already consumed')
-            data.update(version=5, developer_plan=data.get('developer_plan'),
+            data.update(version=6 if data['version'] == 6 else 5, developer_plan=data.get('developer_plan'),
                         reconciliation_history=data.get('reconciliation_history', []),
                         consumed_risk_plans=[*consumed, risk_identity])
+        if private_proxy:
+            if data['version'] != 6:
+                data.update(version=6, developer_plan=data.get('developer_plan'),
+                            reconciliation_history=data.get('reconciliation_history', []),
+                            consumed_risk_plans=data.get('consumed_risk_plans', []), private_journals={})
+            data['private_journals'][ident] = {'max_calls': PRIVATE_RESPONSE_CALLS, 'input_bytes': PRIVATE_RESPONSE_INPUT_BYTES,
+                                               'input_tokens': PRIVATE_RESPONSE_INPUT_TOKENS, 'output_tokens': OUTPUT_TOKENS,
+                                               'sealed': False, 'attempts': []}
         self._write(directory, data)
         self._mark_active(directory, ident)
         return ident
@@ -908,7 +1044,7 @@ class BudgetLedger:
     def admit(self, model, voice, backend_model, elapsed, usage, *, media=None, source=None,
               managed_audio=None, incoming_wait=None, incoming_technology=None, incoming_local_caller=None,
               incoming_external_consent=None, incoming_profile=None, incoming_sip_profile=None,
-              allow_backend_charges=None, capture_policy=False, browser_audio=False):
+              allow_backend_charges=None, capture_policy=False, browser_audio=False, private_proxy=False):
         """Check the current ledger and reserve an intent in the same cross-server lock."""
         def add(directory, data, active):
             view = _snapshot(data['attempts'], active, data)
@@ -920,8 +1056,14 @@ class BudgetLedger:
                 # A legacy unbound reconciliation cannot authorize a new real
                 # telephone route merely because its arithmetic is within $30.
                 raise ValueError('captured PJSIP developer plan required')
-            if browser_audio and (not plan or plan['conditions'] != developer_plan_conditions('browser')):
+            if type(private_proxy) is not bool:
+                raise ValueError('invalid private Responses mode')
+            if browser_audio and (not plan or plan['conditions'] != developer_plan_conditions('browser', private_proxy=private_proxy)):
                 raise ValueError('browser caller developer plan required')
+            if private_proxy and (not plan or any(plan['conditions'].get(k) != v for k, v in PRIVATE_RESPONSE_CONDITIONS.items())):
+                raise ValueError('private Responses developer plan required')
+            if not private_proxy and plan and set(plan['conditions']) & set(PRIVATE_RESPONSE_CONDITIONS):
+                raise ValueError('paid trial settings differ from plan')
             if plan:
                 conditions = plan['conditions']
                 if (media, source, managed_audio, incoming_wait) != (conditions['media'], conditions['source'],
@@ -936,7 +1078,7 @@ class BudgetLedger:
             risk_identity = _risk_plan_identity(plan) if plan and 'historical_risk' in plan else None
             if risk_identity and _risk_plan_identities(plan) & set(data.get('consumed_risk_plans', [])):
                 raise ValueError('historical risk plan already consumed')
-            ident = self._begin_locked(directory, data, active, model, backend_model, risk_identity)
+            ident = self._begin_locked(directory, data, active, model, backend_model, risk_identity, private_proxy)
             policy = plan['historical_risk']['stop_observed_responses'] if risk_identity else None
             return (ident, policy) if capture_policy else ident
         return self._locked(True, add)
@@ -963,12 +1105,12 @@ class BudgetLedger:
                 raise ValueError('plan scope differs from reconciliation')
             if 'historical_risk' in item and _risk_plan_identities(item) & set(data.get('consumed_risk_plans', [])):
                 raise ValueError('historical risk plan already consumed')
-            _, observed_input, observed_calls = _observed_floor(data['attempts'])
+            _, observed_input, observed_calls = _observed_floor(data['attempts'], data.get('private_journals'))
             if 'historical_risk' not in item and (item['input_tokens'] < observed_input or item['calls'] < observed_calls):
                 raise ValueError('plan contradicts observed usage')
-            if 'unconfirmed_bounds' in item and _unconfirmed_reserves(item, data['attempts'], data['times'], now) is None:
+            if 'unconfirmed_bounds' in item and _unconfirmed_reserves(item, data['attempts'], data['times'], now, data.get('private_journals')) is None:
                 raise ValueError('unconfirmed attempt bounds do not apply')
-            data.update(version=data['version'] if data['version'] in (4, 5) else 3, developer_plan=item)
+            data.update(version=data['version'] if data['version'] in (4, 5, 6) else 3, developer_plan=item)
             self._write(directory, data)
             self._clear_plan_dirty(directory)
         return self._locked(True, save)
@@ -1014,7 +1156,7 @@ class BudgetLedger:
                     observed > now or now - observed > timedelta(hours=24)):
                 raise ValueError('period or capture inadequate')
             observed_live, observed_input, observed_calls = _observed_floor(
-                [r for r in records if r['id'] in covered] if risk_plan else records)
+                [r for r in records if r['id'] in covered] if risk_plan else records, data.get('private_journals'))
             if (Decimal(str(item['amount'])) < observed_live or
                     (not aggregate and (item['input_tokens'] < observed_input or item['calls'] < observed_calls))):
                 raise ValueError('amount or plan contradicts observed usage')
@@ -1043,7 +1185,7 @@ class BudgetLedger:
                         observed < _utc(old['observed_at']) or Decimal(str(item['amount'])) < Decimal(str(old['amount']))):
                 raise ValueError('scope or cumulative amount regressed')
             # Copy through JSON: the caller cannot mutate the durable evidence after validation.
-            if data['version'] not in (4, 5):
+            if data['version'] not in (4, 5, 6):
                 data.update(version=4, developer_plan=data.get('developer_plan'), reconciliation_history=[])
             if old is not None and old != item:
                 data['reconciliation_history'].append(old)
@@ -1060,6 +1202,50 @@ class BudgetLedger:
                 raise
         return self._locked(True, save)
 
+    def reserve_private(self, ident):
+        """Persist one uncertain additional call before constructing HTTPS."""
+        def reserve(directory, data, active):
+            journal = data.get('private_journals', {}).get(ident)
+            if (active != ident or not journal or journal['sealed'] or
+                    not any(r['id'] == ident and r['status'] == 'pending' for r in data['attempts']) or
+                    len(journal['attempts']) >= journal['max_calls'] or _runtime_fingerprint() != _LOADED_FINGERPRINT):
+                raise ValueError('private Responses admission unavailable')
+            token = secrets.token_hex(16)
+            journal['attempts'].append({'id': token, 'settled': False, 'usage': None})
+            self._write(directory, data)
+            return token
+        return self._locked(False, reserve)
+
+    def settle_private(self, ident, token, raw):
+        try:
+            safe = _usage(raw)
+        except (TypeError, ValueError, UnicodeError):
+            safe = None
+        def settle(directory, data, active):
+            journal = data.get('private_journals', {}).get(ident)
+            if active != ident or not journal or not any(r['id'] == ident and r['status'] == 'pending' for r in data['attempts']):
+                raise ValueError('private Responses receipt is late')
+            matches = [e for e in journal['attempts'] if e['id'] == token and not e['settled']]
+            if len(matches) != 1:
+                raise ValueError('private Responses receipt unavailable')
+            matches[0].update(settled=True, usage=safe)
+            self._write(directory, data)
+            settled = {**journal, 'attempts': [e for e in journal['attempts'] if e['settled']]}
+            return not _private_unknown(settled)
+        return self._locked(False, settle)
+
+    def seal_private(self, ident):
+        def seal(directory, data, active):
+            journal = data.get('private_journals', {}).get(ident)
+            if journal and journal['sealed']:
+                return
+            if active != ident or not journal:
+                raise ValueError('private Responses admission unavailable')
+            if not journal['sealed']:
+                journal['sealed'] = True
+                self._write(directory, data)
+        return self._locked(False, seal)
+
     def finish(self, ident, result):
         safe = _safe_result(result)
         def finish_record(directory, data, active):
@@ -1067,6 +1253,12 @@ class BudgetLedger:
             matches = [record for record in records if record['id'] == ident and record['status'] == 'pending']
             if len(matches) != 1 or active != ident:
                 raise ValueError('unresolved paid trial not found')
+            journal = data.get('private_journals', {}).get(ident)
+            if journal:
+                journal['sealed'] = True
+                safe['responses'].extend(e['usage'] for e in journal['attempts'] if e['usage'] is not None)
+                if _private_uncertain(journal, safe['responses']):
+                    safe['responses_invalid_or_missing'] = True
             matches[0].update(status='finished', result=safe)
             if ident in data['times']:
                 data['times'][ident]['finished'] = _stamp()
@@ -1114,6 +1306,8 @@ class BudgetLedger:
 
 
 def _snapshot(records, active=None, data=None):
+    data = data or _empty()
+    journals = data.get('private_journals', {})
     seconds = list(HISTORY)
     live_cost = sum(Decimal(value) for value in HISTORY if value is not None) * LIVE_PER_MINUTE / 60
     unique, duplicates, conflicts, malformed = {}, 0, 0, 0
@@ -1128,6 +1322,10 @@ def _snapshot(records, active=None, data=None):
                                  'connection_attempts': None, 'finalization': 'unconfirmed', 'live_seconds': None,
                                  'responses_received': None, 'response_records_partial': True,
                                  'responses_completeness': 'unconfirmed', 'journal_incomplete': True})
+            journal = journals.get(record['id'])
+            if journal:
+                observations[-1]['private_responses_attempts'] = len(journal['attempts'])
+                observations[-1]['private_responses_unconfirmed'] = _private_unknown(journal)
             continue
         value = result['live_seconds']
         seconds.append(value)
@@ -1138,6 +1336,10 @@ def _snapshot(records, active=None, data=None):
                              any(not _complete_usage(item) for item in result['responses']),
                              'responses_completeness': 'unconfirmed' if record['backend'] != 'none' else 'not-configured',
                              'journal_incomplete': active == record['id']})
+        journal = journals.get(record['id'])
+        if journal:
+            observations[-1]['private_responses_attempts'] = len(journal['attempts'])
+            observations[-1]['private_responses_unconfirmed'] = _private_uncertain(journal, result['responses'])
         if value is not None and record['model'] == 'gpt-live-1':
             live_cost += Decimal(str(value)) * LIVE_PER_MINUTE / 60
         if result['responses_invalid_or_missing']:
@@ -1174,7 +1376,6 @@ def _snapshot(records, active=None, data=None):
         'actual_total_usd': None, 'next_live_60s_estimate_usd': None, 'next_live_estimate_usd': None, 'next_responses_estimate_usd': None,
         'reserve_usd': float(RESERVE), **decide(None, None), 'monetary_cap_guaranteed': False,
     }
-    data = data or _empty()
     item = data.get('reconciliation')
     registered = data.get('developer_plan')
     applicable = bool(registered and registered['record_ids'] == [record['id'] for record in records] and
@@ -1211,7 +1412,7 @@ def _snapshot(records, active=None, data=None):
         view['reconciliation'].update({key: plan[key] for key in PLAN_FIELDS if key != 'price_confirmed'})
         effective_plan = plan
         if 'historical_risk' in plan:
-            _, observed_input, observed_calls = _observed_floor(records)
+            _, observed_input, observed_calls = _observed_floor(records, journals)
             effective_plan = {**plan, 'input_tokens': max(plan['input_tokens'], observed_input),
                               'calls': max(plan['calls'], observed_calls)}
         live, response, delayed_live, delayed_responses = _delayed_components(effective_plan)
@@ -1258,7 +1459,7 @@ def _snapshot(records, active=None, data=None):
         return view
     actual = Decimal(str(item['amount']))
     observed_live, observed_input, observed_calls = _observed_floor(
-        [r for r in records if r['id'] in covered] if risk_plan else records)
+        [r for r in records if r['id'] in covered] if risk_plan else records, journals)
     if actual < observed_live:
         view['reason'] = 'observed_conflict'
         return view
@@ -1272,13 +1473,18 @@ def _snapshot(records, active=None, data=None):
         view['reason'] = 'observed_conflict'
         return view
     if 'historical_risk' in plan:
+        if any(_private_uncertain(journals.get(r['id']), r['result']['responses']) for r in records):
+            # A generic historic stress assumption does not prove an in-flight
+            # or unreceipted additional request has finished or is bounded.
+            view.update(reason='termination_unconfirmed', unreflected_reserve_usd=None)
+            return view
         expected = plan['historical_risk']['observation']
         if (not aggregate or any((Decimal(str(expected[key])) != Decimal(str(item[key])) if key == 'amount'
                                   else expected[key] != item[key]) for key in OBSERVATION_FIELDS) or
                 _risk_plan_identities(plan) & set(data.get('consumed_risk_plans', []))):
             view['reason'] = 'plan_unconfirmed'
             return view
-        extra_live, extra_responses, effective = _historical_risk(plan, records)
+        extra_live, extra_responses, effective = _historical_risk(plan, records, journals)
         exposure = extra_live, extra_responses
         view.update(historical_risk={'classification': 'assumption_not_bound',
                                      'source_ref': plan['historical_risk']['source_ref'],
@@ -1291,7 +1497,7 @@ def _snapshot(records, active=None, data=None):
                     historical_risk_live_usd=float(extra_live), historical_risk_responses_usd=float(extra_responses),
                     stop_margin_usd=float(delayed_live + delayed_responses))
     else:
-        exposure = _unconfirmed_reserves(plan, records, data.get('times', {}), _now())
+        exposure = _unconfirmed_reserves(plan, records, data.get('times', {}), _now(), journals)
     if exposure is None:
         view.update(reason='termination_unconfirmed', unreflected_reserve_usd=None)
         return view

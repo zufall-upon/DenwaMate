@@ -100,15 +100,18 @@ def read_key(args, stdin):
     return key
 
 
-def run(args, *, connector=None, stdin=None, stop_event=None, observer=None, history_store=None):
+def run(args, *, connector=None, stdin=None, stop_event=None, observer=None, history_store=None, private_budget=None):
     validate(args)  # All required user choices are checked before any socket.
     if not args.live:
         return {"mode": "dry-run", "network_connections": 0, "monetary_cap_guaranteed": False}
+    if private_budget is not None and args.media != 'incoming':
+        raise ValueError('private Responses require incoming media')
     if args.media == "incoming":
         from incoming_trial import run_authorized
         result = run_authorized(args, read_key(args, stdin or sys.stdin),
                                 connector or OpenAILiveAdapter.connect_authorized,
                                 stop_event=stop_event, observer=observer, history_store=history_store,
+                                private_budget=private_budget,
                                 connector_kind="injected-test" if connector is not None else "authorized-live-request")
         result["connector_kind"] = "injected-test" if connector is not None else "authorized-live-request"
         return result
