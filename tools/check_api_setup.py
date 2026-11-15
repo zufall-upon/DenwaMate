@@ -980,6 +980,146 @@ if __name__ == "__main__":
             self.assertTrue(setup.result['response_stop_requested'])
             budget.seal.assert_called_once()
 
+        def test_short_synthetic_runner_follows_one_call_and_collects_or_stops(self):
+            """Exercise the new public-wire driver with a nonbilling loopback peer."""
+            import struct
+            from array import array
+            from websockets.sync.server import serve
+            import private_browser_short_trial as probe
+
+            for fail_attach in (False, True):
+                with self.subTest(fail_attach=fail_attach):
+                    port = app.lab.reserve_port(socket.SOCK_STREAM)
+                    origin = f'http://127.0.0.1:{port}'
+                    state = {'phase': 'idle', 'revision': 0, 'proxy': 'idle', 'started': 0,
+                             'attaches': 0, 'cancels': 0, 'actions': [], 'frames': 0, 'config': None}
+                    binding = {'call_record_id': 'fixture-call', 'connection_generation': 7, 'owner': 'ai'}
+                    budget = {'limit_usd': 35, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
+                              'plan_registration': {'status': 'registered'},
+                              'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)}
+
+                    def view():
+                        result = ({'reason': 'test-stop', 'finalization': 'closed', 'channel_end_confirmed': True,
+                                   'owned_pbx_stopped': True, 'connection_attempts': 1, 'elapsed_seconds': 2,
+                                   'usage_seconds': 1, 'elapsed_limit_exceeded': False, 'budget_recorded': True}
+                                  if state['phase'] == 'finished' else None)
+                        return {'phase': state['phase'], 'key_state': 'saved', 'test_backend': False,
+                                'private_proxy_selected': True, 'budget': budget, 'result': result}
+
+                    def handler(ws):
+                        try:
+                            if ws.request.path == '/setup':
+                                ws.send(json.dumps({'type': 'ready', 'token': 'fixture-token', **view()}))
+                                while True:
+                                    cmd = json.loads(ws.recv(timeout=10)); action = cmd['action']
+                                    self.assertEqual(cmd['token'], 'fixture-token')
+                                    if action == 'prepare':
+                                        state['config'] = cmd['settings']; state['phase'] = 'prepared'
+                                    elif action == 'start':
+                                        state['started'] += 1; state['phase'] = 'running'
+                                    elif action == 'cancel':
+                                        state['cancels'] += 1; state['phase'] = 'finished'
+                                    ws.send(json.dumps({'type': 'setup', 'action': action, 'ok': True, **view()}))
+                            elif ws.request.path == '/control':
+                                while True:
+                                    proxy = {'available': state['phase'] == 'running', 'revision': state['revision'],
+                                             'state': state['proxy'], 'recovery_capable': state['attaches'] == 1 and not fail_attach,
+                                             'reflected_audio_after_dispatch': state['proxy'] == 'requested',
+                                             'media_sent': state['proxy'] == 'media-sent'}
+                                    ws.send(json.dumps({'type': 'status', 'binding': binding, 'private_proxy': proxy,
+                                                        'external_caller': {'available': state['phase'] == 'running' and state['attaches'] == 0}}))
+                                    try:
+                                        cmd = json.loads(ws.recv(timeout=.02))
+                                    except TimeoutError:
+                                        continue
+                                    self.assertEqual({k: cmd[k] for k in binding}, binding)
+                                    self.assertEqual(cmd['revision'], state['revision'])
+                                    state['actions'].append(cmd['action'])
+                                    state['revision'] += 1
+                                    state['proxy'] = ('uncertain' if cmd['action'] == 'proxy-cancel' else
+                                                      'requested' if len(state['actions']) == 1 else 'media-sent')
+                                    ws.send(json.dumps({'type': 'result', 'ok': True}))
+                            elif ws.request.path == '/external-caller':
+                                hello = json.loads(ws.recv(timeout=3))
+                                self.assertEqual(hello, {'type': 'external-pcm', 'clock': 'browser-v1',
+                                                         'call_record_id': binding['call_record_id'],
+                                                         'connection_generation': binding['connection_generation']})
+                                state['attaches'] += 1
+                                if fail_attach:
+                                    return
+                                ws.send(json.dumps({'type': 'ready', 'rate': 8000, 'frame_samples': 160,
+                                                    'server_monotonic': time.monotonic()}))
+                                self.assertEqual(json.loads(ws.recv(timeout=3)), {'type': 'duplex-ready'})
+                                while state['phase'] != 'finished':
+                                    try:
+                                        frame = ws.recv(timeout=.1)
+                                    except TimeoutError:
+                                        continue
+                                    self.assertIsInstance(frame, bytes); self.assertEqual(len(frame), 328)
+                                    state['frames'] += 1
+                                    if state['frames'] == 1:
+                                        ws.send(struct.pack('!d', time.monotonic()) + bytes(320))
+                                ws.send(json.dumps({'type': 'stopped'}))
+                        except Exception:
+                            # Normal socket close during probe cleanup also ends a handler.
+                            pass
+
+                    with serve(handler, '127.0.0.1', port, origins=[origin]) as server:
+                        thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+                        try:
+                            with patch.object(probe, 'load_clip', return_value=array('h', [1] * 160)):
+                                receipt = probe.execute(port)
+                        finally:
+                            server.shutdown(); thread.join(3)
+                        self.assertFalse(thread.is_alive())
+                    self.assertEqual((state['started'], state['attaches'], state['cancels']), (1, 1, 1))
+                    self.assertEqual(state['config']['elapsed'], 120)
+                    self.assertEqual(state['config']['usage'], 120)
+                    self.assertTrue(state['config']['private_proxy'])
+                    self.assertTrue(state['config']['technical_short'])
+                    self.assertEqual(receipt['natural_call'], 'not-observed')
+                    self.assertEqual(receipt['human_listening'], 'not-observed')
+                    self.assertEqual(receipt['final_phase'], 'finished')
+                    self.assertTrue(receipt['result']['budget_recorded'])
+                    self.assertTrue(receipt['media_thread_stopped'])
+                    if fail_attach:
+                        self.assertFalse(receipt['b_media_sent'])
+                        self.assertFalse(probe.receipt_succeeded(receipt))
+                        self.assertEqual(state['actions'], [])
+                    else:
+                        self.assertEqual(state['actions'], ['proxy-send', 'proxy-cancel', 'proxy-send'])
+                        self.assertTrue(receipt['a_reflected'])
+                        self.assertTrue(receipt['a_cancelled'])
+                        self.assertTrue(receipt['b_media_sent'])
+                        self.assertTrue(receipt['same_call'])
+                        self.assertTrue(probe.receipt_succeeded(receipt))
+                        self.assertGreater(state['frames'], 0)
+
+        def test_short_synthetic_runner_rejects_nonmatching_preflight(self):
+            import copy
+            import private_browser_short_trial as probe
+            from unittest.mock import Mock
+            good = {'phase': 'idle', 'key_state': 'saved', 'test_backend': False,
+                    'budget': {'limit_usd': 35, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
+                               'plan_registration': {'status': 'registered'},
+                               'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)}}
+            probe.check_ready(good)
+            for field, value in (('limit_usd', 30), ('pending_attempts', 1), ('allowed', False)):
+                changed = copy.deepcopy(good); changed['budget'][field] = value
+                with self.subTest(field=field), self.assertRaises(probe.ProbeError): probe.check_ready(changed)
+            changed = copy.deepcopy(good); changed['budget']['plan_conditions']['elapsed'] = 300
+            with self.assertRaises(probe.ProbeError): probe.check_ready(changed)
+            # A stage that has already exceeded its deadline cannot send a
+            # later instruction or try another control connection.
+            ws = Mock(); control = probe.Control(ws)
+            status = {'binding': {'call_record_id': 'fixture', 'connection_generation': 1, 'owner': 'ai'},
+                      'private_proxy': {'revision': 1}}
+            with self.assertRaisesRegex(probe.ProbeError, 'stage-deadline'):
+                control.action('proxy-send', status, time.monotonic() - 1, 'fixture')
+            with self.assertRaisesRegex(probe.ProbeError, 'stage-deadline'):
+                probe.wait_status(control, lambda _: True, time.monotonic() - 1)
+            ws.send.assert_not_called(); ws.recv.assert_not_called()
+
         def test_private_responses_public_setup_runner_fake_https_and_stop(self):
             """Real setup, runner and Rust call boundary; only network peers are synthetic."""
             from datetime import datetime, timedelta, timezone
@@ -1084,6 +1224,7 @@ if __name__ == "__main__":
                     self.assertIn('取消後の復帰、AIが私的事情を話さないことや', html)
                     self.assertIn('実APIでは未検証', html)
                     self.assertIn('観測用接続を1本追加', html)
+                    self.assertIn('累積35米ドル', html)
                     self.assertNotIn('実APIでは利用停止中です', html)
                     with connect(origin.replace('http:', 'ws:') + '/setup', origin=origin, proxy=None) as setup:
                         token = json.loads(setup.recv(timeout=3))['token']
@@ -1388,7 +1529,7 @@ if __name__ == "__main__":
                             ws.send(json.dumps(body)); return json.loads(ws.recv(timeout=3))
                         for label, amount, allowed in (('fresh-same', '2.00', True),
                                                        ('fresh-higher', '2.02', True),
-                                                       ('fresh-over-budget', '29.00', False)):
+                                                       ('fresh-over-budget', '36.00', False)):
                             with self.subTest(observation=label):
                                 ledger = api_budget.BudgetLedger(self.root / ('browser-plan-' + label))
                                 server.setup.budget_ledger = ledger
@@ -1724,7 +1865,7 @@ if __name__ == "__main__":
                         self.assertFalse(failed['allowed']); self.assertIsNone(failed['historical_risk_live_usd'])
                         self.assertTrue(request('register-budget-plan', plan)['ok'])
                         self.assertTrue(request('reconcile-budget', aggregate)['budget']['allowed'])
-                        costly = self.aggregate_fixture(ledger, amount='29.00', period_end=at, observed_at=at)
+                        costly = self.aggregate_fixture(ledger, amount='36.00', period_end=at, observed_at=at)
                         expensive_plan = {**plan, 'historical_risk': self.historical_risk_fixture(costly)}
                         self.assertTrue(request('register-budget-plan', expensive_plan)['ok'])
                         expensive = request('reconcile-budget', costly)['budget']
@@ -2244,7 +2385,7 @@ if __name__ == "__main__":
                             self.assertFalse(request('reconcile-budget', self.aggregate_fixture(ledger))['ok'])
                         self.assertEqual(api_budget.BudgetLedger(ledger.directory).snapshot()['reason'], 'reconciliation_unconfirmed')
                         self.assertTrue(request('reconcile-budget', self.aggregate_fixture(ledger))['budget']['allowed'])
-                        self.assertTrue(request('reconcile-budget', self.aggregate_fixture(ledger, amount='31.00'))['ok'])
+                        self.assertTrue(request('reconcile-budget', self.aggregate_fixture(ledger, amount='36.00'))['ok'])
                         self.assertEqual(ledger.snapshot()['reason'], 'insufficient')
                         self.assertFalse(ledger.snapshot()['allowed'])
                 finally:
@@ -2350,7 +2491,7 @@ if __name__ == "__main__":
                                                 'usage_seconds': 12, 'backend_usage': []})
                 proof = self.unconfirmed_bound_fixture(trial, observed_at=at)
                 insufficient.register_plan(self.developer_plan_fixture(price_observed_at=at, unconfirmed_bounds=[proof]))
-                insufficient.reconcile(self.aggregate_fixture(insufficient, amount='29.00', period_end=at, observed_at=at))
+                insufficient.reconcile(self.aggregate_fixture(insufficient, amount='36.00', period_end=at, observed_at=at))
                 self.assertEqual(insufficient.snapshot()['reason'], 'insufficient')
                 self.assertFalse(insufficient.snapshot()['allowed'])
                 contenders = [api_budget.BudgetLedger(ledger.directory) for _ in range(2)]
@@ -2642,6 +2783,7 @@ if __name__ == "__main__":
         def test_budget_unknown_boundary_and_paid_start(self):
             ledger = api_budget.BudgetLedger(self.root / "budget-private")
             budget = ledger.snapshot()
+            self.assertEqual(budget['limit_usd'], 35)
             self.assertEqual(budget["attempts"], 5)
             self.assertEqual(budget["live_usage_seconds"], [None, 0, 54, 54, 54])
             self.assertEqual(budget["observed_live_estimate_usd"], .135)
@@ -2652,9 +2794,9 @@ if __name__ == "__main__":
             self.assertFalse(api_budget.decide(None, 0)["allowed"])
             self.assertFalse(api_budget.decide(0, None)["allowed"])
             self.assertFalse(api_budget.decide(float('nan'), .05)["allowed"])
-            self.assertTrue(api_budget.decide('28.95', '.05')["allowed"])
-            self.assertFalse(api_budget.decide('28.96', '.05')["allowed"])
-            self.assertEqual(api_budget.decide('28.96', '.05')["shortfall_usd"], .01)
+            self.assertTrue(api_budget.decide('33.95', '.05')["allowed"])
+            self.assertFalse(api_budget.decide('33.96', '.05')["allowed"])
+            self.assertEqual(api_budget.decide('33.96', '.05')["shortfall_usd"], .01)
             setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
             for invalid in (settings(elapsed=421), settings(usage=421), settings(elapsed=True), settings(usage=10**400)):
                 with self.assertRaises(ValueError): setup.prepare("owner", invalid)
@@ -2690,7 +2832,7 @@ if __name__ == "__main__":
             self.assertGreater(view['next_responses_estimate_usd'], 0)
             self.assertFalse(view['monetary_cap_guaranteed'])
             live, responses, delayed = api_budget._projection(fixture)
-            boundary = Decimal('30') - api_budget.RESERVE - live - responses - delayed
+            boundary = Decimal('35') - api_budget.RESERVE - live - responses - delayed
             exact = {**fixture, 'amount': str(boundary)}
             ledger.reconcile(exact)
             self.assertTrue(ledger.snapshot()['allowed'])
@@ -2782,9 +2924,9 @@ if __name__ == "__main__":
                         self.assertFalse(rejected['ok'])
                         self.assertFalse(rejected['budget']['allowed'])
                         self.assertEqual(rejected['budget']['reason'], 'reconciliation_unconfirmed')
-                        saved = request('reconcile-budget', {**fixture, 'amount': '31.00'})
+                        saved = request('reconcile-budget', {**fixture, 'amount': '36.00'})
                         self.assertTrue(saved['ok'])
-                        self.assertEqual(saved['budget']['actual_total_usd'], 31)
+                        self.assertEqual(saved['budget']['actual_total_usd'], 36)
                         self.assertEqual(saved['budget']['reason'], 'insufficient')
                         self.assertFalse(saved['budget']['allowed'])
                         self.assertFalse(api_budget.BudgetLedger(ledger.directory).snapshot()['allowed'])
@@ -3212,6 +3354,8 @@ if __name__ == "__main__":
                             driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
                             driver.click('#api-panel summary')
                             driver.js("const e=document.querySelector('#api-mode');e.value='live';e.dispatchEvent(new Event('change'));return true")
+                            self.assertIn('累積35米ドル', driver.js("return document.querySelector('#api-fields').textContent"))
+                            app.lab.wait_for(lambda: '累積上限 $35' in driver.text('#api-budget'), 8, 'current budget limit missing')
                             driver.click('#budget-panel summary')
                             app.lab.wait_for(lambda: not driver.js("return document.querySelector('#budget-save').disabled"), 8, 'budget form unavailable')
                             # Routine checks must not overwrite retained evidence.
@@ -3245,7 +3389,7 @@ if __name__ == "__main__":
                             self.assertFalse(ledger.snapshot()['allowed'])
                             driver.fill('#budget-coverage-evidence', 'Fixture dashboard rows for all five trials and the same project were checked')
                             driver.click('#budget-save')
-                            app.lab.wait_for(lambda: '本人の集計照合を保存' in driver.text('#budget-message'), 8, 'form save failed')
+                            app.lab.wait_for(lambda: '集計観測の照合を保存' in driver.text('#budget-message'), 8, 'form save failed')
                             app.lab.wait_for(lambda: '開発側の計画未確認' in driver.text('#api-start-reason'), 8, 'missing plan was not explained')
                             self.assertIn('開発側の計画未確認', driver.text('#budget-message'))
                             self.assertEqual(ledger.snapshot()['reason'], 'plan_unconfirmed')
@@ -3317,7 +3461,7 @@ if __name__ == "__main__":
                             self.assertEqual(server.setup.snapshot()['result'], original)
                             self.assertEqual(server.setup.snapshot()['phase'], 'finished')
                             self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
-                            self.assertIn('本人転記の公式観測', driver.text('#api-budget'))
+                            self.assertIn('転記された公式観測', driver.text('#api-budget'))
                             self.assertIn('引当 Live', driver.text('#api-budget'))
                         finally:
                             server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())

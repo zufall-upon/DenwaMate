@@ -213,7 +213,7 @@ allowed = EXPECTED | {
     "tools/check_console.py", "tools/check_browser.py", "tools/check_trial_media.py",
     "tools/check_foolproof_ui.py", "tools/check_pipewire_routes.py", "tools/desktop_dots.py", "tools/desktop_dots_trial.py", "tools/dots_nonbilling_probe.py", "tools/dots_output_diagnose.py",
     "tools/dots_isolated_launcher.py", "tools/media_diagnostics.py",
-    "tools/make_windows_bundle.py", "tools/start_wsl_poc.sh", "tools/budget_transfer.py", "tools/plan_browser_trial.py",
+    "tools/make_windows_bundle.py", "tools/start_wsl_poc.sh", "tools/budget_transfer.py", "tools/plan_browser_trial.py", "tools/private_browser_short_trial.py",
     "web/index.html", "web/app.js", "web/audio-worklet.js", "web/style.css",
     "docs/images/poc-desktop.png", "docs/images/poc-narrow.png",
     "docs/images/poc-320.png", "docs/images/poc-speech-ended.png", "docs/images/poc-incoming.png",

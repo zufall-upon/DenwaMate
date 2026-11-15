@@ -52,7 +52,7 @@
       <p>このローカル画面で今回の条件を設定します。確認だけでは通信せず、明示した開始で1回だけ試します。</p>
       <label for="api-mode">試験モード</label><select id="api-mode"><option value="mock">模擬（非課金）</option><option value="live">実API試験を設定</option></select>
       <div id="api-fields" hidden>
-        <p class="notice">LiveとResponsesを合わせて過去5回を含む合計30米ドル以内。費用の照合と試行計画が不足すると有料開始を停止します。経過時間・usageによる停止は厳密な金額上限ではありません。</p>
+        <p class="notice">LiveとResponsesを合わせ、全過去・未確定・未反映・新規分を含む累積35米ドル以内。追加35米ドルではありません。費用の照合と試行計画が不足すると有料開始を停止します。経過時間・usageによる停止は厳密な金額上限ではありません。</p>
         <label>AI利用キー（APIキー） <input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label>
         <div class="buttons"><button id="api-save-key" disabled>入力したキーを保存</button><button id="api-delete-key" disabled>保存キーを削除</button></div>
         <label class="setup-check"><input id="api-use-saved" type="checkbox" disabled> 保存済みキーを今回使用（入力欄は空のまま）</label>
@@ -63,7 +63,7 @@
           <p>2. 同じ組織・projectのLiveとResponsesについて、過去5回と下の追加試行が含まれる期間と金額を確認して転記します。確認できない時は進めず、開発側に相談してください。転記は提供元による検証ではありません。</p>
           <p class="small">終了結果を残したまま観測を保存できます。観測の保存と次回の開始判定は別で、反映遅れや終了不明があれば引当の根拠も必要です。</p>
           <div class="setup-grid">
-            <label>確認元 <select id="budget-source"><option value="dashboard">公式Usage画面</option><option value="csv-view">本人が確認した公式CSV</option></select></label>
+            <label>確認元 <select id="budget-source"><option value="dashboard">公式Usage画面</option><option value="csv-view">確認済みの公式CSV</option></select></label>
             <label>組織（名称またはID） <input id="budget-org" maxlength="80" autocomplete="off"></label>
             <label>project（名称またはID） <input id="budget-project" maxlength="80" autocomplete="off"></label>
             <label>対象開始（UTC） <input id="budget-start" type="datetime-local" step="1"></label>
@@ -118,7 +118,7 @@
         </div>
         </details>
         <p class="small">Dotsまたは固定HGWの単回条件：gpt-live-1 / harema と Responses gpt-6-luna。接続後300秒の会話と累積usage420秒で停止を要求し、自動で繰り返し接続しません。別条件の試験では経過時間は従来どおり準備開始からです。</p>
-        <label class="setup-check"><input id="api-spec" type="checkbox"> この試験条件と、過去分を含む30米ドルの範囲を確認しました</label>
+        <label class="setup-check"><input id="api-spec" type="checkbox"> この試験条件と、全過去・未確定・未反映・新規分を含む累積35米ドルの範囲を確認しました</label>
         <label class="setup-check"><input id="api-live-consent" type="checkbox"> Liveの課金利用を今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-backend-consent" type="checkbox" disabled> Responsesの別途課金利用も今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-private-proxy" type="checkbox" disabled> 私的な文字指示のための追加Responses利用も今回許可する</label>

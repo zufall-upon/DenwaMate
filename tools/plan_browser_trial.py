@@ -16,11 +16,12 @@ import api_budget
 
 
 def _capture_observation(plan, budget):
-    """Bind unchanged stress assumptions to the user's saved public observation.
+    """Bind unchanged stress assumptions to the saved public observation.
 
-    Do not read a private ledger, refresh evidence timestamps, or reconcile on
-    the user's behalf. The user must re-submit the same UI observation after
-    registration so the ledger's existing exact-match contract still applies.
+    Do not read a private ledger, refresh evidence timestamps, or reconcile as
+    part of registration. The same observation must be re-submitted through
+    the public reconciliation action after registration; its actual observer
+    and the evidence for its scope must not be misrepresented.
     """
     if 'historical_risk' not in plan:
         return
@@ -81,7 +82,7 @@ def main():
     except Exception:
         print('Plan not registered. Save a current provider observation in the UI; verify reviewed assumptions, scope, prices and server state.')
         raise SystemExit(1) from None
-    print('Plan registered for this source and browser route. Re-submit the same saved UI observation; reconciliation and admission are still required.')
+    print('Plan registered for this source and browser route. Re-submit the same saved observation through public reconciliation; admission is still required.')
 
 
 if __name__ == '__main__':

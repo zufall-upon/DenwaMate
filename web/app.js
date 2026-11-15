@@ -732,8 +732,8 @@ const budgetReasons = {unreconciled: "公式額と過去分の包含を確認し
   plan_unconfirmed: "開発側の計画未確認です。公式額の不足とは別の問題です。開発側に計画と適用料金の確認を依頼してください。",
   stale: "照合から24時間を超えました。公式額を再確認してください。",
   settings_mismatch: "計画と今回の設定が一致していません。「取消・試験停止」で戻り、モデル・音声・経路・試験条件を確認してください。通常は会話300秒・usage420秒、短い技術試験は開始から120秒・usage120秒です。Dots用の計画では音声接続と手動確認も必要です。料金の再照合では設定の不一致は解消しません。",
-  insufficient: "引当・次回見込み・余裕を含めると30米ドルを超えます。有料開始を停止します。",
-  within_plan: "本人が転記した金額と想定上は計画内です。請求上限を保証しません。"};
+  insufficient: "引当・次回見込み・余裕を含めると累積35米ドルを超えます。有料開始を停止します。",
+  within_plan: "転記された公式観測額と想定上は計画内です。請求上限を保証しません。"};
 function dotsRender() {
   const phase = dotsAudio?.phase || "idle", ready = !!setupToken && !setupBusy;
   const prepared = phase === "prepared", routed = phase === "routed", ownedPrepared = prepared && !dotsAudio?.claimable;
@@ -835,7 +835,7 @@ function setupRender(status, ok = true) {
   $("budget-plan").textContent = plan?.input_tokens ? `保存済みの参考計画：1回の入力 ${plan.input_tokens} token・想定 ${plan.calls} 回、遅延 ${plan.delay_seconds} 秒・${plan.delay_calls} 回。根拠：${plan.plan_basis} / ${plan.delay_basis}。現在使えるかは照合結果で確認します。` : "開発側の計画未確認。利用者による推測入力では解除できません。";
   const dollars = value => typeof value === "number" ? `$${value.toFixed(6)}` : "不明";
   const riskDetail = setupBudget?.historical_risk ? `過去の仮定付き引当 Live ${dollars(setupBudget.historical_risk_live_usd)}・Responses ${dollars(setupBudget.historical_risk_responses_usd)}（上限の証明ではなく未反映も不明） / 停止後余裕 ${dollars(setupBudget.stop_margin_usd)} / 計画上の残余 ${dollars(setupBudget.planned_headroom_usd)}（残高ではない）` : `未反映・終了不明の引当 Live ${dollars(setupBudget?.unreflected_live_usd)}・Responses ${dollars(setupBudget?.unreflected_responses_usd)}`;
-  $("api-budget").textContent = setupBudget?.reason === "prior_history_required" ? budgetReasons.prior_history_required : !setupBudget || setupBudget.ledger_status === "unavailable" ? "予算記録を確認できません。有料開始停止。" : setupBudget.ledger_status === "pending" ? "試行の費用記録が未完了です。有料開始停止。プロセスと公式費用を確認し、開発者による復旧が必要です。金額入力では解除できません。" : `合計上限 $${setupBudget.limit_usd} / 試行記録 ${setupBudget.attempts} 件 / 本人転記の公式観測 ${dollars(setupBudget.actual_total_usd)} / ${riskDetail} / 次回Live ${dollars(setupBudget.next_live_estimate_usd)}・Responses ${dollars(setupBudget.next_responses_estimate_usd)} / 既存余裕 $${setupBudget.reserve_usd} / ${budgetReason || "費用が不明です。有料開始停止。"}`;
+  $("api-budget").textContent = setupBudget?.reason === "prior_history_required" ? budgetReasons.prior_history_required : !setupBudget || setupBudget.ledger_status === "unavailable" ? "予算記録を確認できません。有料開始停止。" : setupBudget.ledger_status === "pending" ? "試行の費用記録が未完了です。有料開始停止。プロセスと公式費用を確認し、開発者による復旧が必要です。金額入力では解除できません。" : `累積上限 $${setupBudget.limit_usd} / 試行記録 ${setupBudget.attempts} 件 / 転記された公式観測 ${dollars(setupBudget.actual_total_usd)} / ${riskDetail} / 次回Live ${dollars(setupBudget.next_live_estimate_usd)}・Responses ${dollars(setupBudget.next_responses_estimate_usd)} / 既存余裕 $${setupBudget.reserve_usd} / ${budgetReason || "費用が不明です。有料開始停止。"}`;
   const dotsReady = !setupManaged || (dotsAudio?.phase === "routed" && dotsAudio?.manual_confirmed);
   $("api-start").disabled = setupPhase !== "prepared" || setupBusy || setupTestBackend || setupBudget?.allowed !== true || budgetDirty || !dotsReady;
   $("api-start").classList.toggle("primary", !setupTestBackend);
@@ -968,7 +968,7 @@ setupSocket.onmessage = ({data}) => {
   setupBusy = false;
   if (event.action === "reconcile-budget") {
     budgetDirty = !event.ok || budgetSubmittedForm !== budgetFormFingerprint(); budgetSubmittedForm = null;
-    budgetMessage = event.ok ? "本人の集計照合を保存しました。提供元の検証ではありません。" : "照合できませんでした。組織・project、UTC期間、包含の根拠と反映・終了状態を見直し、確認できなければ開発側に相談してください。有料開始は停止中です。";
+    budgetMessage = event.ok ? "集計観測の照合を保存しました。提供元の検証ではありません。" : "照合できませんでした。組織・project、UTC期間、包含の根拠と反映・終了状態を見直し、確認できなければ開発側に相談してください。有料開始は停止中です。";
   }
   if (event.action === "clear-transcript" && clearRequest) {
     if (event.ok && clearRequest.identity === transcriptIdentity) {

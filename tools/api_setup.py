@@ -359,7 +359,7 @@ class TrialSetup:
                 raise ValueError("invalid stop limit")
         argv = ["--live", "--media", "incoming", "--model", data["model"], "--voice", data["voice"],
                 "--max-elapsed", str(data["elapsed"]), "--max-usage-seconds", str(data["usage"]),
-                "--budget-condition", "Live and Responses combined within 30 USD including prior trials; not a monetary cap",
+                "--budget-condition", f"Live and Responses combined within {api_budget.LIMIT} USD including prior trials; not a monetary cap",
                 "--key-stdin", "--incoming-wait", str(min(data["elapsed"], 30))]
         if backend == "responses":
             argv += ["--backend-model", backend_model, "--allow-backend-charges"]

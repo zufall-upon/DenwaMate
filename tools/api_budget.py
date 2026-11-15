@@ -14,7 +14,7 @@ from decimal import Decimal, InvalidOperation
 from private_store import PrivateKeyStore
 
 
-LIMIT = Decimal('30')
+LIMIT = Decimal('35')
 RESERVE = Decimal('1')
 LIVE_PER_MINUTE = Decimal('0.05')
 # Observed cumulative seconds, not verified final usage or invoice amounts.
@@ -79,7 +79,7 @@ def _runtime_fingerprint():
     for name in ('api_budget.py', 'api_setup.py', 'poc_server.py', 'live_trial.py', 'incoming_trial.py',
                  'voice_ai.py', 'private_audio.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
                  'external_audio.py', 'external_pcm_bridge.py', 'desktop_dots_trial.py',
-                 'dots_nonbilling_probe.py'):
+                 'dots_nonbilling_probe.py', 'private_browser_short_trial.py'):
         digest.update(name.encode('ascii') + b'\0' + (directory / name).read_bytes() + b'\0')
     # IncomingConsole compiles this source for each call. A plan bound only to
     # Python could otherwise silently admit different reception/media code.
@@ -1083,7 +1083,7 @@ class BudgetLedger:
             plan = data.get('developer_plan')
             if incoming_technology == 'PJSIP' and (not plan or plan['conditions']['source'] != 'pjsip'):
                 # A legacy unbound reconciliation cannot authorize a new real
-                # telephone route merely because its arithmetic is within $30.
+                # telephone route merely because its arithmetic is within the limit.
                 raise ValueError('captured PJSIP developer plan required')
             if type(private_proxy) is not bool:
                 raise ValueError('invalid private Responses mode')
@@ -1399,7 +1399,7 @@ def _snapshot(records, active=None, data=None):
             response_cost += (Decimal(uncached) * Decimal('.10') + Decimal(item['cached_tokens']) * Decimal('.01') +
                               Decimal(item['cache_write_tokens']) * Decimal('.125') + Decimal(item['output_tokens']) * Decimal('.50')) / 1000000
     view = {
-        'limit_usd': 30, 'attempts': len(HISTORY) + len(records), 'live_usage_seconds': seconds,
+        'limit_usd': int(LIMIT), 'attempts': len(HISTORY) + len(records), 'live_usage_seconds': seconds,
         'observed_live_estimate_usd': float(live_cost), 'responses_usage': 'incomplete_or_unknown',
         'observed_responses': {'unique': len(unique), 'duplicates': duplicates, 'conflicts': conflicts,
                                'partial': partial, 'malformed_or_missing_runs': malformed,

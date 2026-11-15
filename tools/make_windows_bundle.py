@@ -21,7 +21,7 @@ FILES = (
     'tools/external_audio.py', 'tools/external_pcm_bridge.py', 'tools/incoming_trial.py',
     'tools/live_transport.py', 'tools/live_trial.py', 'tools/local_caller.py',
     'tools/make_speech_fixtures.py', 'tools/media_diagnostics.py', 'tools/mobile_adapter.py',
-    'tools/mobile_profile.py', 'tools/poc_server.py', 'tools/private_audio.py', 'tools/private_store.py',
+    'tools/mobile_profile.py', 'tools/poc_server.py', 'tools/private_audio.py', 'tools/private_browser_short_trial.py', 'tools/private_store.py',
     'tools/probe_readiness.py', 'tools/plan_browser_trial.py', 'tools/reception_history.py', 'tools/setup_mobile.py',
     'tools/setup_poc.sh', 'tools/sip_registration.py', 'tools/speech_media.py',
     'tools/start_wsl_poc.sh', 'tools/trial_media.py', 'tools/voice_ai.py',

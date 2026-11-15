@@ -46,6 +46,8 @@ class LiveContractTests(unittest.TestCase):
     def test_reflected_audio_module_is_in_existing_source_bundle(self):
         from make_windows_bundle import FILES
         self.assertIn('tools/private_audio.py', FILES)
+        # The budget's source fingerprint also requires the short-trial driver.
+        self.assertIn('tools/private_browser_short_trial.py', FILES)
 
     def test_reflected_lost_queue_reply_reholds_or_gates(self):
         from private_audio import ReflectedRelay
