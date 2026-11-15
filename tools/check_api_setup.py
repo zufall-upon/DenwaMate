@@ -992,7 +992,7 @@ if __name__ == "__main__":
                     port = app.lab.reserve_port(socket.SOCK_STREAM)
                     origin = f'http://127.0.0.1:{port}'
                     state = {'phase': 'idle', 'revision': 0, 'proxy': 'idle', 'started': 0,
-                             'attaches': 0, 'cancels': 0, 'actions': [], 'frames': 0, 'config': None}
+                             'attaches': 0, 'controls': 0, 'cancels': 0, 'actions': [], 'frames': 0, 'config': None}
                     binding = {'call_record_id': 'fixture-call', 'connection_generation': 7, 'owner': 'ai'}
                     budget = {'limit_usd': 35, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
                               'plan_registration': {'status': 'registered'},
@@ -1021,12 +1021,16 @@ if __name__ == "__main__":
                                         state['cancels'] += 1; state['phase'] = 'finished'
                                     ws.send(json.dumps({'type': 'setup', 'action': action, 'ok': True, **view()}))
                             elif ws.request.path == '/control':
+                                state['controls'] += 1
                                 while True:
                                     proxy = {'available': state['phase'] == 'running', 'revision': state['revision'],
                                              'state': state['proxy'], 'recovery_capable': state['attaches'] == 1 and not fail_attach,
                                              'reflected_audio_after_dispatch': state['proxy'] == 'requested',
                                              'media_sent': state['proxy'] == 'media-sent'}
-                                    ws.send(json.dumps({'type': 'status', 'binding': binding, 'private_proxy': proxy,
+                                    summary = ({'identifiers': {'call_record_id': binding['call_record_id'],
+                                                               'live_session_id': 'fixture-live-session'}}
+                                               if state['phase'] == 'finished' else None)
+                                    ws.send(json.dumps({'type': 'status', 'binding': binding, 'private_proxy': proxy, 'summary': summary,
                                                         'external_caller': {'available': state['phase'] == 'running' and state['attaches'] == 0}}))
                                     try:
                                         cmd = json.loads(ws.recv(timeout=.02))
@@ -1072,7 +1076,7 @@ if __name__ == "__main__":
                         finally:
                             server.shutdown(); thread.join(3)
                         self.assertFalse(thread.is_alive())
-                    self.assertEqual((state['started'], state['attaches'], state['cancels']), (1, 1, 1))
+                    self.assertEqual((state['started'], state['attaches'], state['controls'], state['cancels']), (1, 1, 1, 1))
                     self.assertEqual(state['config']['elapsed'], 120)
                     self.assertEqual(state['config']['usage'], 120)
                     self.assertTrue(state['config']['private_proxy'])
@@ -1082,6 +1086,9 @@ if __name__ == "__main__":
                     self.assertEqual(receipt['final_phase'], 'finished')
                     self.assertTrue(receipt['result']['budget_recorded'])
                     self.assertTrue(receipt['media_thread_stopped'])
+                    self.assertTrue(receipt['session_binding_confirmed'])
+                    self.assertEqual(len(receipt['session_id_sha256']), 64)
+                    self.assertNotIn('fixture-live-session', json.dumps(receipt))
                     if fail_attach:
                         self.assertFalse(receipt['b_media_sent'])
                         self.assertFalse(probe.receipt_succeeded(receipt))
@@ -1093,6 +1100,9 @@ if __name__ == "__main__":
                         self.assertTrue(receipt['b_media_sent'])
                         self.assertTrue(receipt['same_call'])
                         self.assertTrue(probe.receipt_succeeded(receipt))
+                        for change in ({'session_binding_confirmed': False}, {'a_reflected': False},
+                                       {'control_cleanup': 'unconfirmed'}):
+                            self.assertFalse(probe.receipt_succeeded({**receipt, **change}))
                         self.assertGreater(state['frames'], 0)
 
         def test_short_synthetic_runner_rejects_nonmatching_preflight(self):
@@ -1119,11 +1129,14 @@ if __name__ == "__main__":
             with self.assertRaisesRegex(probe.ProbeError, 'stage-deadline'):
                 probe.wait_status(control, lambda _: True, time.monotonic() - 1)
             ws.send.assert_not_called(); ws.recv.assert_not_called()
+            stale = {'summary': {'identifiers': {'call_record_id': 'different', 'live_session_id': 'fixture-session'}}}
+            self.assertIsNone(probe.terminal_session_digest(stale, status['binding']))
 
         def test_private_responses_public_setup_runner_fake_https_and_stop(self):
             """Real setup, runner and Rust call boundary; only network peers are synthetic."""
             from datetime import datetime, timedelta, timezone
             import struct
+            import private_browser_short_trial as probe
             import voice_ai
             import live_trial
             from unittest.mock import Mock
@@ -1295,6 +1308,9 @@ if __name__ == "__main__":
                                 self.assertEqual(pending['attempt_observations'][-1]['private_responses_attempts'], 3)
                                 self.assertTrue(request('cancel')['ok'])
                                 app.lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'finished', 25, 'runner did not stop')
+                                terminal = server.setup.current.status()
+                                self.assertEqual(terminal['summary']['identifiers']['live_session_id'], 'loopback-mock')
+                                self.assertIsNotNone(probe.terminal_session_digest(terminal, binding))
                                 final = ledger.snapshot()
                                 self.assertFalse(final['allowed'])
                                 self.assertEqual(final['attempt_observations'][-1]['private_responses_attempts'], 3)

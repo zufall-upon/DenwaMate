@@ -5,6 +5,8 @@ Register the exact command with the owning operation before executing it. This
 does not make a real telephone call, record audio, or establish human listening.
 """
 import argparse
+from contextlib import ExitStack
+import hashlib
 import json
 import math
 import os
@@ -164,13 +166,25 @@ def wait_status(control, predicate, deadline, *, binding=None, media=None):
     raise ProbeError('stage-deadline')
 
 
+def terminal_session_digest(status, binding):
+    summary = status.get('summary') or {}
+    identity = summary.get('identifiers') or {}
+    session = identity.get('live_session_id')
+    if (identity.get('call_record_id') != binding.get('call_record_id') or
+            not isinstance(session, str) or not 1 <= len(session) <= 512):
+        return None
+    return hashlib.sha256(session.encode('utf-8')).hexdigest()
+
+
 def execute(port):
     origin = f'http://127.0.0.1:{port}'
     receipt = {'kind': 'synthetic-browser-private-short-v1', 'stage': 'preflight', 'started': False,
                'a_reflected': False, 'a_cancelled': False, 'b_media_sent': False,
-               'same_call': False, 'human_listening': 'not-observed', 'natural_call': 'not-observed'}
-    media = None
+               'same_call': False, 'session_binding_confirmed': False,
+               'human_listening': 'not-observed', 'natural_call': 'not-observed'}
+    media = control = binding = None
     started_at = None
+    control_stack = ExitStack()
     with connect(origin.replace('http:', 'ws:') + '/setup', origin=origin, proxy=None,
                  open_timeout=3, close_timeout=1) as setup_ws:
         setup = Setup(setup_ws)
@@ -186,58 +200,59 @@ def execute(port):
             if (prepared.get('ok') is not True or prepared.get('phase') != 'prepared' or
                     prepared.get('private_proxy_selected') is not True or (prepared.get('budget') or {}).get('allowed') is not True):
                 raise ProbeError('prepare-rejected')
-            with connect(origin.replace('http:', 'ws:') + '/control', origin=origin, proxy=None,
-                         open_timeout=3, close_timeout=1) as control_ws:
-                control = Control(control_ws)
-                receipt['stage'] = 'start'
-                started_at = time.monotonic()
-                receipt['start_requested'] = True
-                started = setup.request('start')  # Never repeat even if the reply is lost.
-                if started.get('ok') is not True:
-                    raise ProbeError('start-unconfirmed')
-                receipt['started'] = True
-                # Leave time for the public stop request before the 100s media boundary.
-                media_deadline = started_at + 90
-                status = wait_status(control, lambda s: (s.get('external_caller') or {}).get('available') is True,
-                                     min(media_deadline, started_at + 35))
-                b = status['binding']
-                binding = {'call_record_id': b['call_record_id'], 'connection_generation': b['connection_generation']}
-                media = SyntheticMedia(origin, binding)
-                media.thread.start()  # Exactly one attach, including on failure.
-                if not media.ready.wait(max(0, min(5, media_deadline - time.monotonic()))) or media.error:
-                    raise ProbeError('media-attach-unconfirmed')
-                if not media.clip_done.wait(max(0, min(8, media_deadline - time.monotonic()))) or media.error:
-                    raise ProbeError('synthetic-input-unconfirmed')
-                receipt['stage'] = 'sideband'
-                status = wait_status(control, lambda s: (s.get('private_proxy') or {}).get('available') is True and
-                                     (s.get('private_proxy') or {}).get('recovery_capable') is True,
-                                     min(media_deadline, started_at + 45), binding=binding, media=media)
-                receipt['stage'] = 'a'
-                revision = status['private_proxy']['revision']
-                control.action('proxy-send', status, media_deadline, DIRECTIVE_A)
-                status = wait_status(control, lambda s: (s.get('private_proxy') or {}).get('revision') == revision + 1 and
-                                     (s.get('private_proxy') or {}).get('reflected_audio_after_dispatch') is True,
-                                     media_deadline, binding=binding, media=media)
-                receipt['a_reflected'] = True
-                revision = status['private_proxy']['revision']
-                control.action('proxy-cancel', status, media_deadline)
-                status = wait_status(control, lambda s: (s.get('private_proxy') or {}).get('revision') == revision + 1 and
-                                     (s.get('private_proxy') or {}).get('state') in {'uncertain', 'cancelled'},
-                                     media_deadline, binding=binding, media=media)
-                receipt['a_cancelled'] = True
-                receipt['cancel_state'] = status['private_proxy']['state']
-                receipt['stage'] = 'b'
-                revision = status['private_proxy']['revision']
-                control.action('proxy-send', status, media_deadline, DIRECTIVE_B)
-                wait_status(control, lambda s: (s.get('private_proxy') or {}).get('revision') == revision + 1 and
-                            (s.get('private_proxy') or {}).get('media_sent') is True,
-                            media_deadline, binding=binding, media=media)
-                receipt.update(b_media_sent=True, same_call=True, stage='scenario-observed')
+            control_ws = control_stack.enter_context(connect(origin.replace('http:', 'ws:') + '/control', origin=origin,
+                                                             proxy=None, open_timeout=3, close_timeout=1))
+            control = Control(control_ws)
+            receipt['stage'] = 'start'
+            started_at = time.monotonic()
+            receipt['start_requested'] = True
+            started = setup.request('start')  # Never repeat even if the reply is lost.
+            if started.get('ok') is not True:
+                raise ProbeError('start-unconfirmed')
+            receipt['started'] = True
+            # Leave time for the public stop request before the 100s media boundary.
+            media_deadline = started_at + 90
+            status = wait_status(control, lambda s: (s.get('external_caller') or {}).get('available') is True,
+                                 min(media_deadline, started_at + 35))
+            b = status['binding']
+            binding = {'call_record_id': b['call_record_id'], 'connection_generation': b['connection_generation']}
+            media = SyntheticMedia(origin, binding)
+            media.thread.start()  # Exactly one attach, including on failure.
+            if not media.ready.wait(max(0, min(5, media_deadline - time.monotonic()))) or media.error:
+                raise ProbeError('media-attach-unconfirmed')
+            if not media.clip_done.wait(max(0, min(8, media_deadline - time.monotonic()))) or media.error:
+                raise ProbeError('synthetic-input-unconfirmed')
+            receipt['stage'] = 'sideband'
+            status = wait_status(control, lambda s: (s.get('private_proxy') or {}).get('available') is True and
+                                 (s.get('private_proxy') or {}).get('recovery_capable') is True,
+                                 min(media_deadline, started_at + 45), binding=binding, media=media)
+            receipt['stage'] = 'a'
+            revision = status['private_proxy']['revision']
+            control.action('proxy-send', status, media_deadline, DIRECTIVE_A)
+            status = wait_status(control, lambda s: (s.get('private_proxy') or {}).get('revision') == revision + 1 and
+                                 (s.get('private_proxy') or {}).get('reflected_audio_after_dispatch') is True,
+                                 media_deadline, binding=binding, media=media)
+            receipt['a_reflected'] = True
+            revision = status['private_proxy']['revision']
+            control.action('proxy-cancel', status, media_deadline)
+            status = wait_status(control, lambda s: (s.get('private_proxy') or {}).get('revision') == revision + 1 and
+                                 (s.get('private_proxy') or {}).get('state') in {'uncertain', 'cancelled'},
+                                 media_deadline, binding=binding, media=media)
+            receipt['a_cancelled'] = True
+            receipt['cancel_state'] = status['private_proxy']['state']
+            receipt['stage'] = 'b'
+            revision = status['private_proxy']['revision']
+            control.action('proxy-send', status, media_deadline, DIRECTIVE_B)
+            wait_status(control, lambda s: (s.get('private_proxy') or {}).get('revision') == revision + 1 and
+                        (s.get('private_proxy') or {}).get('media_sent') is True,
+                        media_deadline, binding=binding, media=media)
+            receipt.update(b_media_sent=True, same_call=True, stage='scenario-observed')
         except Exception as error:
             receipt['failure'] = str(error) if isinstance(error, ProbeError) else 'operation-unconfirmed'
         finally:
             # The same public setup socket asks for stop; an uncertain start is
             # never retried and a missing reply is not treated as completion.
+            state = None
             try:
                 if receipt.get('prepare_requested'):
                     receipt['stop_requested'] = setup.request('cancel').get('ok') is True
@@ -256,6 +271,28 @@ def execute(port):
                 receipt['pending_attempts'] = budget.get('pending_attempts')
             except Exception:
                 receipt['collection'] = 'unconfirmed'
+            # Read the terminal public summary through the original control
+            # socket, never by reattaching after a failure or timeout. The
+            # identifier itself stays out of the receipt and ordinary output.
+            try:
+                if control is not None and binding is not None and state and state.get('phase') == 'finished':
+                    until = min(time.monotonic() + 3, (started_at + 125) if started_at is not None else time.monotonic() + 3)
+                    while time.monotonic() < until:
+                        try:
+                            terminal = control.receive(timeout=max(.01, until - time.monotonic()))
+                        except TimeoutError:
+                            break
+                        digest = terminal_session_digest(terminal, binding)
+                        if digest:
+                            receipt['session_binding_confirmed'] = True
+                            receipt['session_id_sha256'] = digest
+                            break
+            except Exception:
+                receipt['session_collection'] = 'unconfirmed'
+            try:
+                control_stack.close()
+            except Exception:
+                receipt['control_cleanup'] = 'unconfirmed'
             if media is not None:
                 media.stop.set()
                 media.thread.join(3)
@@ -268,7 +305,11 @@ def execute(port):
 def receipt_succeeded(receipt):
     final = receipt.get('result') or {}
     usage, elapsed = final.get('usage_seconds'), final.get('elapsed_seconds')
-    return (receipt.get('b_media_sent') is True and receipt.get('final_phase') == 'finished' and
+    return (receipt.get('a_reflected') is True and receipt.get('a_cancelled') is True and
+            receipt.get('b_media_sent') is True and receipt.get('same_call') is True and
+            receipt.get('session_binding_confirmed') is True and receipt.get('control_cleanup') is None and
+            receipt.get('collection') is None and
+            receipt.get('final_phase') == 'finished' and
             final.get('finalization') == 'closed' and final.get('budget_recorded') is True and
             final.get('channel_end_confirmed') is True and final.get('owned_pbx_stopped') is True and
             type(final.get('connection_attempts')) is int and final['connection_attempts'] == 1 and
