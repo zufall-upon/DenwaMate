@@ -1004,7 +1004,11 @@ if __name__ == "__main__":
                     def view():
                         result = ({'reason': 'test-stop', 'finalization': 'closed', 'channel_end_confirmed': True,
                                    'owned_pbx_stopped': True, 'connection_attempts': 1, 'elapsed_seconds': 2,
-                                   'usage_seconds': 1, 'elapsed_limit_exceeded': False, 'budget_recorded': True}
+                                   'usage_seconds': 1, 'elapsed_limit_exceeded': False, 'budget_recorded': True,
+                                   'startup_diagnostic': {'stage': 'session_started', 'failure': 'sideband_unavailable' if fail_attach else None,
+                                       'http_status': None, 'elapsed_seconds': {}, 'sideband': {'phase': 'failed' if fail_attach else 'connected',
+                                       'category': 'http_rejected' if fail_attach else None, 'http_status': 403 if fail_attach else None, 'close_code': None,
+                                       'started_seconds': 1.0, 'duration_seconds': .2}}}
                                   if state['phase'] == 'finished' else None)
                         return {'phase': state['phase'], 'key_state': 'saved', 'test_backend': False,
                                 'private_proxy_selected': True, 'budget': budget, 'result': result}
@@ -1099,6 +1103,9 @@ if __name__ == "__main__":
                     self.assertEqual(receipt['human_listening'], 'not-observed')
                     self.assertEqual(receipt['final_phase'], 'finished')
                     self.assertTrue(receipt['result']['budget_recorded'])
+                    sideband = receipt['result']['startup_diagnostic']['sideband']
+                    self.assertEqual((sideband['phase'], sideband['category'], sideband['http_status']),
+                                     ('failed', 'http_rejected', 403) if fail_attach else ('connected', None, None))
                     self.assertTrue(receipt['media_thread_stopped'])
                     self.assertTrue(receipt['session_binding_confirmed'])
                     self.assertEqual(len(receipt['session_id_sha256']), 64)
@@ -1395,6 +1402,9 @@ if __name__ == "__main__":
                                 self.assertEqual(pending['attempt_observations'][-1]['private_responses_attempts'], 3)
                                 self.assertTrue(request('cancel')['ok'])
                                 app.lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'finished', 25, 'runner did not stop')
+                                startup = server.setup.snapshot()['result']['startup_diagnostic']
+                                self.assertEqual(startup['sideband']['phase'], 'connected')
+                                self.assertIsNone(startup['sideband']['category'])
                                 terminal = server.setup.current.status()
                                 self.assertEqual(terminal['summary']['identifiers']['live_session_id'], 'loopback-mock')
                                 self.assertIsNotNone(probe.terminal_session_digest(terminal, binding))
@@ -2140,6 +2150,10 @@ if __name__ == "__main__":
             for thread in threads: thread.start()
             for thread in threads: thread.join(5); self.assertFalse(thread.is_alive())
             self.assertEqual((len(wins), len(losses)), (1, 1))
+            token = account.reserve_private(wins[0])
+            self.assertTrue(account.settle_private(wins[0], token, {'response_id': 'fixture-second-private',
+                'usage': {'input_tokens': 20, 'output_tokens': 3, 'total_tokens': 23,
+                          'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0}}}))
             account.finish(wins[0], {'connection_attempts': 1, 'finalization': 'unconfirmed',
                                      'usage_seconds': None, 'backend_usage': []})
             future = base + timedelta(seconds=3)
@@ -2149,7 +2163,61 @@ if __name__ == "__main__":
                 self.assertFalse(account.snapshot()['allowed'])
                 with self.assertRaises(ValueError): account.register_plan(successor_plan)
                 with self.assertRaises(ValueError): account.register_plan({**captured, 'calls': captured['calls'] + 1})
-            self.assertEqual(account.snapshot()['record_references'][-2]['id'], first)
+                twice_view = account.snapshot()
+                next_plan = copy.deepcopy(original_plan)
+                plan_browser_trial._capture_observation(next_plan, twice_view)
+                next_plan['successor'] = twice_view['successor_context']
+                self.assertIsInstance(next_plan['successor'], dict)
+                for change in (
+                    {**next_plan, 'successor': {**next_plan['successor'], 'prior_attempt_id': first}},
+                    {**next_plan, 'successor': {**next_plan['successor'], 'parent_revision': '0' * 32}},
+                    {**next_plan, 'calls': next_plan['calls'] + 1},
+                    {**next_plan, 'conditions': {**next_plan['conditions'], 'runtime_sha256': '0' * 64}},
+                    {**next_plan, 'historical_risk': {**next_plan['historical_risk'], 'source_sha256': 'c' * 64}},
+                ):
+                    with self.assertRaises(ValueError): account.register_plan(change)
+                    self.assertFalse(account.snapshot()['allowed'])
+                account.register_plan(next_plan)
+                account.reconcile(after)
+                twice = account.snapshot()
+                self.assertTrue(twice['allowed'], twice)
+                # Both separate approved reservations remain, but the root
+                # historical stress is not recursively counted twice.
+                self.assertEqual(twice['historical_risk_live_usd'], view['historical_risk_live_usd'])
+                self.assertEqual(twice['historical_risk_responses_usd'], view['historical_risk_responses_usd'])
+                self.assertAlmostEqual(twice['previous_exposure_live_usd'], 2 * view['previous_exposure_live_usd'])
+                private_reserve = ((api_budget.PRIVATE_RESPONSE_INPUT_TOKENS * .55 +
+                                    api_budget.OUTPUT_TOKENS * 1.65) * api_budget.PRIVATE_RESPONSE_CALLS / 1000000)
+                self.assertAlmostEqual(twice['previous_exposure_responses_usd'],
+                                       2 * view['previous_exposure_responses_usd'] + private_reserve)
+                third = account.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **trial_settings)
+                with self.assertRaises(ValueError):
+                    account.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **trial_settings)
+                account.finish(third, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                       'usage_seconds': None, 'backend_usage': []})
+            self.assertEqual(account.snapshot()['record_references'][-3]['id'], first)
+
+            # An observation that makes a two-exposure successor exceed the
+            # cumulative ceiling must block the next start as well.
+            high, high_original, high_latest, _, high_settings, _ = successor_fixture('successor-two-high')
+            high_first = copy.deepcopy(high_original)
+            plan_browser_trial._capture_observation(high_first, high.snapshot())
+            high_first['successor'] = high.snapshot()['successor_context']
+            high.register_plan(high_first); high.reconcile(high_latest)
+            high_second = high.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **high_settings)
+            high.finish(high_second, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                      'usage_seconds': None, 'backend_usage': []})
+            with patch('api_budget._now', return_value=future):
+                high_after = self.aggregate_fixture(high, amount='34.90', period_end=stamp(future), observed_at=stamp(future))
+                high.reconcile(high_after)
+                high_next = copy.deepcopy(high_original)
+                high_view = high.snapshot()
+                plan_browser_trial._capture_observation(high_next, high_view)
+                high_next['successor'] = high_view['successor_context']
+                high.register_plan(high_next); high.reconcile(high_after)
+                self.assertEqual(high.snapshot()['reason'], 'insufficient')
+                with self.assertRaises(ValueError):
+                    high.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **high_settings)
 
             costly, costly_original, costly_latest, _, costly_settings, _ = successor_fixture('successor-over-limit', '34.90')
             costly_view = costly.snapshot()

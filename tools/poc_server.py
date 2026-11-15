@@ -514,7 +514,13 @@ class LiveMediaPeer:
 
     def _attach_reflection(self):
         from private_audio import ReflectedRelay
-        connection = self.ai._private_reflection_connect(self.ai.session_id)
+        self.ai.startup_diagnostic.sideband_begin()
+        try:
+            connection = self.ai._private_reflection_connect(self.ai.session_id)
+        except Exception as error:
+            self.ai.startup_diagnostic.sideband_end(error)
+            raise
+        self.ai.startup_diagnostic.sideband_end()
         relay = ReflectedRelay(connection, self._deliver_output,
                                lambda: self.gate('reflected Live route unavailable', fault_code='live-receive'))
         with self.lock:
@@ -848,6 +854,7 @@ class LiveMediaPeer:
             # while the human route is already carrying media.
             self.route_error = self.error
             self.active = False
+            self.ai.startup_diagnostic.sideband_retire()
             if self.reflection is not None:
                 self.reflection.stopped.set()
             self.pre_address_audio.clear()

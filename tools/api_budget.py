@@ -362,7 +362,7 @@ def _prior_risk_plan(data):
 
 
 def _successor_parent(plan, data):
-    """Validate the one permitted successor against durable prior state.
+    """Validate one successor boundary against durable prior state.
 
     This is an estimate of exposure, not proof of a provider-side spending cap.
     The old economic identity and its consumed record are never removed.
@@ -372,7 +372,7 @@ def _successor_parent(plan, data):
     successor = plan.get('successor')
     parent = _prior_risk_plan(data)
     current = data.get('reconciliation')
-    if (data.get('version') != 6 or not records or not parent or 'successor' in parent or
+    if (data.get('version') != 6 or not records or not parent or
             not isinstance(successor, dict) or successor.get('parent_revision') != parent['revision'] or
             successor.get('prior_attempt_id') != ids[-1] or plan['record_ids'] != ids or
             not (_risk_plan_identities(parent) & set(data.get('consumed_risk_plans', []))) or
@@ -437,29 +437,55 @@ def _successor_offer(data):
                      'conditions': {**parent['conditions'], 'runtime_sha256': _LOADED_FINGERPRINT},
                      'historical_risk': {**parent['historical_risk'],
                                          'observation': {k: current[k] for k in OBSERVATION_FIELDS}}}
-        _successor_parent(candidate, data)
+        _successor_exposure(candidate, data)
         return ref
     except (KeyError, TypeError, ValueError):
         return None
 
 
 def _successor_exposure(plan, data):
-    """Keep old historical stress and the previous reservation separate."""
-    parent, journal = _successor_parent(plan, data)
-    prefix = data['attempts'][:-1]
+    """Count the original stress once and each consumed trial reservation once."""
     journals = data.get('private_journals', {})
-    historic_live, historic_response, effective = _historical_risk(parent, prefix, journals)
-    _, observed_input, observed_calls = _observed_floor(prefix, journals)
-    old_effective = {**parent, 'input_tokens': max(parent['input_tokens'], observed_input),
-                     'calls': max(parent['calls'], observed_calls)}
-    live, responses, delay_live, delay_responses = _delayed_components(old_effective)
-    # A sealed durable journal with no leases proves that this specific private
-    # Responses allowance was never issued. It says nothing about managed calls.
-    if not journal['attempts']:
-        plain = {**old_effective, 'conditions': {k: v for k, v in old_effective['conditions'].items()
-                                                  if k not in PRIVATE_RESPONSE_CONDITIONS}}
-        responses = _projection(plain)[1]
-    return historic_live, historic_response, effective, live + delay_live, responses + delay_responses
+    consumed = set(data.get('consumed_risk_plans', []))
+    view, current = data, plan
+    previous_live = previous_responses = Decimal(0)
+    seen = set()
+    while 'successor' in current:
+        parent, journal = _successor_parent(current, view)
+        record = view['attempts'][-1]
+        if record['id'] in seen:
+            raise ValueError('duplicate successor exposure')
+        seen.add(record['id'])
+        prefix = view['attempts'][:-1]
+        _, observed_input, observed_calls = _observed_floor(prefix, journals)
+        old_effective = {**parent, 'input_tokens': max(parent['input_tokens'], observed_input),
+                         'calls': max(parent['calls'], observed_calls)}
+        live, responses, delay_live, delay_responses = _delayed_components(old_effective)
+        # A sealed journal without leases proves only this private allowance
+        # was unused; it does not prove managed or Live usage was zero.
+        if not journal['attempts']:
+            plain = {**old_effective, 'conditions': {k: v for k, v in old_effective['conditions'].items()
+                                                      if k not in PRIVATE_RESPONSE_CONDITIONS}}
+            responses = _projection(plain)[1]
+        previous_live += live + delay_live
+        previous_responses += responses + delay_responses
+        if 'successor' not in parent:
+            historic_live, historic_response, effective = _historical_risk(parent, prefix, journals)
+            return historic_live, historic_response, effective, previous_live, previous_responses
+        boundary = _boundary_identity(parent['record_ids'])
+        if boundary not in consumed:
+            raise ValueError('successor consumed boundary unavailable')
+        # Reconstruct the saved observation at this *past* boundary only for
+        # validation; never mutate the durable ledger or release its right.
+        matching = [item for item in data.get('reconciliation_history', [])
+                    if item.get('kind') == 'aggregate-v1' and item.get('plan') == parent and
+                    set(item.get('records', [])) == set(parent['record_ids'])]
+        if not matching:
+            raise ValueError('successor observation provenance unavailable')
+        view = {**data, 'attempts': prefix, 'reconciliation': matching[-1],
+                'consumed_risk_plans': [ident for ident in data['consumed_risk_plans'] if ident != boundary]}
+        current = parent
+    raise ValueError('successor provenance unavailable')
 
 
 def _validate_reconciliation(item, records):
@@ -1250,7 +1276,7 @@ class BudgetLedger:
             if plan and 'historical_risk' in plan:
                 boundary_identity = _boundary_identity(plan['record_ids'])
                 if 'successor' in plan:
-                    _successor_parent(plan, data)
+                    _successor_exposure(plan, data)
                     risk_identity = boundary_identity
                 else:
                     risk_identity = _risk_plan_identity(plan)
@@ -1292,7 +1318,7 @@ class BudgetLedger:
                                                                 for p in provenance)):
                     raise ValueError('consumed history lacks plan provenance')
                 if 'successor' in item:
-                    _successor_parent(item, data)
+                    _successor_exposure(item, data)
                 else:
                     if _risk_plan_identities(item) & set(data.get('consumed_risk_plans', [])):
                         raise ValueError('historical risk plan already consumed')

@@ -130,6 +130,7 @@ class LiveContractTests(unittest.TestCase):
 
     def test_sideband_attach_failure_keeps_only_safe_startup_classification(self):
         import poc_server
+        from voice_ai import StartupDiagnostics, clean_startup_diagnostic
         secret = 'fixture-secret-in-provider-error'
         adapter = OpenAILiveAdapter(poc_server.MockLiveTransport())
         def fail(_session_id):
@@ -141,11 +142,33 @@ class LiveContractTests(unittest.TestCase):
             self.assertTrue(peer.startup_ready.wait(3))
             diagnostic = adapter.startup_diagnostic.snapshot()
             self.assertEqual(diagnostic['failure'], 'sideband_unavailable')
+            self.assertEqual(diagnostic['sideband']['phase'], 'failed')
+            self.assertEqual(diagnostic['sideband']['category'], 'unknown')
             self.assertNotIn(secret, json.dumps(diagnostic))
             self.assertFalse(peer.active)
             self.assertEqual(peer.route_error, 'reflected Live route unavailable')
         finally:
             peer.close()
+        from websockets.exceptions import ConnectionClosed
+        from websockets.frames import Close
+        for error, category, status, close in ((TimeoutError(secret), 'timeout', None, None),
+                                               (InvalidStatus(Response(403, secret, {})), 'http_rejected', 403, None),
+                                               (ConnectionClosed(Close(1008, secret), None), 'closed', None, 1008)):
+            with self.subTest(category=category), patch('websockets.sync.client.connect', side_effect=error):
+                trace = StartupDiagnostics(); trace.mark('connect_attempt'); trace.sideband_begin()
+                with self.assertRaises(RuntimeError) as caught:
+                    OpenAILiveAdapter.connect_authorized_sideband('fixture-session', api_key=secret, allow_network=True)
+                trace.sideband_end(caught.exception)
+                diag = trace.snapshot()['sideband']
+                self.assertEqual((diag['phase'], diag['category'], diag['http_status']), ('failed', category, status))
+                self.assertEqual(diag['close_code'], close)
+                self.assertIsNotNone(diag['started_seconds'])
+                self.assertIsNotNone(diag['duration_seconds'])
+                self.assertNotIn(secret, json.dumps(diag))
+        malformed = clean_startup_diagnostic({'sideband': {'phase': 'failed', 'category': {},
+            'started_seconds': 10**1000, 'duration_seconds': True}})
+        self.assertIsNone(malformed['sideband']['category'])
+        self.assertIsNone(malformed['sideband']['started_seconds'])
 
     def test_reflected_audio_module_is_in_existing_source_bundle(self):
         from make_windows_bundle import FILES

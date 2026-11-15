@@ -493,7 +493,28 @@ def clean_startup_diagnostic(value):
         times[name] = round(item, 3) if valid else None
         if valid:
             previous = item
-    return {"stage": stage, "failure": failure, "http_status": status, "elapsed_seconds": times}
+    result = {"stage": stage, "failure": failure, "http_status": status, "elapsed_seconds": times}
+    sideband = value.get('sideband')
+    if type(sideband) is dict:
+        phase = sideband.get('phase')
+        phase = phase if phase in ('connecting', 'connected', 'failed', 'retired') else None
+        category = sideband.get('category')
+        category = category if phase == 'failed' and type(category) is str and category in STARTUP_FAILURES | {'closed'} else None
+        http = sideband.get('http_status')
+        http = http if category == 'http_rejected' and type(http) is int and 100 <= http <= 599 else None
+        close = sideband.get('close_code')
+        close = close if category == 'closed' and type(close) is int and 1000 <= close <= 4999 else None
+        def duration(key):
+            item = sideband.get(key)
+            try:
+                return round(item, 3) if type(item) in (int, float) and math.isfinite(item) and 0 <= item <= 86400 else None
+            except OverflowError:
+                return None
+        if phase is not None:
+            result['sideband'] = {'phase': phase, 'category': category, 'http_status': http,
+                                  'close_code': close, 'started_seconds': duration('started_seconds'),
+                                  'duration_seconds': duration('duration_seconds')}
+    return result
 
 
 class StartupDiagnostics:
@@ -505,6 +526,36 @@ class StartupDiagnostics:
         self.failure = None
         self.http_status = None
         self.times = {}
+        self.sideband = None
+        self.sideband_started = None
+
+    def sideband_begin(self):
+        with self.lock:
+            if self.sideband is None:
+                now = time.monotonic()
+                self.sideband_started = now
+                self.sideband = {'phase': 'connecting', 'category': None, 'http_status': None,
+                                 'close_code': None, 'started_seconds': now - self.origin if self.origin is not None else None,
+                                 'duration_seconds': None}
+
+    def sideband_end(self, error=None):
+        with self.lock:
+            if self.sideband is None or self.sideband['phase'] != 'connecting':
+                return
+            self.sideband['duration_seconds'] = time.monotonic() - self.sideband_started
+            if error is None:
+                self.sideband['phase'] = 'connected'
+                return
+            safe = getattr(error, '_sideband_failure', None)
+            if not isinstance(safe, tuple) or len(safe) != 3:
+                safe = ('unknown', None, None)
+            self.sideband.update(phase='failed', category=safe[0], http_status=safe[1], close_code=safe[2])
+
+    def sideband_retire(self):
+        with self.lock:
+            if self.sideband is not None and self.sideband['phase'] == 'connecting':
+                self.sideband['duration_seconds'] = time.monotonic() - self.sideband_started
+                self.sideband['phase'] = 'retired'
 
     def mark(self, stage):
         if stage not in STARTUP_STAGES:
@@ -539,7 +590,8 @@ class StartupDiagnostics:
     def snapshot(self):
         with self.lock:
             return clean_startup_diagnostic({"stage": self.stage, "failure": self.failure,
-                                             "http_status": self.http_status, "elapsed_seconds": dict(self.times)})
+                                             "http_status": self.http_status, "elapsed_seconds": dict(self.times),
+                                             "sideband": dict(self.sideband) if self.sideband else None})
 
 
 class Transport(Protocol):
@@ -851,8 +903,15 @@ class OpenAILiveAdapter:
                            additional_headers={'Authorization': 'Bearer ' + api_key},
                            ssl=ssl.create_default_context(), proxy=None, compression=None,
                            open_timeout=open_timeout, close_timeout=1, max_size=262144, logger=logger)
-        except Exception:
-            raise RuntimeError('Live sideband connection preparation failed') from None
+        except Exception as error:
+            category, status = startup_failure(error)
+            close_code = None
+            if isinstance(error, ConnectionClosed):
+                category = 'closed'
+                close_code = getattr(getattr(error, 'rcvd', None), 'code', None)
+            safe_error = RuntimeError('Live sideband connection preparation failed')
+            safe_error._sideband_failure = (category, status, close_code)
+            raise safe_error from None
 
     def send(self, event, *, continuation_context=None):
         kind = event.get('type')
