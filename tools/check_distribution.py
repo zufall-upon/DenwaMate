@@ -636,6 +636,7 @@ class DistributionTests(unittest.TestCase):
         self.assertTrue((pythonpath / 'websockets/__init__.py').is_file())
 
     def test_installer_refuses_incompatible_existing_python_and_runtime(self):
+        import installer_deps
         revision = 'c' * 40
         contents = self.working_contents(revision)
         archive = self.root / 'package.tar.gz'
@@ -665,6 +666,40 @@ class DistributionTests(unittest.TestCase):
         self.assertIn('incompatible or broken', result.stderr)
         self.assertEqual((bad / '__init__.py').read_text(), '__version__ = "0.0"\n')
         self.assertFalse((private / '.sortie-env/websockets-15.0.1').exists())
+        # A SONAME reported as installed is not "missing", even if that
+        # library is broken. Do not fetch a private replacement for it.
+        isolated = self.root / 'library selection'
+        isolated.mkdir(mode=0o700)
+        selection = []
+        def select(args, **kwargs):
+            if args[:2] == ['ldconfig', '-p']:
+                return subprocess.CompletedProcess(args, 0, stdout='libcap.so.2 (libc6,x86-64) => /broken/libcap.so.2\n')
+            if args[:2] == ['apt-get', 'download']:
+                selection.extend(args[2:])
+                raise subprocess.CalledProcessError(1, args)
+            self.fail('unexpected dependency selection command')
+        with patch.object(installer_deps.subprocess, 'run', side_effect=select):
+            with self.assertRaises(subprocess.CalledProcessError):
+                installer_deps.prepare_runtime(isolated)
+        self.assertIn('liburiparser1=0.9.8+dfsg-2build1', selection)
+        self.assertNotIn('libcap2=1:2.75-10ubuntu2', selection)
+        self.assertFalse((isolated / '.sortie-env/runtime').exists())
+        self.assertEqual((runtime / 'sentinel').read_text(), 'preserve')
+
+        # Preserve loader diagnostics from an incompatible existing runtime.
+        broken = self.root / 'broken runtime'
+        for name in ('usr/sbin/asterisk', 'usr/lib/x86_64-linux-gnu/asterisk/modules/app_audiosocket.so',
+                     'usr/lib/x86_64-linux-gnu/asterisk/modules/chan_pjsip.so',
+                     'usr/share/asterisk/documentation/core-en_US.xml'):
+            item = broken / name
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_text('fixture')
+        failure = subprocess.CompletedProcess(['ldd'], 1, stdout='', stderr='libcap.so.2: file too short\n')
+        with patch.object(installer_deps.subprocess, 'run', return_value=failure) as probe:
+            with self.assertRaisesRegex(RuntimeError, 'libcap.so.2: file too short'):
+                installer_deps.runtime_ok(broken)
+        self.assertEqual(probe.call_args.args[0][0], 'ldd')
+        self.assertEqual((broken / 'usr/sbin/asterisk').read_text(), 'fixture')
 
     def test_missing_transitive_library_is_downloaded_into_private_runtime(self):
         revision = 'e' * 40
@@ -683,6 +718,8 @@ class DistributionTests(unittest.TestCase):
         shim = bin_dir / 'ldconfig'
         original = shutil.which('ldconfig')
         self.assertIsNotNone(original)
+        cache = subprocess.check_output([original, '-p'], text=True)
+        cap_available = any(line.split()[0] == 'libcap.so.2' for line in cache.splitlines() if '=>' in line)
         shim.write_text('#!/bin/sh\n"' + original + '" -p | grep -v "liburiparser.so.1 "\n')
         shim.chmod(0o700)
         env = {**os.environ, 'HOME': str(home), 'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
@@ -693,10 +730,13 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         library = private / '.sortie-env/runtime/usr/lib/x86_64-linux-gnu/liburiparser.so.1'
         self.assertTrue(library.is_file())
+        cap = private / '.sortie-env/runtime/usr/lib/x86_64-linux-gnu/libcap.so.2'
+        self.assertEqual(cap.is_file(), not cap_available)
         self.assertFalse((private / '.sortie-env/runtime/usr/lib/rust-1.93/bin/rustc').exists())
         result = subprocess.run(['sh', str(package / 'uninstall.sh')], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(library.is_file())
+        self.assertEqual(cap.is_file(), not cap_available)
 
     def git_response(self, *, bad_mode=False, wrong_head=False, changed_blob=False):
         ids = {name: blob_id(data) for name, data in FIXTURES.items()}

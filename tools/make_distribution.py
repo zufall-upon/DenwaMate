@@ -54,7 +54,7 @@ REVIEWED_SHA256 = {
     'Uninstall.ps1': 'eda3d2e21845212a22de41bfe4ffd124410f3da4b737ece37034750cf948e0ce',
     'Windows.ps1': '23dc96bf17a5b938e05611c8e9b6dfbbd48be0e2ec1f0c5735cfa867ed70f4a4',
     'tools/installer.py': 'f65d878a5afba10655f8a616fa9629900a01ec3a4b2ec6700e028a89f453cacc',
-    'tools/installer_deps.py': '98535891a0d48429cd24e1956a0aedcc5b587e3a4ddc152d187decd85793cd76',
+    'tools/installer_deps.py': 'f1402b673ae67f1e74533dd8debf2d4b43dabd7bc49130b3d971b5b742b5ef6c',
     'docs/distribution.md': '6db9ad527f65d64b78325760f507154f8c5b77a9a25264c9b301cefd114ce914',
     'src/main.rs': 'c12c31531df3d605c087e2aad159651067d0a62a708f2f1e4bc410dd5d06ee92',
     'web/app.js': 'f621a2750d0dc4887634eba7812685da19d9e5a044e892f02c0405d8dd321ee8',

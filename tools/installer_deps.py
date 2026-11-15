@@ -31,6 +31,7 @@ OPTIONAL_LIBS = (
     ('libffi.so.8', 'libffi8=3.5.2-4', '4a7423124bbd459c0aa38b7389ec7802fa6899654767a95fc27de70967fedd48'),
     ('libbsd.so.0', 'libbsd0=0.12.2-2build2', '62019928a6baeaba8d12d2d4cb7c1e4c9a9550a1eb4541b8de0cacfeae1d09e3'),
     ('libmd.so.0', 'libmd0=1.1.0-2build4', 'da684bb562e167721ae38366586aaee0b4cc580b9ee6d0220128b15ef9c5be75'),
+    ('libcap.so.2', 'libcap2=1:2.75-10ubuntu2', '150603a0792b1d22aa0bde0a26c27b413018c799284003e4b43cba587a5b3a18'),
     ('libzstd.so.1', 'libzstd1=1.5.7+dfsg-3', '34365d611ccf1f717f90a92fbe52ed96ae1829ab9be363c68a83563322797f8f'),
     ('libtinfo.so.6', 'libtinfo6=6.6+20251231-1', '42705a701a98d84c203c6f96f08c6fd6a29a1ef978683e1ffbf0e27535b20ddb'),
     ('libz.so.1', 'zlib1g=1:1.3.dfsg+really1.3.1-1ubuntu3.2', '10084666f747247550c3e82f9a12cbfd9184c19241a42eb34d8893ecb8e03b35'),
@@ -96,13 +97,14 @@ def runtime_ok(runtime):
     if not runtime.is_dir() or any(not (runtime / name).is_file() for name in required):
         return False
     env = {**os.environ, 'LD_LIBRARY_PATH': str(runtime / 'usr/lib/x86_64-linux-gnu')}
+    for name in required[:3]:
+        result = subprocess.run(['ldd', str(runtime / name)], env=env, capture_output=True, text=True, timeout=15)
+        if result.returncode or 'not found' in result.stdout or 'not found' in result.stderr:
+            fail('A required system shared library is unavailable or incompatible: ' + name + '\n'
+                 + result.stdout + result.stderr)
     result = subprocess.run([str(runtime / required[0]), '-V'], env=env, capture_output=True, text=True, timeout=15)
     if result.returncode or '22.5.2' not in result.stdout:
         return False
-    for name in required[:3]:
-        result = subprocess.run(['ldd', str(runtime / name)], env=env, capture_output=True, text=True, timeout=15)
-        if result.returncode or 'not found' in result.stdout:
-            fail('A required system shared library is unavailable: ' + name + '\n' + result.stdout)
     return True
 
 
