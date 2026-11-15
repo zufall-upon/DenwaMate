@@ -12,6 +12,7 @@ import base64
 import copy
 from collections import deque
 import json
+import os
 from pathlib import Path
 import queue
 import re
@@ -887,17 +888,29 @@ class Console:
         self.closed = False
         self.pending_processes = []
         self.binary = workspace / "bridge"
+        self._bridge_manifest = None
         try:
-            args = [str(lab.RUSTC), "--edition=2021", str(lab.ROOT / "src/main.rs"), "-o", str(self.binary)]
-            compiler = subprocess.Popen(args, env=lab.ENV)
-            try:
-                code = compiler.wait(timeout=90)
-            except subprocess.TimeoutExpired:
-                _UNCONFIRMED_COMPILERS.append((compiler, workspace))
-                print("compiler exit unconfirmed; held pid=" + str(compiler.pid) + " workspace=" + str(workspace), file=sys.stderr)
-                raise
-            if code:
-                raise subprocess.CalledProcessError(code, args)
+            expected = os.environ.get("DENWAMATE_INSTALLED_MANIFEST_SHA256")
+            if expected or (lab.ROOT / "DISTRIBUTION.json").exists():
+                import installer
+                data, raw = installer.bundle(lab.ROOT)
+                actual = installer.digest(raw)
+                installer.require(not expected or actual == expected, "Installed distribution manifest changed")
+                self._bridge_manifest = actual
+                self.binary = lab.ROOT / "libexec/bridge"
+                installer.verify_bridge(lab.ROOT, data)
+            else:
+                # Development and legacy test entrypoints retain their existing compiler path.
+                args = [str(lab.RUSTC), "--edition=2021", str(lab.ROOT / "src/main.rs"), "-o", str(self.binary)]
+                compiler = subprocess.Popen(args, env=lab.ENV)
+                try:
+                    code = compiler.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    _UNCONFIRMED_COMPILERS.append((compiler, workspace))
+                    print("compiler exit unconfirmed; held pid=" + str(compiler.pid) + " workspace=" + str(workspace), file=sys.stderr)
+                    raise
+                if code:
+                    raise subprocess.CalledProcessError(code, args)
         except BaseException:
             self.human.close()
             raise
@@ -1016,6 +1029,11 @@ class Console:
         """Common bounded media/session preparation, independent of telephony."""
         ai, bridge = None, None
         try:
+            if self._bridge_manifest is not None:
+                import installer
+                data, raw = installer.bundle(lab.ROOT)
+                installer.require(installer.digest(raw) == self._bridge_manifest, "Installed distribution manifest changed")
+                installer.verify_bridge(lab.ROOT, data)
             if deferred_ai_port is None:
                 ai = self.make_peer(scenario, self.transport_mode())
             live = getattr(self, "live_greeting", getattr(self, "live_mode", False) or self.transport_mode() == "runner-injected")

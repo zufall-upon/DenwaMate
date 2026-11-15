@@ -14,22 +14,15 @@ import zipfile
 PACKAGES = {
     'asterisk_1%3a22.5.2~dfsg+~cs6.15.60671435-1_amd64.deb': '5f3f1ba3c3f8557eb40cb136bfac735c33c3f6c8310b9008d9481f8b81561ce9',
     'asterisk-modules_1%3a22.5.2~dfsg+~cs6.15.60671435-1_amd64.deb': '1a6c64199fa5d87f411967cbf6410bd12f9236dd32d0e4e9729cba4cce1bf5fb',
-    'rustc-1.93_1.93.1+dfsg-0ubuntu6_amd64.deb': 'b9e85cdaa060bea3d41c776a457420acbc771601bec9bb4402dfa3b074bead7c',
-    'libstd-rust-1.93_1.93.1+dfsg-0ubuntu6_amd64.deb': 'df63365a59b50263d9bc4d4d40f6d3b6ca86a1f08f6657e1209e6fef915b469d',
-    'libstd-rust-1.93-dev_1.93.1+dfsg-0ubuntu6_amd64.deb': 'a66558d9699e5b0a636ee9d86c9ccf4c3f7416d85dbfb89ffded99ce0192571a',
 }
 APT_PACKAGES = (
     'asterisk=1:22.5.2~dfsg+~cs6.15.60671435-1',
     'asterisk-modules=1:22.5.2~dfsg+~cs6.15.60671435-1',
-    'rustc-1.93=1.93.1+dfsg-0ubuntu6',
-    'libstd-rust-1.93=1.93.1+dfsg-0ubuntu6',
-    'libstd-rust-1.93-dev=1.93.1+dfsg-0ubuntu6',
 )
 # Only absent SONAMEs are added. Existing, possibly incompatible libraries are
 # never described as missing or replaced; runtime validation still fails closed.
 OPTIONAL_LIBS = (
     ('liburiparser.so.1', 'liburiparser1=0.9.8+dfsg-2build1', '5b277b46cb02f35e7dc473a24e14528046cd31790560fba548750b3f049313fa'),
-    ('libLLVM.so.21.1', 'libllvm21=1:21.1.8-6ubuntu1', '9e758998dcb4aa27abbe64f2dee7bc490d9eb0721afa334a82a2b1bf6c7648f9'),
     ('libxml2.so.16', 'libxml2-16=2.15.2+dfsg-0.1ubuntu0.3', 'e82ce35fd61483c1febf83232e76e54a296a6a78391983a24a904ff640b75c09'),
     ('libxslt.so.1', 'libxslt1.1=1.1.45-0.1', 'd2ad5edf215939cc0fe74ca6cb9910060915233032a7c7074d4f206702c802a1'),
     ('libjansson.so.4', 'libjansson4=2.14-2build4', '1dc986ac3cf112384919d1a339a952e8a86bede9890a4489c016fdc266a036ca'),
@@ -90,48 +83,23 @@ def check_os(require_wsl):
         fail('Ubuntu 26.04 amd64 is required. No system settings were changed.')
     if require_wsl and 'microsoft-standard-wsl2' not in platform.release().lower():
         fail('The selected distribution is not WSL2. Existing WSL settings were not changed.')
-    for program in ('dpkg', 'dpkg-deb', 'apt-get', 'cc', 'ldd', 'ldconfig'):
+    for program in ('dpkg', 'dpkg-deb', 'apt-get', 'ldd', 'ldconfig'):
         if not shutil.which(program):
             fail('Required system tool is missing: ' + program + '. Install it using your normal OS administration process.')
 
 
-def check_compiler(private):
-    """Check the actual cc selected by rustc, without replacing an existing tool."""
-    compiler = shutil.which('cc')
-    if not compiler:
-        fail('Required system tool is missing: cc. No system packages were changed.')
-    base = private / '.sortie-env'
-    private_dir(base)
-    with tempfile.TemporaryDirectory(prefix='compiler-check-', dir=base) as temporary:
-        output = Path(temporary) / 'check'
-        result = subprocess.run([compiler, '-x', 'c', '-', '-o', str(output)],
-                                input='int main(void) { return 0; }\n', text=True,
-                                capture_output=True, timeout=30)
-        if result.returncode:
-            fail('Existing C compiler or linker is unusable; left unchanged: ' + result.stderr)
-        result = subprocess.run([str(output)], capture_output=True, timeout=15)
-        if result.returncode:
-            fail('Existing C compiler produced an unusable executable; left unchanged')
-    return str(Path(compiler).resolve())
-
-
 def runtime_ok(runtime):
     no_symlink(runtime)
-    required = ('usr/sbin/asterisk', 'usr/lib/rust-1.93/bin/rustc',
-                'usr/lib/x86_64-linux-gnu/asterisk/modules/app_audiosocket.so',
+    required = ('usr/sbin/asterisk', 'usr/lib/x86_64-linux-gnu/asterisk/modules/app_audiosocket.so',
                 'usr/lib/x86_64-linux-gnu/asterisk/modules/chan_pjsip.so',
                 'usr/share/asterisk/documentation/core-en_US.xml')
     if not runtime.is_dir() or any(not (runtime / name).is_file() for name in required):
         return False
-    if not list((runtime / 'usr/lib/rust-1.93/lib/rustlib/x86_64-unknown-linux-gnu/lib').glob('libstd-*.rlib')):
-        return False
     env = {**os.environ, 'LD_LIBRARY_PATH': str(runtime / 'usr/lib/x86_64-linux-gnu')}
-    for executable, expected in (('usr/sbin/asterisk', '22.5.2'), ('usr/lib/rust-1.93/bin/rustc', 'rustc 1.93.1')):
-        result = subprocess.run([str(runtime / executable), '--version' if 'rustc' in executable else '-V'],
-                                env=env, capture_output=True, text=True, timeout=15)
-        if result.returncode or expected not in result.stdout:
-            return False
-    for name in (required[0], required[2], required[3]):
+    result = subprocess.run([str(runtime / required[0]), '-V'], env=env, capture_output=True, text=True, timeout=15)
+    if result.returncode or '22.5.2' not in result.stdout:
+        return False
+    for name in required[:3]:
         result = subprocess.run(['ldd', str(runtime / name)], env=env, capture_output=True, text=True, timeout=15)
         if result.returncode or 'not found' in result.stdout:
             fail('A required system shared library is unavailable: ' + name + '\n' + result.stdout)

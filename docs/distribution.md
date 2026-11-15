@@ -4,24 +4,25 @@
 
 ## 同一版の梱包
 
-`.github/workflows/distribution.yml`は`distribution/windows-ubuntu`ブランチへのpushで自動起動し、手動の`workflow_dispatch`も保持する。他のブランチへのpush、タグ、pull requestでは自動起動しない。GitHubの手動起動は既定ブランチにworkflowが存在することが必要。WindowsとUbuntuは同じイベントの完全コミットSHAをcheckoutし、指定SHAとHEADの一致を確認する。明示リストにある通常ファイルのGit blobだけを読み、個別に内容確認したSHA-256と一致したときだけWindows ZIPとUbuntu tar.gzを作る。作業treeの変更・未追跡ファイル・任意ディレクトリ・シンボリックリンクは取り込まない。両方の`DenwaMate/DISTRIBUTION.json`に同じ`source_commit`と各ファイルハッシュを記録する。出力は排他的に新規作成し、既存ファイルを置換しない。
+`.github/workflows/distribution.yml`は`distribution/windows-ubuntu`ブランチへのpushで自動起動し、手動の`workflow_dispatch`も保持する。他のブランチへのpush、タグ、pull requestでは自動起動しない。GitHubの手動起動は既定ブランチにworkflowが存在することが必要。同じイベントの完全コミットSHAをcheckoutし、指定SHAとHEADの一致を確認する。明示リストにある通常ファイルのGit blobだけを読み、個別に内容確認したSHA-256と一致したときだけ梱包する。Ubuntu 26.04 amd64のビルド環境で、そのGit blobからRust 1.93.1でbridgeを一度だけ生成し、同じ実行物と`BRIDGE-BUILD.json`をWindows ZIPとUbuntu tar.gzに入れる。作業treeの変更・未追跡ファイル・任意ディレクトリ・シンボリックリンクは取り込まない。両方の`DenwaMate/DISTRIBUTION.json`に同じ`source_commit`と各ファイルハッシュを記録する。出力は排他的に新規作成し、既存ファイルを置換しない。
 
 対象内容はアプリケーションのRust/Python/Webソース、両OSの導入・起動・削除入口、合成音声fixture、この手引き。秘密・私的費用観測・台帳・録音・履歴・元の実験画像・個人用デスクトップ自動操作・開発専用検査・過去の相談文書は含めない。fixtureの発話・Rust/Python内の模擬受付例は架空の試験入力であり、実通話記録ではない。内容確認済みハッシュは変更検出用で、自動秘密検出や将来の変更の安全性を証明するものではない。含まれるファイルの変更時は内容を再確認して一覧を更新する。
 
-Actionsの各jobは10分以内、artifactの保持は3日で、Releaseは作成しない。pushまたは手動起動は利用枠・費用・保存容量を使い得るため、実行前に本人の許可・権限・対象コミットと追加課金を生じない条件を確認する。quota拒否、未起動、片方だけ成功、成果物取得失敗は両OS配布の成功ではない。新しいOSS repositoryへ移す場合も権限・予算・利用可否を再確認する。タグ作成・Release公開・有料API・実通話は今回の対象外。
+Actionsの梱包jobは15分、Windows入口jobは10分以内、artifactの保持は3日で、Releaseは作成しない。pushまたは手動起動は利用枠・費用・保存容量を使い得るため、実行前に本人の許可・権限・対象コミットと追加課金を生じない条件を確認する。quota拒否、未起動、片方だけ成功、成果物取得失敗は両OS配布の成功ではない。新しいOSS repositoryへ移す場合も権限・予算・利用可否を再確認する。タグ作成・Release公開・有料API・実通話は今回の対象外。
 
 ## 対象と未検証
 
-対象は**Ubuntu 26.04 amd64**とWindowsの**WSL2 Ubuntu 26.04 amd64**。Windowsネイティブ実行形式ではない。梱包runnerのUbuntu 24.04はアプリの対応版ではない。ランタイムは同梱せず、ネットワークで固定版を取得する。`python3`、`dpkg`/`dpkg-deb`、`apt-get`、利用可能なCコンパイラとリンカ（`cc`）、必要なOS共有ライブラリと接続可能なUbuntu package repositoryが必要。OS packageの導入やsudoは行わず、不足や既存コンパイラの故障時は理由を出して停止する。
+対象は**Ubuntu 26.04 amd64**とWindowsの**WSL2 Ubuntu 26.04 amd64**。Windowsネイティブ実行形式ではない。梱包runnerのUbuntu 24.04はアプリの対応版ではない。bridgeは同梱し、Asterisk等はネットワークで固定版を取得する。`python3`、`dpkg`/`dpkg-deb`、`apt-get`、`ldd`/`ldconfig`、必要なOS共有ライブラリと接続可能なUbuntu package repositoryが必要。通常の導入・起動に`cc`や`rustc`は不要。OS packageの導入やsudoは行わず、必要な依存が利用できなければ理由を出して停止する。
 
 検査は同一版・包含/除外と、実際の両形式からの隔離環境での導入・非課金起動・削除・保全を扱う。Windows runnerの梱包やWSL入口の検査は、実Windows/WSL2での導入・起動の代わりではない。実Windows/WSL2、本人のUbuntu実機での新パッケージ確認、ブラウザ聴取、HGW、Bluetooth、実API、実通話、実費、製品としての安全性はそれぞれ別に確認が必要。梱包・CI成功を実機成功や製品完成へ読み替えない。
 
 ```sh
-python3 tools/make_distribution.py windows /path/to/new-windows.zip --revision FULL_COMMIT_SHA
-python3 tools/make_distribution.py ubuntu /path/to/new-ubuntu.tar.gz --revision FULL_COMMIT_SHA
+python3 tools/make_distribution.py ubuntu /path/to/new-ubuntu.tar.gz --revision FULL_COMMIT_SHA --also-windows /path/to/new-windows.zip
 # 旧入口も同じWindows梱包処理。省略時の版はHEAD。
 python3 tools/make_windows_bundle.py /path/to/new-windows.zip --revision FULL_COMMIT_SHA
 ```
+
+配布側のビルドにはUbuntu 26.04 amd64、Rust 1.93.1、C linker、`readelf`が必要。既存の開発用Rust環境を使う場合は`DENWAMATE_BUILD_RUSTC`にその`rustc`の絶対パスを指定できる。`BRIDGE-BUILD.json`は元コミット・ソース/実行物のSHA-256・Rust/linker/libcの版・rustc実行物/Rust標準ライブラリ/linkerのSHA-256・実行したビルド条件・ELFの動的リンカとライブラリ・GLIBC symbol版を記録する。生成時はELFと共有ライブラリ、Ubuntu 26.04での実行を検査し、導入・起動時にも記録とハッシュ、ELF、共有ライブラリを検査する。ハッシュは改変検出であり署名や配布元の真正性の証明ではない。成果は信頼できる経路で取得・照合する。
 
 親ディレクトリは事前に用意する。途中失敗で残った新規ファイルは不完全物として利用しない。取得後は両方のメタデータのコミットとハッシュを照合し、既存treeに混ぜず展開する。`DENWAMATE_PRIVATE`はソースの外のLinux filesystem上の絶対パスを指定し、本人所有0700の私有領域を用いる。
 
@@ -59,7 +60,7 @@ sh uninstall.sh
 
 実際の名前を`wsl --list --verbose`で確認して指定する。導入後は展開物を消してもWSL内の`~/.local/share/DenwaMate/versions/<コミットSHA>/start.sh`と`uninstall.sh`を使用できる。配布物の入口も同じ版だけを対象にする。WSL内のパスまたは`DENWAMATE_INSTALL_ROOT`の絶対パスに空白があっても引用して使う。
 
-既定の導入先は`~/.local/share/DenwaMate/versions/<コミットSHA>`、私有データは従来どおり`$HOME/_temp/DenwaMate`。`DENWAMATE_INSTALL_ROOT`と`DENWAMATE_PRIVATE`は別々の絶対パスに変更できる。導入時の私有領域・runtime・Python・コンパイラを記録し、起動時に別の環境変数で勝手に切り替えない。`DENWAMATE_PORT=8767`等は起動ごとに指定できる。既存サービスを停止せず、port競合時は別portを使う。
+既定の導入先は`~/.local/share/DenwaMate/versions/<コミットSHA>`、私有データは従来どおり`$HOME/_temp/DenwaMate`。`DENWAMATE_INSTALL_ROOT`と`DENWAMATE_PRIVATE`は別々の絶対パスに変更できる。導入時の私有領域・runtime・Pythonを記録し、起動時に別の環境変数で勝手に切り替えない。`DENWAMATE_PORT=8767`等は起動ごとに指定できる。既存サービスを停止せず、port競合時は別portを使う。
 
 固定版Ubuntu debのSHA-256を検査し、私有`.sortie-env/runtime`に展開する。必要な共有ライブラリのうち対応する固定版を用意したものは、システムに欠落している場合だけ私有runtimeに追加する。既存の互換runtimeは再利用し、不完全・非互換ならそのまま停止する。Pythonの既存専用環境またはシステムの`websockets==15.0.1`を再利用する。システムに本当に未導入かつ専用環境がない場合のみ、固定URL・SHA-256のpure Python wheelをライセンス表示と共に私有`.sortie-env`に配置する。既存の別版や壊れた版は未導入と見なさず変更しない。取得物は各提供元のライセンス条件を確認する必要がある。セットアップは有料APIや電話を開始しない。
 

@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -46,6 +47,11 @@ class DistributionTests(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
+    def working_contents(self, revision):
+        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        contents.update(distribution.build_bridge(contents, revision))
+        return contents
+
     def test_real_head_cli_and_legacy_entrypoint_create_reviewed_archives(self):
         revision = subprocess.run(['git', '-C', str(distribution.ROOT), 'rev-parse', '--verify', 'HEAD^{commit}'],
                                   check=True, capture_output=True, text=True).stdout.strip()
@@ -58,19 +64,20 @@ class DistributionTests(unittest.TestCase):
                 output = self.root / ('output-' + target)
                 result = subprocess.run([*command, str(output), '--revision', revision],
                                         capture_output=True, text=True,
-                                        env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=10)
+                                        env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=120)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertTrue(output.is_file())
         output = self.root / 'old-interface.zip'
         result = subprocess.run([sys.executable, str(distribution.ROOT / 'tools/make_windows_bundle.py'), str(output)],
                                 capture_output=True, text=True,
-                                env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=10)
+                                env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}, timeout=120)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(output.is_file())
 
     def test_real_archives_have_complete_application_sources_and_safe_public_imports(self):
         revision = subprocess.check_output(['git', '-C', str(distribution.ROOT), 'rev-parse', 'HEAD'], text=True).strip()
         contents = distribution.git_sources(distribution.ROOT, revision, distribution.SOURCE_FILES, distribution.REVIEWED_SHA256)
+        contents.update(distribution.build_bridge(contents, revision))
         results = []
         all_modules = {path.stem for path in (distribution.ROOT / 'tools').glob('*.py')}
         shipped_modules = {Path(name).stem for name in contents if name.startswith('tools/') and name.endswith('.py')}
@@ -95,7 +102,7 @@ class DistributionTests(unittest.TestCase):
                                for member in archive.getmembers()}
             metadata = json.loads(entries.pop('DISTRIBUTION.json'))
             self.assertEqual(entries, contents)
-            self.assertEqual(set(entries), set(distribution.SOURCE_FILES))
+            self.assertEqual(set(entries), set(distribution.SOURCE_FILES) | {'libexec/bridge', 'BRIDGE-BUILD.json'})
             self.assertEqual(metadata['source_commit'], revision)
             self.assertEqual(metadata['files'], {name: digest(data) for name, data in contents.items()})
             results.append(entries)
@@ -265,6 +272,68 @@ class DistributionTests(unittest.TestCase):
                 distribution.main(['ubuntu', str(self.root / 'blocked')])
         self.assertFalse((self.root / 'blocked').exists())
 
+    def test_bridge_build_provenance_and_revalidation_before_each_use(self):
+        import installer
+        import poc_server
+        revision = 'f' * 40
+        contents = self.working_contents(revision)
+        record = json.loads(contents['BRIDGE-BUILD.json'])
+        self.assertEqual(record['source_commit'], revision)
+        self.assertEqual(record['source_sha256'], digest(contents['src/main.rs']))
+        self.assertEqual(record['binary_sha256'], digest(contents['libexec/bridge']))
+        self.assertIn('1.93.1', record['rustc'])
+        self.assertEqual(record['needed'], ['libc.so.6', 'libgcc_s.so.1'])
+        archive = self.root / 'bridge-test.tar.gz'
+        distribution.write_bundle(archive, 'ubuntu', revision, contents)
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(self.root, filter='data')
+        package = self.root / 'DenwaMate'
+        data, raw = installer.bundle(package)
+        installer.verify_source(package, data)
+        class Human:
+            closed = False
+            port = 12346
+            def close(self):
+                self.closed = True
+        human = Human()
+        with patch.object(poc_server.lab, 'ROOT', package), patch.dict(os.environ, {
+                'DENWAMATE_INSTALLED_MANIFEST_SHA256': digest(raw)}):
+            console = poc_server.Console(self.root, human_factory=lambda: human)
+            self.assertEqual(console.binary, package / 'libexec/bridge')
+            processes = []
+            try:
+                peer, bridge, audio_port, control_port = console.prepare_media(self.root, 'tone', processes,
+                                                                                deferred_ai_port=12345)
+                self.assertIsNone(peer)
+                self.assertGreater(audio_port, 0)
+                self.assertEqual(poc_server.lab.send_control(control_port, 'STOP'), 'stopping')
+                self.assertEqual(bridge.wait(timeout=10), 0)
+                bridge.stdout.close()
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.terminate()
+                        process.wait(timeout=10)
+            # The mode and expected manifest are captured at creation, not
+            # changed by a later environment modification.
+            os.environ['DENWAMATE_INSTALLED_MANIFEST_SHA256'] = '0' * 64
+            console.binary.write_bytes(console.binary.read_bytes() + b'altered')
+            with patch.object(poc_server.subprocess, 'Popen') as spawn:
+                with self.assertRaisesRegex(RuntimeError, 'Packaged bridge changed'):
+                    console.prepare_media(self.root, 'tone', [], deferred_ai_port=1)
+                spawn.assert_not_called()
+            human.close()
+        self.assertTrue(human.closed)
+        # Even a self-consistent file hash cannot make a build record claiming
+        # a different source commit match this distribution.
+        record['source_commit'] = 'e' * 40
+        changed = (json.dumps(record, sort_keys=True) + '\n').encode()
+        (package / 'BRIDGE-BUILD.json').write_bytes(changed)
+        data['files']['BRIDGE-BUILD.json'] = digest(changed)
+        (package / 'libexec/bridge').write_bytes(contents['libexec/bridge'])
+        with self.assertRaisesRegex(RuntimeError, 'Invalid bridge build record'):
+            installer.verify_bridge(package, data)
+
     def test_retained_local_bundles_if_present_match_current_source(self):
         revision = subprocess.check_output(['git', '-C', str(distribution.ROOT), 'rev-parse', 'HEAD'], text=True).strip()
         expected = distribution.git_sources(distribution.ROOT, revision, distribution.SOURCE_FILES, distribution.REVIEWED_SHA256)
@@ -282,7 +351,8 @@ class DistributionTests(unittest.TestCase):
             metadata = json.loads(contents.pop('DISTRIBUTION.json'))
             self.assertEqual(metadata['files'], {name: digest(raw) for name, raw in contents.items()})
             if metadata['source_commit'] == revision:
-                self.assertEqual(contents, expected)
+                self.assertEqual({name: contents[name] for name in expected}, expected)
+                self.assertEqual(set(contents), set(expected) | {'libexec/bridge', 'BRIDGE-BUILD.json'})
 
     def test_real_package_install_start_uninstall_and_data_preservation(self):
         """Exercise committed-blob CLI archives through their public shell entrances."""
@@ -298,11 +368,17 @@ class DistributionTests(unittest.TestCase):
             prior_runtime = None
         for target in ('ubuntu', 'windows'):
             with self.subTest(target=target):
-                archive_path = self.root / (target + '.archive')
-                result = subprocess.run([sys.executable, str(distribution.ROOT / 'tools/make_distribution.py'),
-                                         target, str(archive_path), '--revision', revision],
-                                        capture_output=True, text=True, timeout=30)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                package_dir = os.environ.get('DENWAMATE_TEST_PACKAGE_DIR')
+                if package_dir:
+                    extension = 'tar.gz' if target == 'ubuntu' else 'zip'
+                    archive_path = Path(package_dir) / f'DenwaMate-{revision}-{target}.{extension}'
+                    self.assertTrue(archive_path.is_file(), archive_path)
+                else:
+                    archive_path = self.root / (target + '.archive')
+                    result = subprocess.run([sys.executable, str(distribution.ROOT / 'tools/make_distribution.py'),
+                                             target, str(archive_path), '--revision', revision],
+                                            capture_output=True, text=True, timeout=120)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 extracted = self.root / (target + ' package with spaces')
                 extracted.mkdir()
                 if target == 'windows':
@@ -333,31 +409,85 @@ class DistributionTests(unittest.TestCase):
                 if prior_runtime:
                     env['DENWAMATE_RUNTIME'] = str(prior_runtime)
 
+                # PATH contains actual OS tools but no compiler names. In the
+                # local test, mount over absolute compiler paths too, including
+                # the rustc in a reused legacy runtime. CI additionally runs
+                # this same test inside a compiler-free Ubuntu container.
+                bin_dir = home / 'no compiler tools'
+                bin_dir.mkdir(mode=0o700)
+                for name in ('sh', 'dirname', 'python3', 'dpkg', 'dpkg-deb', 'apt-get', 'ldd',
+                             'ldconfig', 'tar', 'xz', 'zstd', 'gzip', 'ar', 'sed', 'grep',
+                             'cat', 'uname', 'mkdir', 'rm', 'chmod', 'gpgv', 'find', 'sort'):
+                    executable = shutil.which(name)
+                    if executable:
+                        (bin_dir / name).symlink_to(executable)
+                env['PATH'] = str(bin_dir)
+                self.assertIsNone(shutil.which('cc', path=env['PATH']))
+                self.assertIsNone(shutil.which('rustc', path=env['PATH']))
+                isolation = os.environ.get('DENWAMATE_TEST_COMPILER_ISOLATION', 'bwrap')
+                launcher = []
+                if isolation == 'bwrap':
+                    bubblewrap = shutil.which('bwrap')
+                    self.assertIsNotNone(bubblewrap, 'bwrap is required for the compiler-free local test')
+                    launcher = [bubblewrap, '--bind', '/', '/', '--dev', '/dev', '--proc', '/proc']
+                    candidates = [Path('/usr/bin/cc'), Path('/usr/bin/gcc'), Path('/usr/bin/rustc')]
+                    if prior_runtime:
+                        candidates.append(prior_runtime / 'usr/lib/rust-1.93/bin/rustc')
+                    masked = set()
+                    for candidate in candidates:
+                        if candidate.exists():
+                            resolved = str(candidate.resolve())
+                            if resolved not in masked:
+                                launcher.extend(['--ro-bind', '/dev/null', resolved])
+                                masked.add(resolved)
+                    launcher += ['--', '/bin/sh', '-c',
+                                 'test ! -x /usr/bin/cc && test ! -x /usr/bin/gcc && '
+                                 'test ! -x /usr/bin/rustc && exec "$@"', 'compiler-free']
+                elif isolation == 'physical':
+                    self.assertFalse(Path('/usr/bin/cc').exists())
+                    self.assertFalse(Path('/usr/bin/gcc').exists())
+                    self.assertFalse(Path('/usr/bin/rustc').exists())
+                    self.assertIsNone(prior_runtime)
+                else:
+                    self.assertEqual(isolation, 'external')
+
                 def run(script, *, environment=env):
-                    return subprocess.run(['sh', str(script)], env=environment, capture_output=True, text=True, timeout=480)
+                    return subprocess.run([*launcher, '/bin/sh', str(script)], env=environment,
+                                          capture_output=True, text=True, timeout=480)
 
                 installed = root / 'versions' / revision
+                bridge = package / 'libexec/bridge'
+                original_bridge = bridge.read_bytes()
+                bridge.write_bytes(original_bridge + b'altered')
+                result = run(package / 'install.sh')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Distribution file changed: libexec/bridge', result.stderr)
+                self.assertFalse(installed.exists())
+                bridge.write_bytes(original_bridge)
                 result = run(package / 'install.sh')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertTrue((installed / 'uninstall.sh').is_file())
+                if prior_runtime is None:
+                    self.assertFalse((private / '.sortie-env/runtime/usr/lib/rust-1.93/bin/rustc').exists())
                 result = run(package / 'install.sh')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                compiler_bin = home / 'different compiler'
-                compiler_bin.mkdir(mode=0o700)
-                compiler = compiler_bin / 'cc'
-                compiler.write_text('#!/bin/sh\nexec "' + shutil.which('cc') + '" "$@"\n')
-                compiler.chmod(0o700)
-                changed_compiler = {**env, 'PATH': str(compiler_bin) + os.pathsep + env['PATH']}
-                result = run(package / 'start.sh', environment=changed_compiler)
+                installed_bridge = installed / 'libexec/bridge'
+                installed_bridge.write_bytes(original_bridge + b'altered')
+                result = run(package / 'start.sh')
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn('selected C compiler changed', result.stderr)
+                self.assertIn('Owned file was replaced or changed', result.stderr)
+                result = run(package / 'uninstall.sh')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(installed.exists())
+                installed_bridge.write_bytes(original_bridge)
                 with socket.socket() as sock:
                     sock.bind(('127.0.0.1', 0))
                     port = sock.getsockname()[1]
                 changed_private = home / 'should not be used at start'
                 start_env = {**env, 'DENWAMATE_PRIVATE': str(changed_private), 'DENWAMATE_PORT': str(port)}
-                process = subprocess.Popen(['sh', str(package / 'start.sh')], env=start_env,
-                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                process = subprocess.Popen([*launcher, '/bin/sh', str(package / 'start.sh')], env=start_env,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                           start_new_session=True)
                 try:
                     deadline = time.monotonic() + 90
                     response = None
@@ -388,14 +518,14 @@ class DistributionTests(unittest.TestCase):
                     held_lock.rename(lock)
                 finally:
                     if process.poll() is None:
-                        process.terminate()
+                        os.killpg(process.pid, signal.SIGTERM)
                     try:
                         out, err = process.communicate(timeout=15)
                     except subprocess.TimeoutExpired:
-                        process.kill()
+                        os.killpg(process.pid, signal.SIGKILL)
                         out, err = process.communicate(timeout=10)
                         self.fail('owned server did not stop: ' + out + err)
-                self.assertEqual(process.returncode, 0, out + err)
+                self.assertIn(process.returncode, (0, -signal.SIGTERM) if launcher else (0,), out + err)
                 # Refuse changed, replaced, symlinked and unrecorded content.
                 held_version = root / 'versions' / (target + '-held')
                 installed.rename(held_version)
@@ -467,7 +597,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_missing_websockets_is_prepared_privately_without_overwriting_existing_python(self):
         revision = 'd' * 40
-        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        contents = self.working_contents(revision)
         archive = self.root / 'wheel-package.tar.gz'
         distribution.write_bundle(archive, 'ubuntu', revision, contents)
         with tarfile.open(archive) as bundle:
@@ -507,7 +637,7 @@ class DistributionTests(unittest.TestCase):
 
     def test_installer_refuses_incompatible_existing_python_and_runtime(self):
         revision = 'c' * 40
-        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        contents = self.working_contents(revision)
         archive = self.root / 'package.tar.gz'
         distribution.write_bundle(archive, 'ubuntu', revision, contents)
         with tarfile.open(archive) as bundle:
@@ -535,23 +665,10 @@ class DistributionTests(unittest.TestCase):
         self.assertIn('incompatible or broken', result.stderr)
         self.assertEqual((bad / '__init__.py').read_text(), '__version__ = "0.0"\n')
         self.assertFalse((private / '.sortie-env/websockets-15.0.1').exists())
-        shims = self.root / 'compiler-shims'
-        shims.mkdir(mode=0o700)
-        broken = shims / 'cc'
-        broken.write_text('#!/bin/sh\necho synthetic-compiler-error >&2\nexit 42\n')
-        broken.chmod(0o700)
-        compiler_env = {**env, 'PATH': str(shims) + os.pathsep + os.environ['PATH']}
-        result = subprocess.run(['sh', str(package / 'install.sh')], env=compiler_env,
-                                capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('Existing C compiler or linker is unusable', result.stderr)
-        self.assertIn('synthetic-compiler-error', result.stderr)
-        self.assertEqual((runtime / 'sentinel').read_text(), 'preserve')
-        self.assertFalse((self.root / 'install').exists())
 
     def test_missing_transitive_library_is_downloaded_into_private_runtime(self):
         revision = 'e' * 40
-        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        contents = self.working_contents(revision)
         archive = self.root / 'library-package.tar.gz'
         distribution.write_bundle(archive, 'ubuntu', revision, contents)
         with tarfile.open(archive) as bundle:
@@ -566,7 +683,7 @@ class DistributionTests(unittest.TestCase):
         shim = bin_dir / 'ldconfig'
         original = shutil.which('ldconfig')
         self.assertIsNotNone(original)
-        shim.write_text('#!/bin/sh\n"' + original + '" -p | grep -v "libLLVM.so.21.1 "\n')
+        shim.write_text('#!/bin/sh\n"' + original + '" -p | grep -v "liburiparser.so.1 "\n')
         shim.chmod(0o700)
         env = {**os.environ, 'HOME': str(home), 'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
                'DENWAMATE_PRIVATE': str(private), 'DENWAMATE_INSTALL_ROOT': str(home / 'install'),
@@ -574,8 +691,9 @@ class DistributionTests(unittest.TestCase):
         env.pop('DENWAMATE_RUNTIME', None)
         result = subprocess.run(['sh', str(package / 'install.sh')], env=env, capture_output=True, text=True, timeout=480)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        library = private / '.sortie-env/runtime/usr/lib/x86_64-linux-gnu/libLLVM.so.21.1'
+        library = private / '.sortie-env/runtime/usr/lib/x86_64-linux-gnu/liburiparser.so.1'
         self.assertTrue(library.is_file())
+        self.assertFalse((private / '.sortie-env/runtime/usr/lib/rust-1.93/bin/rustc').exists())
         result = subprocess.run(['sh', str(package / 'uninstall.sh')], env=env, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(library.is_file())
@@ -671,16 +789,17 @@ class DistributionTests(unittest.TestCase):
         self.assertEqual(triggers, '  workflow_dispatch:\n  push:\n    branches:\n'
                          '      - distribution/windows-ubuntu\n')
         self.assertIn('permissions:\n  contents: read\n', text)
-        self.assertIn('timeout-minutes: 10', text)
+        self.assertIn('timeout-minutes: 15', text)
         self.assertIn('actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683', text)
         self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', text)
         self.assertIn('ref: ${{ github.sha }}', text)
         self.assertIn('persist-credentials: false', text)
         self.assertIn('--revision "${{ github.sha }}"', text)
-        self.assertIn('os: windows-latest', text)
-        self.assertIn('os: ubuntu-24.04', text)
-        self.assertIn('target: windows', text)
-        self.assertIn('target: ubuntu', text)
+        self.assertIn('runs-on: windows-latest', text)
+        self.assertIn('runs-on: ubuntu-24.04', text)
+        self.assertIn('--also-windows', text)
+        self.assertIn('DENWAMATE_TEST_COMPILER_ISOLATION=physical', text)
+        self.assertIn('DENWAMATE_TEST_PACKAGE_DIR=/out', text)
         self.assertIn('tools/check_windows_entrances.ps1', text)
         self.assertIn('ubuntu:26.04', text)
         self.assertIn('python3 tools/check_distribution.py', text)
@@ -695,7 +814,9 @@ class DistributionTests(unittest.TestCase):
 
 if __name__ == '__main__':
     started = time.monotonic()
-    result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(DistributionTests))
+    suite = (unittest.defaultTestLoader.loadTestsFromNames(sys.argv[1:], module=sys.modules[__name__]) if len(sys.argv) > 1 else
+             unittest.defaultTestLoader.loadTestsFromTestCase(DistributionTests))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
     print(f'ELAPSED: {time.monotonic() - started:.3f}s')
     print('対象外: 実Actions・実Windows/WSL2・実機での音声聴取・外部API・通話・独立プライバシー審査の代替')
     sys.exit(not result.wasSuccessful())

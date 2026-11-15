@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,43 @@ def bundle(source):
 def verify_source(source, data):
     for name, expected in data['files'].items():
         require(digest(read_regular(source / name)) == expected, 'Distribution file changed: ' + name)
+    verify_bridge(source, data)
+
+
+def verify_bridge(source, data, *, probe=False):
+    """Bind the packaged ELF to its build record and check the host loader."""
+    files = data['files']
+    name, build_name = 'libexec/bridge', 'BRIDGE-BUILD.json'
+    require(all(item in files for item in (name, build_name, 'src/main.rs')), 'Packaged bridge or build record missing')
+    build_raw = read_regular(source / build_name)
+    binary = read_regular(source / name)
+    require(digest(build_raw) == files[build_name] and digest(binary) == files[name], 'Packaged bridge changed')
+    build = json.loads(build_raw)
+    require(build.get('format') == 'denwamate-bridge-build-v1' and
+            build.get('source_commit') == data['source_commit'] and
+            build.get('source_sha256') == files['src/main.rs'] and
+            build.get('binary_sha256') == files[name] and
+            build.get('target') == 'x86_64-unknown-linux-gnu' and
+            build.get('build_os') == 'ubuntu-26.04-amd64' and
+            build.get('needed') == ['libc.so.6', 'libgcc_s.so.1'] and
+            build.get('interpreter') == '/lib64/ld-linux-x86-64.so.2' and
+            isinstance(build.get('rustc'), str) and build['rustc'].startswith('rustc 1.93.1 ') and
+            isinstance(build.get('linker'), str) and build['linker'] and
+            all(isinstance(build.get(key), str) and SHA.fullmatch(build[key]) for key in
+                ('rustc_sha256', 'rust_std_sha256', 'linker_sha256')) and
+            isinstance(build.get('command'), list) and build['command'], 'Invalid bridge build record')
+    require(len(binary) > 64 and binary[:6] == b'\x7fELF\x02\x01' and
+            struct.unpack_from('<H', binary, 18)[0] == 62, 'Bridge is not a little-endian x86-64 ELF')
+    env = {key: value for key, value in os.environ.items() if key not in ('LD_LIBRARY_PATH', 'LD_PRELOAD', 'LD_AUDIT')}
+    env['LC_ALL'] = 'C'
+    result = subprocess.run(['ldd', str(source / name)], env=env, capture_output=True, text=True, timeout=15)
+    found = sorted(re.findall(r'^\s*(\S+)\s+=>\s+/', result.stdout, re.MULTILINE))
+    require(result.returncode == 0 and 'not found' not in result.stdout and found == build['needed'] and
+            build['interpreter'] in result.stdout, 'Bridge shared libraries or ABI are unavailable: ' + result.stdout + result.stderr)
+    if probe:
+        result = subprocess.run([str(source / name)], env=env, capture_output=True, text=True, timeout=15)
+        require(result.returncode == 1 and 'bridge error: expected AUDIO_PORT' in result.stderr,
+                'Bridge executable failed its compatibility probe')
 
 
 def paths(revision):
@@ -179,7 +217,6 @@ def install(source, data, raw):
     root, private, version, receipt_path = paths(data['source_commit'])
     deps.check_os(os.environ.get('DENWAMATE_REQUIRE_WSL2') == '1')
     deps.private_dir(private)
-    compiler = deps.check_compiler(private)
     python, pythonpath = deps.prepare_python(private)
     runtime = deps.prepare_runtime(private)
     deps.private_dir(root)
@@ -188,25 +225,25 @@ def install(source, data, raw):
     deps.private_dir(root / 'locks')
     lockfd, lock_identity = acquire_lock(root, data['source_commit'], exclusive=True, create=True)
     try:
-        install_locked(source, data, raw, private, python, pythonpath, runtime, compiler, version, receipt_path, lock_identity)
+        install_locked(source, data, raw, private, python, pythonpath, runtime, version, receipt_path, lock_identity)
     finally:
         os.close(lockfd)
 
 
-def install_locked(source, data, raw, private, python, pythonpath, runtime, compiler, version, receipt_path, lock_identity):
+def install_locked(source, data, raw, private, python, pythonpath, runtime, version, receipt_path, lock_identity):
     if version.exists() or version.is_symlink() or receipt_path.exists() or receipt_path.is_symlink():
         receipt = load_receipt(receipt_path, data, raw, version)
         verify_owned(version, receipt, allow_missing=True)
         require(receipt.get('private') == str(private) and receipt.get('runtime') == str(runtime) and
                 receipt.get('python') == str(python) and receipt.get('pythonpath') == (str(pythonpath) if pythonpath else None) and
-                receipt.get('compiler') == compiler and receipt.get('lock_identity') == lock_identity,
+                receipt.get('lock_identity') == lock_identity,
                 'Existing installation uses different private dependencies; left unchanged')
     else:
         version.mkdir(mode=0o700)
         receipt = {'format': 1, 'revision': data['source_commit'], 'manifest_sha256': digest(raw),
                    'private': str(private), 'runtime': str(runtime), 'python': str(python),
                    'pythonpath': str(pythonpath) if pythonpath else None,
-                   'compiler': compiler, 'lock_identity': lock_identity,
+                   'lock_identity': lock_identity,
                    'directories': {'': identity(version)}, 'files': {}, 'complete': False}
         save_receipt(receipt_path, receipt)
     content = {name: read_regular(source / name) for name in data['files']}
@@ -220,13 +257,15 @@ def install_locked(source, data, raw, private, python, pythonpath, runtime, comp
             require(path.exists() and identity(path) == receipt['files'][name]['identity'] and
                     digest(read_regular(path)) == digest(contents), 'Recorded file missing or changed: ' + name)
             continue
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o700 if name.endswith('.sh') else 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                     0o700 if name.endswith('.sh') or name == 'libexec/bridge' else 0o600)
         with os.fdopen(fd, 'wb') as file:
             file.write(contents)
             file.flush()
             os.fsync(file.fileno())
         receipt['files'][name] = {'identity': identity(path), 'sha256': digest(contents)}
         save_receipt(receipt_path, receipt)
+    verify_bridge(version, data, probe=True)
     receipt['complete'] = True
     save_receipt(receipt_path, receipt)
     print('Installed: ' + str(version))
@@ -254,11 +293,11 @@ def start_locked(data, receipt, version, lockfd, lock_identity):
     deps.no_symlink(private)
     require(private.is_dir() and private.stat().st_uid == os.getuid() and not private.stat().st_mode & 0o077,
             'Recorded private data directory is missing or unsafe; left unchanged')
-    require(deps.check_compiler(private) == receipt.get('compiler'),
-            'The selected C compiler changed since installation; left unchanged')
+    verify_bridge(version, data, probe=True)
     require(deps.runtime_ok(runtime), 'Installed runtime is no longer compatible; left unchanged')
     env = {**os.environ, 'DENWAMATE_PRIVATE': str(private), 'DENWAMATE_RUNTIME': str(runtime),
-           'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1', 'PYTHONDONTWRITEBYTECODE': '1'}
+           'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1', 'PYTHONDONTWRITEBYTECODE': '1',
+           'DENWAMATE_INSTALLED_MANIFEST_SHA256': receipt['manifest_sha256']}
     if receipt.get('pythonpath'):
         deps.no_symlink(Path(receipt['pythonpath']))
         env['PYTHONPATH'] = receipt['pythonpath'] + (os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')

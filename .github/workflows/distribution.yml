@@ -11,44 +11,62 @@ permissions:
 
 jobs:
   bundle:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: windows-latest
-            target: windows
-            extension: zip
-          - os: ubuntu-24.04
-            target: ubuntu
-            extension: tar.gz
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 0
-      - name: Build reviewed installable bundle
-        run: python tools/make_distribution.py "${{ matrix.target }}" "DenwaMate-${{ github.sha }}-${{ matrix.target }}.${{ matrix.extension }}" --revision "${{ github.sha }}"
-      - name: Exercise Windows entrances with simulated WSL (not real WSL2)
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: ./tools/check_windows_entrances.ps1 -Archive "DenwaMate-${{ github.sha }}-windows.zip"
-      - name: Exercise packages on Ubuntu 26.04 (non-billing)
-        if: matrix.target == 'ubuntu'
+      - name: Build both archives from one reviewed bridge on Ubuntu 26.04
         shell: bash
         run: |
-          docker run --rm -v "$PWD:/work:ro" -w /work ubuntu:26.04 bash -eu -c '
-            export DEBIAN_FRONTEND=noninteractive
+          mkdir -p "$PWD/artifacts"
+          docker run --rm -v "$PWD:/work:ro" -v "$PWD/artifacts:/out" -w /work ubuntu:26.04 bash -eu -c '
+            export DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1
             apt-get update
-            apt-get install -y --no-install-recommends git python3 python3-websockets gcc ca-certificates
+            apt-get install -y --no-install-recommends git python3 python3-websockets gcc binutils ca-certificates rustc-1.93=1.93.1+dfsg-0ubuntu6 libstd-rust-1.93-dev=1.93.1+dfsg-0ubuntu6
             git config --global --add safe.directory /work
-            python3 tools/check_distribution.py
+            python3 tools/make_distribution.py ubuntu "/out/DenwaMate-${{ github.sha }}-ubuntu.tar.gz" --revision "${{ github.sha }}" --also-windows "/out/DenwaMate-${{ github.sha }}-windows.zip"
+            DENWAMATE_TEST_COMPILER_ISOLATION=external python3 tools/check_distribution.py
+          '
+      - name: Exercise both finished packages without cc or rustc (non-billing)
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -v "$PWD/artifacts:/out:ro" -w /work ubuntu:26.04 bash -eu -c '
+            export DEBIAN_FRONTEND=noninteractive PYTHONDONTWRITEBYTECODE=1
+            apt-get update
+            apt-get install -y --no-install-recommends git python3 python3-websockets ca-certificates
+            git config --global --add safe.directory /work
+            test ! -e /usr/bin/cc && test ! -e /usr/bin/gcc && test ! -e /usr/bin/rustc
+            DENWAMATE_TEST_COMPILER_ISOLATION=physical DENWAMATE_TEST_PACKAGE_DIR=/out python3 tools/check_distribution.py DistributionTests.test_real_package_install_start_uninstall_and_data_preservation
           '
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: DenwaMate-${{ github.sha }}-${{ matrix.target }}
-          path: DenwaMate-${{ github.sha }}-${{ matrix.target }}.${{ matrix.extension }}
+          name: DenwaMate-${{ github.sha }}-ubuntu
+          path: artifacts/DenwaMate-${{ github.sha }}-ubuntu.tar.gz
           if-no-files-found: error
           retention-days: 3
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: DenwaMate-${{ github.sha }}-windows
+          path: artifacts/DenwaMate-${{ github.sha }}-windows.zip
+          if-no-files-found: error
+          retention-days: 3
+
+  windows-entrances:
+    needs: bundle
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: DenwaMate-${{ github.sha }}-windows
+      - name: Exercise Windows entrances with simulated WSL (not real WSL2)
+        shell: pwsh
+        run: ./tools/check_windows_entrances.ps1 -Archive "DenwaMate-${{ github.sha }}-windows.zip"

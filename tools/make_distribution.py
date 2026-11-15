@@ -5,11 +5,15 @@ import gzip
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
+import platform
 import re
+import shutil
 import stat
 import subprocess
 import tarfile
+import tempfile
 import zipfile
 
 
@@ -49,9 +53,9 @@ REVIEWED_SHA256 = {
     'Start.ps1': '604e2a42554702b49afe57ddff5d955fac0e8fbe5d29c8a676181fc8770e6137',
     'Uninstall.ps1': 'eda3d2e21845212a22de41bfe4ffd124410f3da4b737ece37034750cf948e0ce',
     'Windows.ps1': '23dc96bf17a5b938e05611c8e9b6dfbbd48be0e2ec1f0c5735cfa867ed70f4a4',
-    'tools/installer.py': '08ce7eee9cd3b16f5c35fc05603815295289c75eae20e8200a35ac130aecca58',
-    'tools/installer_deps.py': '4917e916b0c0cc723641e957ad4721cb86a69b17637f4613b6602bc1994f8fb5',
-    'docs/distribution.md': 'a69d480855ef1df5ddb1f2c1867499e552c9b7801bbd3492bb11e06cd52beae4',
+    'tools/installer.py': 'f65d878a5afba10655f8a616fa9629900a01ec3a4b2ec6700e028a89f453cacc',
+    'tools/installer_deps.py': '98535891a0d48429cd24e1956a0aedcc5b587e3a4ddc152d187decd85793cd76',
+    'docs/distribution.md': '6db9ad527f65d64b78325760f507154f8c5b77a9a25264c9b301cefd114ce914',
     'src/main.rs': 'c12c31531df3d605c087e2aad159651067d0a62a708f2f1e4bc410dd5d06ee92',
     'web/app.js': 'f621a2750d0dc4887634eba7812685da19d9e5a044e892f02c0405d8dd321ee8',
     'web/audio-worklet.js': 'f05e2c16a152940c23b857754a9eaf43cc8342b9f92af2261a1a63e2bf3eeafb',
@@ -79,7 +83,7 @@ REVIEWED_SHA256 = {
     'tools/mobile_adapter.py': 'aef6500caba3efe9b006960fabd12d78441bd0ef98e17be460085f4ff8371fd8',
     'tools/mobile_profile.py': '8003eb53fe8f8a398d9107a29f37b4246b3376e60f5a128b50c7b75b7e91c3b2',
     'tools/plan_browser_trial.py': '32d59b0a1499212e3cb8e841b69b2ec7af66641580d62fb3ec291678b0c8485d',
-    'tools/poc_server.py': '674a9d24382b14ac8f5e8e75cb9c237b02c465e59b7efda85bdeb3438a4cf1b2',
+    'tools/poc_server.py': '633b6a995495d1c0e378eba1bb18dc2c1bec0141fb2f8a155db0505f0450ab46',
     'tools/private_store.py': '540dd08337f5f296e882942528bf1f4aad0e599a27291602879d89cbf033ea86',
     'tools/probe_readiness.py': '1657c4cb69a384a6de8f43e792ea69bec8be0dc06d01274550ddafa70bfa2613',
     'tools/reception_history.py': '7084ab3e168b08e3205eb969b0de8520fccb13350f51ae42cfccb3c8b1bfbca3',
@@ -148,6 +152,81 @@ def git_sources(root, revision, sources, approved):
     return result
 
 
+def build_bridge(contents, revision):
+    """Compile the reviewed Git blob on the supported build OS, not the worktree."""
+    import installer_deps
+    installer_deps.check_os(False)
+    if platform.machine() != 'x86_64':
+        raise ValueError('bridge build requires Ubuntu 26.04 amd64')
+    selected = os.environ.get('DENWAMATE_BUILD_RUSTC')
+    candidates = ([Path(selected)] if selected else
+                  [Path('/usr/lib/rust-1.93/bin/rustc'),
+                   Path.home() / '_temp/DenwaMate/.sortie-env/runtime/usr/lib/rust-1.93/bin/rustc'])
+    compiler = next((path for path in candidates if path.is_file()), None)
+    linker = shutil.which('cc')
+    if compiler is None or not compiler.is_absolute() or linker is None or not shutil.which('readelf'):
+        raise ValueError('bridge build requires Rust 1.93.1, cc and readelf on Ubuntu 26.04')
+    env = {key: value for key, value in os.environ.items()
+           if key not in ('LD_PRELOAD', 'LD_AUDIT', 'RUSTFLAGS', 'RUSTC_WRAPPER', 'CC', 'CFLAGS', 'LDFLAGS')}
+    env['LC_ALL'] = 'C'
+    private_lib = (compiler.parents[4] / 'usr/lib/x86_64-linux-gnu'
+                   if compiler.parts[-5:] == ('usr', 'lib', 'rust-1.93', 'bin', 'rustc') else None)
+    if private_lib and private_lib.is_dir() and compiler != Path('/usr/lib/rust-1.93/bin/rustc'):
+        env['LD_LIBRARY_PATH'] = str(private_lib)
+    else:
+        env.pop('LD_LIBRARY_PATH', None)
+    rustc = subprocess.check_output([str(compiler), '--version', '--verbose'], env=env, text=True, timeout=30).strip()
+    if not rustc.startswith('rustc 1.93.1 ') or 'host: x86_64-unknown-linux-gnu' not in rustc:
+        raise ValueError('bridge build requires the x86_64 Rust 1.93.1 toolchain')
+    sysroot = Path(subprocess.check_output([str(compiler), '--print', 'sysroot'], env=env,
+                                          text=True, timeout=30).strip())
+    stdlibs = list((sysroot / 'lib/rustlib/x86_64-unknown-linux-gnu/lib').glob('libstd-*.rlib'))
+    if len(stdlibs) != 1:
+        raise ValueError('bridge build requires exactly one Rust target standard library')
+    linker_version = subprocess.check_output([linker, '--version'], env=env, text=True, timeout=30).splitlines()[0]
+    libc_version = subprocess.check_output(['ldd', '--version'], env=env, text=True, timeout=30).splitlines()[0]
+    flags = ['--edition=2021', '--crate-name', 'denwamate_bridge', '--target=x86_64-unknown-linux-gnu',
+             '-C', 'opt-level=2', '-C', 'debuginfo=0', '-C', 'strip=symbols', '-C', 'linker=' + linker]
+    with tempfile.TemporaryDirectory(prefix='denwamate-bridge-build-') as temporary:
+        stage = Path(temporary)
+        (stage / 'main.rs').write_bytes(contents['src/main.rs'])
+        binary_path = stage / 'bridge'
+        args = [str(compiler), *flags, '--remap-path-prefix', temporary + '=/source',
+                str(stage / 'main.rs'), '-o', str(binary_path)]
+        subprocess.run(args, env=env, check=True, timeout=120)
+        binary = binary_path.read_bytes()
+        inspection = subprocess.check_output(['readelf', '-h', '-l', '-d', '-V', str(binary_path)],
+                                             env=env, text=True, timeout=30)
+        needed = sorted(re.findall(r'\(NEEDED\).*\[(.*?)\]', inspection))
+        versions = re.findall(r'Name: GLIBC_([0-9.]+)', inspection)
+        if ('Class:                             ELF64' not in inspection or
+                'Machine:                           Advanced Micro Devices X86-64' not in inspection or
+                '[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]' not in inspection or
+                needed != ['ld-linux-x86-64.so.2', 'libc.so.6', 'libgcc_s.so.1'] or
+                not versions or any(tuple(map(int, version.split('.'))) > (2, 43) for version in versions)):
+            raise ValueError('bridge ELF ABI or required shared libraries are unsupported')
+        clean_env = {key: value for key, value in env.items() if key != 'LD_LIBRARY_PATH'}
+        ldd = subprocess.run(['ldd', str(binary_path)], env=clean_env, capture_output=True, text=True, timeout=15)
+        found = sorted(re.findall(r'^\s*(\S+)\s+=>\s+/', ldd.stdout, re.MULTILINE))
+        if ldd.returncode or 'not found' in ldd.stdout or found != ['libc.so.6', 'libgcc_s.so.1']:
+            raise ValueError('bridge build has missing or unexpected shared libraries: ' + ldd.stdout + ldd.stderr)
+        probe = subprocess.run([str(binary_path)], env=clean_env, capture_output=True, text=True, timeout=15)
+        if probe.returncode != 1 or 'bridge error: expected AUDIO_PORT' not in probe.stderr:
+            raise ValueError('bridge executable compatibility probe failed')
+    record = {'format': 'denwamate-bridge-build-v1', 'source_commit': revision,
+              'source_sha256': hashlib.sha256(contents['src/main.rs']).hexdigest(),
+              'binary_sha256': hashlib.sha256(binary).hexdigest(), 'target': 'x86_64-unknown-linux-gnu',
+              'build_os': 'ubuntu-26.04-amd64', 'rustc': rustc, 'linker': linker_version,
+              'rustc_sha256': hashlib.sha256(compiler.read_bytes()).hexdigest(),
+              'rust_std_sha256': hashlib.sha256(stdlibs[0].read_bytes()).hexdigest(),
+              'linker_sha256': hashlib.sha256(Path(linker).read_bytes()).hexdigest(),
+              'libc': libc_version, 'command': ['rustc', *flags, '--remap-path-prefix',
+                                               '<build-dir>=/source', '/source/main.rs', '-o', 'bridge'],
+              'interpreter': '/lib64/ld-linux-x86-64.so.2', 'needed': found,
+              'glibc_versions': sorted(set(versions), key=lambda value: tuple(map(int, value.split('.'))))}
+    return {'libexec/bridge': binary, 'BRIDGE-BUILD.json': (json.dumps(record, indent=2, sort_keys=True) + '\n').encode()}
+
+
 def write_bundle(output, target, revision, contents):
     if target not in ('windows', 'ubuntu') or not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ValueError('invalid target or revision')
@@ -171,7 +250,7 @@ def write_bundle(output, target, revision, contents):
                 for name, data in sorted(entries.items()):
                     item = zipfile.ZipInfo('DenwaMate/' + name, (1980, 1, 1, 0, 0, 0))
                     item.compress_type = zipfile.ZIP_DEFLATED
-                    item.external_attr = (stat.S_IFREG | (0o755 if name.endswith('.sh') else 0o644)) << 16
+                    item.external_attr = (stat.S_IFREG | (0o755 if name.endswith('.sh') or name == 'libexec/bridge' else 0o644)) << 16
                     archive.writestr(item, data)
         else:
             with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as compressed:
@@ -179,7 +258,7 @@ def write_bundle(output, target, revision, contents):
                     for name, data in sorted(entries.items()):
                         item = tarfile.TarInfo('DenwaMate/' + name)
                         item.size, item.mtime = len(data), 0
-                        item.mode = 0o755 if name.endswith('.sh') else 0o644
+                        item.mode = 0o755 if name.endswith('.sh') or name == 'libexec/bridge' else 0o644
                         archive.addfile(item, io.BytesIO(data))
 
 
@@ -188,13 +267,19 @@ def main(argv=None):
     parser.add_argument('target', choices=('windows', 'ubuntu'))
     parser.add_argument('output', type=Path, help='new archive path; an existing file is never replaced')
     parser.add_argument('--revision', help='full SHA-1 of the checked-out commit (default: HEAD)')
+    parser.add_argument('--also-windows', type=Path, help='write a Windows bundle from the same bridge build (with ubuntu target)')
     args = parser.parse_args(argv)
     reviewed_sources(SOURCE_FILES, REVIEWED_SHA256)
     revision = args.revision or subprocess.run(
         ['git', '-C', str(ROOT), 'rev-parse', '--verify', 'HEAD^{commit}'],
         check=True, stdout=subprocess.PIPE).stdout.decode('ascii').strip()
     contents = git_sources(ROOT, revision, SOURCE_FILES, REVIEWED_SHA256)
+    if args.also_windows and args.target != 'ubuntu':
+        parser.error('--also-windows requires the ubuntu target')
+    contents.update(build_bridge(contents, revision))
     write_bundle(args.output, args.target, revision, contents)
+    if args.also_windows:
+        write_bundle(args.also_windows, 'windows', revision, contents)
     print(f'Installable {args.target} bundle: {args.output} ({revision}; {len(contents)} files)')
 
 
