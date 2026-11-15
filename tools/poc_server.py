@@ -753,6 +753,9 @@ class LiveMediaPeer:
                         # sideband receiver ignores duplicated tool/usage events.
                         self._attach_reflection()
                     except Exception:
+                        # This is a local fixed classification, not the provider's
+                        # response, an exception message, or a retry decision.
+                        self.ai.startup_diagnostic.fail(code='sideband_unavailable')
                         self.gate('reflected Live route unavailable', fault_code='live-receive')
                         return
                 self.startup_ready.set()

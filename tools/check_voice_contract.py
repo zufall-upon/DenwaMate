@@ -43,6 +43,25 @@ class MemoryTransport:
 
 
 class LiveContractTests(unittest.TestCase):
+    def test_sideband_attach_failure_keeps_only_safe_startup_classification(self):
+        import poc_server
+        secret = 'fixture-secret-in-provider-error'
+        adapter = OpenAILiveAdapter(poc_server.MockLiveTransport())
+        def fail(_session_id):
+            raise RuntimeError(secret)
+        adapter.private_reflection_connect = fail
+        peer = poc_server.LiveMediaPeer(adapter_factory=lambda: adapter, wait_started=False,
+                                        backend_model='gpt-6-luna', private_proxy_enabled=True, live_greeting=False)
+        try:
+            self.assertTrue(peer.startup_ready.wait(3))
+            diagnostic = adapter.startup_diagnostic.snapshot()
+            self.assertEqual(diagnostic['failure'], 'sideband_unavailable')
+            self.assertNotIn(secret, json.dumps(diagnostic))
+            self.assertFalse(peer.active)
+            self.assertEqual(peer.route_error, 'reflected Live route unavailable')
+        finally:
+            peer.close()
+
     def test_reflected_audio_module_is_in_existing_source_bundle(self):
         from make_windows_bundle import FILES
         self.assertIn('tools/private_audio.py', FILES)
