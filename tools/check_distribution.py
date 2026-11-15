@@ -285,7 +285,7 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(contents, expected)
 
     def test_real_package_install_start_uninstall_and_data_preservation(self):
-        """Exercise the same archive writer and the extracted public shell entrances."""
+        """Exercise committed-blob CLI archives through their public shell entrances."""
         revision = subprocess.check_output(['git', '-C', str(distribution.ROOT), 'rev-parse', 'HEAD'], text=True).strip()
         contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
         self.assertEqual({name: digest(raw) for name, raw in contents.items()}, distribution.REVIEWED_SHA256)
@@ -299,7 +299,10 @@ class DistributionTests(unittest.TestCase):
         for target in ('ubuntu', 'windows'):
             with self.subTest(target=target):
                 archive_path = self.root / (target + '.archive')
-                distribution.write_bundle(archive_path, target, revision, contents)
+                result = subprocess.run([sys.executable, str(distribution.ROOT / 'tools/make_distribution.py'),
+                                         target, str(archive_path), '--revision', revision],
+                                        capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 extracted = self.root / (target + ' package with spaces')
                 extracted.mkdir()
                 if target == 'windows':
