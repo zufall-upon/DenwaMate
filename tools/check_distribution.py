@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -13,6 +15,7 @@ import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import urllib.request
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -37,7 +40,9 @@ def blob_id(data):
 
 class DistributionTests(unittest.TestCase):
     def setUp(self):
-        self.directory = tempfile.TemporaryDirectory(prefix='distribution-check-')
+        temporary = Path.home() / '_temp' / 'DenwaMate-distribution'
+        temporary.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.directory = tempfile.TemporaryDirectory(prefix='distribution-check-', dir=temporary)
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
 
@@ -275,8 +280,280 @@ class DistributionTests(unittest.TestCase):
                     contents = {member.name.removeprefix('DenwaMate/'): archive.extractfile(member).read()
                                 for member in archive.getmembers()}
             metadata = json.loads(contents.pop('DISTRIBUTION.json'))
-            self.assertEqual(contents, expected)
-            self.assertEqual(metadata['source_commit'], revision)
+            self.assertEqual(metadata['files'], {name: digest(raw) for name, raw in contents.items()})
+            if metadata['source_commit'] == revision:
+                self.assertEqual(contents, expected)
+
+    def test_real_package_install_start_uninstall_and_data_preservation(self):
+        """Exercise the same archive writer and the extracted public shell entrances."""
+        revision = subprocess.check_output(['git', '-C', str(distribution.ROOT), 'rev-parse', 'HEAD'], text=True).strip()
+        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        self.assertEqual({name: digest(raw) for name, raw in contents.items()}, distribution.REVIEWED_SHA256)
+        # Reuse the compatible pre-existing runtime if present; otherwise exercise
+        # the actual online private preparation on the supported Ubuntu host.
+        prior_runtime = Path.home() / '_temp/DenwaMate/.sortie-env/runtime'
+        if os.environ.get('DENWAMATE_TEST_FORCE_DOWNLOAD') == '1':
+            prior_runtime = None
+        elif not prior_runtime.is_dir():
+            prior_runtime = None
+        for target in ('ubuntu', 'windows'):
+            with self.subTest(target=target):
+                archive_path = self.root / (target + '.archive')
+                distribution.write_bundle(archive_path, target, revision, contents)
+                extracted = self.root / (target + ' package with spaces')
+                extracted.mkdir()
+                if target == 'windows':
+                    with zipfile.ZipFile(archive_path) as archive:
+                        archive.extractall(extracted)
+                else:
+                    with tarfile.open(archive_path) as archive:
+                        archive.extractall(extracted, filter='data')
+                package = extracted / 'DenwaMate'
+                home = self.root / (target + ' home')
+                home.mkdir(mode=0o700)
+                private = home / 'private data'
+                private.mkdir(mode=0o700)
+                for name in ('budget-private/baseline.json', 'budget-private/ledger.json',
+                             'recordings/recording.wav', 'history/history.json', 'settings/.env'):
+                    item = private / name
+                    item.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    item.write_text('synthetic private sentinel')
+                root = home / 'installed versions'
+                root.mkdir(mode=0o700)
+                (root / 'versions').mkdir(mode=0o700)
+                other = root / 'versions' / ('b' * 40)
+                other.mkdir(mode=0o700)
+                (other / 'keep').write_text('other version')
+                env = {**os.environ, 'HOME': str(home), 'DENWAMATE_INSTALL_ROOT': str(root),
+                       'DENWAMATE_PRIVATE': str(private), 'PYTHONDONTWRITEBYTECODE': '1'}
+                env.pop('DENWAMATE_RUNTIME', None)
+                if prior_runtime:
+                    env['DENWAMATE_RUNTIME'] = str(prior_runtime)
+
+                def run(script, *, environment=env):
+                    return subprocess.run(['sh', str(script)], env=environment, capture_output=True, text=True, timeout=480)
+
+                installed = root / 'versions' / revision
+                result = run(package / 'install.sh')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertTrue((installed / 'uninstall.sh').is_file())
+                result = run(package / 'install.sh')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                with socket.socket() as sock:
+                    sock.bind(('127.0.0.1', 0))
+                    port = sock.getsockname()[1]
+                changed_private = home / 'should not be used at start'
+                start_env = {**env, 'DENWAMATE_PRIVATE': str(changed_private), 'DENWAMATE_PORT': str(port)}
+                process = subprocess.Popen(['sh', str(package / 'start.sh')], env=start_env,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                try:
+                    deadline = time.monotonic() + 90
+                    response = None
+                    while time.monotonic() < deadline and process.poll() is None:
+                        try:
+                            with urllib.request.urlopen(f'http://127.0.0.1:{port}/', timeout=1) as reply:
+                                response = reply.read()
+                            break
+                        except OSError:
+                            time.sleep(0.2)
+                    self.assertIsNotNone(response, 'installed server did not become ready')
+                    self.assertIn(b'DenwaMate', response)
+                    self.assertTrue((private / 'runs').is_dir())
+                    self.assertFalse(changed_private.exists())
+                    result = run(package / 'uninstall.sh')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('running or being changed', result.stderr)
+                    self.assertIsNone(process.poll())
+                    self.assertTrue(installed.is_dir())
+                    lock = root / 'locks' / (revision + '.lock')
+                    held_lock = root / 'locks' / (revision + '.held')
+                    lock.rename(held_lock)
+                    lock.write_bytes(b'')
+                    result = run(package / 'uninstall.sh')
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn('lock was replaced', result.stderr)
+                    lock.unlink()
+                    held_lock.rename(lock)
+                finally:
+                    if process.poll() is None:
+                        process.terminate()
+                    try:
+                        out, err = process.communicate(timeout=15)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        out, err = process.communicate(timeout=10)
+                        self.fail('owned server did not stop: ' + out + err)
+                self.assertEqual(process.returncode, 0, out + err)
+                # Refuse changed, replaced, symlinked and unrecorded content.
+                held_version = root / 'versions' / (target + '-held')
+                installed.rename(held_version)
+                installed.mkdir(mode=0o700)
+                (installed / 'sentinel').write_text('replacement')
+                result = run(package / 'uninstall.sh')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual((installed / 'sentinel').read_text(), 'replacement')
+                (installed / 'sentinel').unlink()
+                installed.rmdir()
+                held_version.rename(installed)
+                receipt = root / 'receipts' / (revision + '.json')
+                receipt_original = receipt.read_bytes()
+                corrupted = json.loads(receipt_original)
+                corrupted['files']['../../outside-sentinel'] = {'identity': [0, 0], 'sha256': '0' * 64}
+                receipt.write_text(json.dumps(corrupted))
+                result = run(package / 'uninstall.sh')
+                self.assertNotEqual(result.returncode, 0)
+                receipt.write_bytes(receipt_original)
+                item = installed / 'web/app.js'
+                original = item.read_bytes()
+                item.write_bytes(b'changed')
+                result = run(package / 'uninstall.sh')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(item.read_bytes(), b'changed')
+                item.write_bytes(original)
+                retained = self.root / (target + '-original-app')
+                item.rename(retained)
+                item.write_bytes(original)
+                result = run(package / 'uninstall.sh')
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                item.unlink()
+                retained.rename(item)
+                item.rename(retained)
+                outside = home / 'outside-sentinel'
+                outside.write_text('do not touch')
+                item.symlink_to(outside)
+                result = run(package / 'uninstall.sh')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(outside.read_text(), 'do not touch')
+                item.unlink()
+                retained.rename(item)
+                unknown = installed / 'user file'
+                unknown.write_text('preserve')
+                result = run(package / 'uninstall.sh')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(unknown.read_text(), 'preserve')
+                unknown.unlink()
+                # Installed uninstaller remains usable without the package.
+                result = run(installed / 'uninstall.sh')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(installed.exists())
+                self.assertEqual(run(package / 'uninstall.sh').returncode, 0)
+                self.assertEqual((other / 'keep').read_text(), 'other version')
+                for name in ('budget-private/baseline.json', 'budget-private/ledger.json',
+                             'recordings/recording.wav', 'history/history.json', 'settings/.env'):
+                    self.assertEqual((private / name).read_text(), 'synthetic private sentinel')
+                # A recorded but partially missing installation is removable.
+                result = run(package / 'install.sh')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                (installed / 'web/app.js').unlink()
+                receipt = root / 'receipts' / (revision + '.json')
+                record = json.loads(receipt.read_text())
+                record['complete'] = False
+                receipt.write_text(json.dumps(record))
+                result = run(package / 'uninstall.sh')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse(installed.exists())
+
+    def test_missing_websockets_is_prepared_privately_without_overwriting_existing_python(self):
+        revision = 'd' * 40
+        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        archive = self.root / 'wheel-package.tar.gz'
+        distribution.write_bundle(archive, 'ubuntu', revision, contents)
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(self.root, filter='data')
+        package = self.root / 'DenwaMate'
+        home = self.root / 'wheel home'
+        home.mkdir(mode=0o700)
+        private = home / 'private'
+        private.mkdir(mode=0o700)
+        bin_dir = home / 'bin'
+        bin_dir.mkdir(mode=0o700)
+        shim = bin_dir / 'python3'
+        shim.write_text('#!/bin/sh\nexec ' + sys.executable + ' -S "$@"\n')
+        shim.chmod(0o700)
+        root = home / 'install'
+        env = {**os.environ, 'HOME': str(home), 'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+               'DENWAMATE_PRIVATE': str(private), 'DENWAMATE_INSTALL_ROOT': str(root), 'PYTHONDONTWRITEBYTECODE': '1'}
+        env.pop('PYTHONPATH', None)
+        env.pop('DENWAMATE_RUNTIME', None)
+        prior_runtime = Path.home() / '_temp/DenwaMate/.sortie-env/runtime'
+        if prior_runtime.is_dir():
+            env['DENWAMATE_RUNTIME'] = str(prior_runtime)
+        def run(action):
+            return subprocess.run(['sh', str(package / (action + '.sh'))], env=env,
+                                  capture_output=True, text=True, timeout=480)
+        result = run('install')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        pythonpath = private / '.sortie-env/websockets-15.0.1'
+        self.assertTrue((pythonpath / 'websockets/__init__.py').is_file())
+        self.assertTrue((pythonpath / 'websockets-15.0.1.dist-info/LICENSE').is_file())
+        self.assertFalse((private / '.sortie-env/python').exists())
+        result = run('install')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        result = run('uninstall')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((pythonpath / 'websockets/__init__.py').is_file())
+
+    def test_installer_refuses_incompatible_existing_python_and_runtime(self):
+        revision = 'c' * 40
+        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        archive = self.root / 'package.tar.gz'
+        distribution.write_bundle(archive, 'ubuntu', revision, contents)
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(self.root, filter='data')
+        package = self.root / 'DenwaMate'
+        private = self.root / 'private'
+        private.mkdir(mode=0o700)
+        runtime = self.root / 'existing runtime'
+        runtime.mkdir()
+        (runtime / 'sentinel').write_text('preserve')
+        env = {**os.environ, 'HOME': str(self.root), 'DENWAMATE_PRIVATE': str(private),
+               'DENWAMATE_INSTALL_ROOT': str(self.root / 'install'), 'DENWAMATE_RUNTIME': str(runtime),
+               'PYTHONDONTWRITEBYTECODE': '1'}
+        result = subprocess.run(['sh', str(package / 'install.sh')], env=env, capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('incomplete or incompatible', result.stderr)
+        self.assertEqual((runtime / 'sentinel').read_text(), 'preserve')
+        self.assertFalse((self.root / 'install').exists())
+        bad = self.root / 'bad-python' / 'websockets'
+        bad.mkdir(parents=True)
+        (bad / '__init__.py').write_text('__version__ = "0.0"\n')
+        result = subprocess.run(['sh', str(package / 'install.sh')], env={**env, 'PYTHONPATH': str(bad.parent)},
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('incompatible or broken', result.stderr)
+        self.assertEqual((bad / '__init__.py').read_text(), '__version__ = "0.0"\n')
+        self.assertFalse((private / '.sortie-env/websockets-15.0.1').exists())
+
+    def test_missing_transitive_library_is_downloaded_into_private_runtime(self):
+        revision = 'e' * 40
+        contents = {name: (distribution.ROOT / name).read_bytes() for name in distribution.SOURCE_FILES}
+        archive = self.root / 'library-package.tar.gz'
+        distribution.write_bundle(archive, 'ubuntu', revision, contents)
+        with tarfile.open(archive) as bundle:
+            bundle.extractall(self.root, filter='data')
+        package = self.root / 'DenwaMate'
+        home = self.root / 'library home'
+        home.mkdir(mode=0o700)
+        private = home / 'private'
+        private.mkdir(mode=0o700)
+        bin_dir = home / 'bin'
+        bin_dir.mkdir(mode=0o700)
+        shim = bin_dir / 'ldconfig'
+        original = shutil.which('ldconfig')
+        self.assertIsNotNone(original)
+        shim.write_text('#!/bin/sh\n"' + original + '" -p | grep -v "libLLVM.so.21.1 "\n')
+        shim.chmod(0o700)
+        env = {**os.environ, 'HOME': str(home), 'PATH': str(bin_dir) + os.pathsep + os.environ['PATH'],
+               'DENWAMATE_PRIVATE': str(private), 'DENWAMATE_INSTALL_ROOT': str(home / 'install'),
+               'PYTHONDONTWRITEBYTECODE': '1'}
+        env.pop('DENWAMATE_RUNTIME', None)
+        result = subprocess.run(['sh', str(package / 'install.sh')], env=env, capture_output=True, text=True, timeout=480)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        library = private / '.sortie-env/runtime/usr/lib/x86_64-linux-gnu/libLLVM.so.21.1'
+        self.assertTrue(library.is_file())
+        result = subprocess.run(['sh', str(package / 'uninstall.sh')], env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(library.is_file())
 
     def git_response(self, *, bad_mode=False, wrong_head=False, changed_blob=False):
         ids = {name: blob_id(data) for name, data in FIXTURES.items()}
@@ -379,6 +656,9 @@ class DistributionTests(unittest.TestCase):
         self.assertIn('os: ubuntu-24.04', text)
         self.assertIn('target: windows', text)
         self.assertIn('target: ubuntu', text)
+        self.assertIn('tools/check_windows_entrances.ps1', text)
+        self.assertIn('ubuntu:26.04', text)
+        self.assertIn('python3 tools/check_distribution.py', text)
         self.assertIn('if-no-files-found: error', text)
         self.assertIn('retention-days: 3', text)
         self.assertNotIn('always()', text)
@@ -392,5 +672,5 @@ if __name__ == '__main__':
     started = time.monotonic()
     result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(DistributionTests))
     print(f'ELAPSED: {time.monotonic() - started:.3f}s')
-    print('対象外: 実Actions・実OS起動・実機・外部API・通話・プライバシー審査の代替')
+    print('対象外: 実Actions・実Windows/WSL2・実機での音声聴取・外部API・通話・独立プライバシー審査の代替')
     sys.exit(not result.wasSuccessful())

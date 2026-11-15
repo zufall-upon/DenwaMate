@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create a reviewed, source-only Windows/WSL or Ubuntu distribution."""
+"""Create a reviewed Windows/WSL or Ubuntu installable distribution."""
 import argparse
 import gzip
 import hashlib
@@ -19,6 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 # development check suites and historical documentation are not application
 # dependencies and are deliberately absent.
 SOURCE_FILES = (
+    'install.sh', 'start.sh', 'uninstall.sh',
+    'Install.ps1', 'Start.ps1', 'Uninstall.ps1', 'Windows.ps1',
+    'tools/installer.py', 'tools/installer_deps.py',
     'docs/distribution.md', 'src/main.rs',
     'web/app.js', 'web/audio-worklet.js', 'web/index.html', 'web/style.css',
     'fixtures/greeting.wav', 'fixtures/speech/caller.wav', 'fixtures/speech/manifest.json',
@@ -39,7 +42,16 @@ SOURCE_FILES = (
 # reviewed again when any included content changes. The CLI cannot override it.
 # Each value must be the SHA-256 of its reviewed blob at the intended revision.
 REVIEWED_SHA256 = {
-    'docs/distribution.md': '5138cf82fcbf2baca0f0985296735285c4645f364a004a590720f604271f47e6',
+    'install.sh': '314e57bab81b71abf23ca13d53cb6c6ee31d9454891d6332f6d6c0ba1aafca3b',
+    'start.sh': '63766c373161b58c6fa2cb4dda1c4feb46d8bfb7ff2a3330261c66f72e91dc68',
+    'uninstall.sh': '00bdbcac934957c311c8e8eef5bda1adcf3fa88aba6a59ed1ef425db01183298',
+    'Install.ps1': '7e65ab9816ab4c20a7db173067620ef936d7f49b873225486abf3559d03fcbe6',
+    'Start.ps1': '604e2a42554702b49afe57ddff5d955fac0e8fbe5d29c8a676181fc8770e6137',
+    'Uninstall.ps1': 'eda3d2e21845212a22de41bfe4ffd124410f3da4b737ece37034750cf948e0ce',
+    'Windows.ps1': '23dc96bf17a5b938e05611c8e9b6dfbbd48be0e2ec1f0c5735cfa867ed70f4a4',
+    'tools/installer.py': '55f7a6adda54653ed8da0794b900bb926d263b81ecded038c99983b0a6146db2',
+    'tools/installer_deps.py': '5e4572d2448d25f16266b02b88878717289f810449f9fa0fc80e5928b056fa09',
+    'docs/distribution.md': '1e54185ea74aceec4173dc49d3b94e04521692b695afa93f4116d0dfb26baf4e',
     'src/main.rs': 'c12c31531df3d605c087e2aad159651067d0a62a708f2f1e4bc410dd5d06ee92',
     'web/app.js': 'f621a2750d0dc4887634eba7812685da19d9e5a044e892f02c0405d8dd321ee8',
     'web/audio-worklet.js': 'f05e2c16a152940c23b857754a9eaf43cc8342b9f92af2261a1a63e2bf3eeafb',
@@ -146,7 +158,7 @@ def write_bundle(output, target, revision, contents):
         if (not re.fullmatch(r'[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*', name)
                 or any(part in ('.', '..') for part in name.split('/'))):
             raise ValueError('invalid bundle path')
-    metadata = {'format': 'denwamate-source-bundle-v1', 'target': target,
+    metadata = {'format': 'denwamate-installer-bundle-v1', 'target': target,
                 'source_commit': revision,
                 'files': {name: hashlib.sha256(data).hexdigest() for name, data in sorted(contents.items())}}
     entries = {**contents, 'DISTRIBUTION.json': (json.dumps(metadata, indent=2, sort_keys=True) + '\n').encode()}
@@ -183,7 +195,7 @@ def main(argv=None):
         check=True, stdout=subprocess.PIPE).stdout.decode('ascii').strip()
     contents = git_sources(ROOT, revision, SOURCE_FILES, REVIEWED_SHA256)
     write_bundle(args.output, args.target, revision, contents)
-    print(f'Source-only {args.target} bundle: {args.output} ({revision}; {len(contents)} files)')
+    print(f'Installable {args.target} bundle: {args.output} ({revision}; {len(contents)} files)')
 
 
 if __name__ == '__main__':

@@ -209,6 +209,8 @@ for number in range(1, 11):
 allowed = EXPECTED | {
     "docs/distribution.md", ".github/workflows/distribution.yml",
     "tools/make_distribution.py", "tools/check_distribution.py",
+    "install.sh", "start.sh", "uninstall.sh", "Install.ps1", "Start.ps1", "Uninstall.ps1", "Windows.ps1",
+    "tools/installer.py", "tools/installer_deps.py", "tools/check_windows_entrances.ps1",
     "tools/budget_baseline.py", "tools/migrate_budget_baseline.py", "tools/poc_runtime.py",
     "fixtures/greeting.wav", "src/main.rs",
     "tools/check_documents.py", "tools/check_poc.py", "tools/setup_poc.sh",

@@ -1,4 +1,4 @@
-name: Source distribution
+name: Installable distribution
 
 on:
   workflow_dispatch:
@@ -28,8 +28,24 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Build reviewed source bundle
+          fetch-depth: 0
+      - name: Build reviewed installable bundle
         run: python tools/make_distribution.py "${{ matrix.target }}" "DenwaMate-${{ github.sha }}-${{ matrix.target }}.${{ matrix.extension }}" --revision "${{ github.sha }}"
+      - name: Exercise Windows entrances with simulated WSL (not real WSL2)
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: ./tools/check_windows_entrances.ps1 -Archive "DenwaMate-${{ github.sha }}-windows.zip"
+      - name: Exercise packages on Ubuntu 26.04 (non-billing)
+        if: matrix.target == 'ubuntu'
+        shell: bash
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work ubuntu:26.04 bash -eu -c '
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends git python3 python3-websockets gcc ca-certificates
+            git config --global --add safe.directory /work
+            python3 tools/check_distribution.py
+          '
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: DenwaMate-${{ github.sha }}-${{ matrix.target }}

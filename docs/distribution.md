@@ -1,20 +1,20 @@
-# Windows・Ubuntu向けソース配布基盤
+# Windows・Ubuntu向け導入パッケージ
 
-基準日：2026-11-10。更新日：2026-11-15。これは配布基盤であり、インストーラー・配布許可・実機合格・フェーズ1完成・初版完成ではない。
+基準日：2026-11-10。更新日：2026-11-15。これはオンライン依存準備付きの導入パッケージであり、配布許可・実機合格・フェーズ1完成・初版完成を意味しない。
 
 ## 同一版の梱包
 
 `.github/workflows/distribution.yml`は`distribution/windows-ubuntu`ブランチへのpushで自動起動し、手動の`workflow_dispatch`も保持する。他のブランチへのpush、タグ、pull requestでは自動起動しない。GitHubの手動起動は既定ブランチにworkflowが存在することが必要。WindowsとUbuntuは同じイベントの完全コミットSHAをcheckoutし、指定SHAとHEADの一致を確認する。明示リストにある通常ファイルのGit blobだけを読み、個別に内容確認したSHA-256と一致したときだけWindows ZIPとUbuntu tar.gzを作る。作業treeの変更・未追跡ファイル・任意ディレクトリ・シンボリックリンクは取り込まない。両方の`DenwaMate/DISTRIBUTION.json`に同じ`source_commit`と各ファイルハッシュを記録する。出力は排他的に新規作成し、既存ファイルを置換しない。
 
-対象内容はアプリケーションのRust/Python/Webソース、セットアップと起動用シェル、合成音声fixture、この手引き。秘密・私的費用観測・台帳・録音・履歴・元の実験画像・個人用デスクトップ自動操作・開発専用検査・過去の相談文書は含めない。fixtureの発話・Rust/Python内の模擬受付例は架空の試験入力であり、実通話記録ではない。内容確認済みハッシュは変更検出用で、自動秘密検出や将来の変更の安全性を証明するものではない。含まれるファイルの変更時は内容を再確認して一覧を更新する。
+対象内容はアプリケーションのRust/Python/Webソース、両OSの導入・起動・削除入口、合成音声fixture、この手引き。秘密・私的費用観測・台帳・録音・履歴・元の実験画像・個人用デスクトップ自動操作・開発専用検査・過去の相談文書は含めない。fixtureの発話・Rust/Python内の模擬受付例は架空の試験入力であり、実通話記録ではない。内容確認済みハッシュは変更検出用で、自動秘密検出や将来の変更の安全性を証明するものではない。含まれるファイルの変更時は内容を再確認して一覧を更新する。
 
 Actionsの各jobは10分以内、artifactの保持は3日で、Releaseは作成しない。pushまたは手動起動は利用枠・費用・保存容量を使い得るため、実行前に本人の許可・権限・対象コミットと追加課金を生じない条件を確認する。quota拒否、未起動、片方だけ成功、成果物取得失敗は両OS配布の成功ではない。新しいOSS repositoryへ移す場合も権限・予算・利用可否を再確認する。タグ作成・Release公開・有料API・実通話は今回の対象外。
 
 ## 対象と未検証
 
-対象は**Ubuntu 26.04 amd64**とWindowsの**WSL2 Ubuntu 26.04 amd64**。Windowsネイティブ実行形式ではない。梱包runnerのUbuntu 24.04はアプリの対応版ではない。ランタイムは同梱しない。26.04 amd64、`python3`、`dpkg`/`dpkg-deb`、`apt-get`、Cコンパイラ、必要な共有ライブラリが必要。
+対象は**Ubuntu 26.04 amd64**とWindowsの**WSL2 Ubuntu 26.04 amd64**。Windowsネイティブ実行形式ではない。梱包runnerのUbuntu 24.04はアプリの対応版ではない。ランタイムは同梱せず、ネットワークで固定版を取得する。`python3`、`dpkg`/`dpkg-deb`、`apt-get`、`gcc`、必要なOS共有ライブラリと接続可能なUbuntu package repositoryが必要。OS packageの導入やsudoは行わず、不足時は理由を出して停止する。
 
-静的・非課金検査では実コミットから両形式を作成し、同一版・包含/除外・依存閉包・展開した公開入口と非課金の費用保護を確認する。Windows/WSL2の転送・セットアップ、実機、ブラウザ聴取、HGW、Bluetooth、実API、実通話、実費、製品としての安全性は未検証。ソースの梱包成功をアプリの実OS動作・製品完成・配布承認へ読み替えない。
+検査は同一版・包含/除外と、実際の両形式からの隔離環境での導入・非課金起動・削除・保全を扱う。Windows runnerの梱包やWSL入口の検査は、実Windows/WSL2での導入・起動の代わりではない。実Windows/WSL2、本人のUbuntu実機での新パッケージ確認、ブラウザ聴取、HGW、Bluetooth、実API、実通話、実費、製品としての安全性はそれぞれ別に確認が必要。梱包・CI成功を実機成功や製品完成へ読み替えない。
 
 ```sh
 python3 tools/make_distribution.py windows /path/to/new-windows.zip --revision FULL_COMMIT_SHA
@@ -25,7 +25,7 @@ python3 tools/make_windows_bundle.py /path/to/new-windows.zip --revision FULL_CO
 
 親ディレクトリは事前に用意する。途中失敗で残った新規ファイルは不完全物として利用しない。取得後は両方のメタデータのコミットとハッシュを照合し、既存treeに混ぜず展開する。`DENWAMATE_PRIVATE`はソースの外のLinux filesystem上の絶対パスを指定し、本人所有0700の私有領域を用いる。
 
-ローカル検証済みの梱包を保全する場合は、Git対象外の`packages/DenwaMate-windows.zip`と`packages/DenwaMate-ubuntu.tar.gz`を使える。`check_distribution.py`はこれらがある場合も現在のコミット・内容との一致を確認する。存在自体を実機合格・公開許可とは扱わない。
+旧コミットのローカル梱包は保全してよい。現在のコミットの成果とは区別する。存在自体を実機合格・公開許可とは扱わない。
 
 ## 費用・既存データをリセットしない
 
@@ -41,24 +41,29 @@ python3 tools/migrate_budget_baseline.py /private/previous-tools "$DENWAMATE_PRI
 
 これは観測の移送だけでAPI開始やledger初期化ではない。別マシンへ移す際はbaselineも秘密ファイル同様に私的経路で引き継ぎ、対象所有者0600、親0700とする。元の診断録音先は旧マシンの私有パスのまま保持されるため、新マシンで自動的に録音を有効化しない。ledgerの観測移送は既存`budget_transfer.py`を使う場合もbaselineの引継ぎが別途必要。私有ファイルを配布物やGitへ入れない。旧ソースで登録した計画は新しい実行指紋と一致しないので再利用不可。費用観測や消費済み状態を消さず、許可されたときだけ新ソースの計画・費用照合を行う。今回の有料禁止は解除しない。
 
-## 起動
+## 導入・起動・削除
 
-`tools/start_wsl_poc.sh`は専用Python環境があればそれを、なければ`python3`を使う。`websockets==15.0.1`が必要。既存の別版や不完全な環境は削除・再作成しない。専用環境が存在せずシンボリックリンクでもない場合に限り、まずシステム側を確認する。
-
-```sh
-python3 -c 'import importlib.util; print("missing" if importlib.util.find_spec("websockets") is None else "installed")'
-python3 -c 'import websockets; from websockets.sync.server import serve; print(websockets.__version__)'
-```
-
-1行目が`missing`の場合だけ、ネットワーク・venv/pipが利用可能なら次を使える。他のimport失敗は無視しない。専用環境が既存なら上の`python3`を`"$DENWAMATE_PRIVATE/.sortie-env/python/bin/python"`へ置き換えて検査する。
+Ubuntuでは展開した`DenwaMate`で次を使う。Windowsでは既存の対応WSL2ディストリビューション名を確認し、PowerShellで展開先から各入口を呼ぶ。WSLの導入、登録解除、既定変更、OS機能変更、再起動はしない。指定したディストリビューションがWSL2・Ubuntu 26.04 amd64でなければ停止する。
 
 ```sh
-mkdir -p "$DENWAMATE_PRIVATE/.sortie-env"
-python3 -m venv "$DENWAMATE_PRIVATE/.sortie-env/python"
-"$DENWAMATE_PRIVATE/.sortie-env/python/bin/python" -m pip install 'websockets==15.0.1'
+sh install.sh
+sh start.sh                 # http://127.0.0.1:8765/ 、停止はCtrl-C
+sh uninstall.sh
 ```
 
-展開した`DenwaMate`内から`sh tools/setup_poc.sh`、`sh tools/start_wsl_poc.sh`を使う。前者は固定版を私有領域へ展開し既存の非互換runtimeを置換しない。セットアップはネットワークを使うが有料APIや電話を開始しない。後者は過去費用の要確認状態を保持してローカル画面を起動する。既存サービスを止めず、port競合時は`DENWAMATE_PORT=8767 sh tools/start_wsl_poc.sh`等の別portを用いる。開発用`check_poc.py`一式や個人用Dots操作runnerは配布せず、アプリが使う共有部分は`poc_runtime.py`へ分離している。画面からの明示opt-in音声経路は維持する。
+```powershell
+.\Install.ps1 -Distribution 'Ubuntu-26.04'
+.\Start.ps1 -Distribution 'Ubuntu-26.04'
+.\Uninstall.ps1 -Distribution 'Ubuntu-26.04'
+```
+
+実際の名前を`wsl --list --verbose`で確認して指定する。導入後は展開物を消してもWSL内の`~/.local/share/DenwaMate/versions/<コミットSHA>/start.sh`と`uninstall.sh`を使用できる。配布物の入口も同じ版だけを対象にする。WSL内のパスまたは`DENWAMATE_INSTALL_ROOT`の絶対パスに空白があっても引用して使う。
+
+既定の導入先は`~/.local/share/DenwaMate/versions/<コミットSHA>`、私有データは従来どおり`$HOME/_temp/DenwaMate`。`DENWAMATE_INSTALL_ROOT`と`DENWAMATE_PRIVATE`は別々の絶対パスに変更できる。導入時の私有領域・runtime・Pythonを記録し、起動時に別の環境変数で勝手に切り替えない。`DENWAMATE_PORT=8767`等は起動ごとに指定できる。既存サービスを停止せず、port競合時は別portを使う。
+
+固定版Ubuntu debのSHA-256を検査し、私有`.sortie-env/runtime`に展開する。必要な共有ライブラリのうち対応する固定版を用意したものは、システムに欠落している場合だけ私有runtimeに追加する。既存の互換runtimeは再利用し、不完全・非互換ならそのまま停止する。Pythonの既存専用環境またはシステムの`websockets==15.0.1`を再利用する。システムに本当に未導入かつ専用環境がない場合のみ、固定URL・SHA-256のpure Python wheelをライセンス表示と共に私有`.sortie-env`に配置する。既存の別版や壊れた版は未導入と見なさず変更しない。取得物は各提供元のライセンス条件を確認する必要がある。セットアップは有料APIや電話を開始しない。
+
+削除は記録した版の変更されていない所有ファイルのみ。記録の欠落、置換、symlink、追加ファイルなどがあれば削除を拒否する。公開起動入口からの実行中は版ごとのロックで削除を拒否し、実行プロセスへ停止信号を送らない。部分導入で記録済みのファイルは削除できるが、記録前に中断された未知ファイルは自動削除しない。再実行は未導入なら何もしない。別版、共有runtime・Python、設定、baseline、ledger、録音、履歴、既存WSL/OSおよび稼働中の処理は削除・停止しない。対象のアプリを自分で停止した後に削除する。失敗時はメッセージを控え、私有データや所有不明ファイルを消さずに調査する。
 
 ## 統合担当への共通変更
 
