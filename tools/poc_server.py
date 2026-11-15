@@ -326,6 +326,10 @@ class LiveMediaPeer:
     # The old one-second wait discarded delayed, otherwise receivable closed
     # events despite the incoming runner reserving time for finalization.
     FINALIZATION_WAIT_SECONDS = 3.0
+    # One 1.5s attach, one 1s WebSocket close and the relay's bounded 2s
+    # receiver join can overlap retirement of the primary receiver.
+    SIDEBAND_RETIRE_WAIT_SECONDS = 5.0
+    FINALIZER_JOIN_SECONDS = 14.0
     def __init__(self, fixture=None, transport_mode="memory", transport_factory=None, wait_started=True,
                  adapter_factory=None, model="gpt-live-1", voice="marin", backend_model=None, sock=None,
                  live_greeting=None, transcript_archive=None, private_proxy_enabled=False):
@@ -786,10 +790,10 @@ class LiveMediaPeer:
         if self.sender.is_alive() and hasattr(self.transport, "abort"):
             self.transport.abort()
             self.sender.join(timeout=1)
-        # The receiver may be finishing the one bounded sideband connect
-        # (open_timeout=1.5s). Allow it to relinquish recv before abandoning
-        # the close/usage drain; the wait remains bounded within cleanup.
-        self.receiver.join(timeout=2)
+        # The receiver may still be retiring an attachment and its relay.
+        # Wait within the bounded cleanup window before abandoning the primary
+        # close/usage drain; the trial watchdog remains the outer deadline.
+        self.receiver.join(timeout=self.SIDEBAND_RETIRE_WAIT_SECONDS)
         if self.sender.is_alive():
             self.error = self.error or "mock Live sender did not stop"
             self.ai.state = "finalization-unconfirmed"
@@ -869,7 +873,7 @@ class LiveMediaPeer:
         self.stopped.set()
         self.thread.join(timeout=1)
         if self.finalizer:
-            self.finalizer.join(timeout=self.FINALIZATION_WAIT_SECONDS + 3)
+            self.finalizer.join(timeout=self.FINALIZER_JOIN_SECONDS)
             if self.finalizer.is_alive():
                 if hasattr(self.transport, "abort"):
                     self.transport.abort()

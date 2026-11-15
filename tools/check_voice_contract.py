@@ -100,7 +100,9 @@ class LiveContractTests(unittest.TestCase):
             def recv(self, timeout):
                 self.closed.wait(timeout)
                 raise TimeoutError('fixture poll')
-            def close(self): self.closed.set()
+            def close(self):
+                threading.Event().wait(1)  # A slow but bounded sideband close.
+                self.closed.set()
         def attach(_session_id):
             entered.set()
             if not release.wait(1.8):
@@ -119,6 +121,7 @@ class LiveContractTests(unittest.TestCase):
             self.assertFalse(peer.finalizer.is_alive())
             self.assertEqual(sent.count('session.close'), 1)
             self.assertTrue(adapter.finalized)
+            self.assertEqual(adapter.usage_seconds, 2)
             self.assertEqual(adapter.startup_diagnostic.snapshot()['failure'], None)
             self.assertIsNone(peer.error)
         finally:
