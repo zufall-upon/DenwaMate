@@ -174,7 +174,8 @@ def _developer_plan(plan):
     """Validate stored evidence structurally; applicability is checked separately."""
     expected_fields = PLAN_SUBMISSION_FIELDS | {'kind', 'captured_at', 'revision', 'record_ids'}
     if (not isinstance(plan, dict) or set(plan) not in (expected_fields, expected_fields | {'unconfirmed_bounds'},
-                                                        expected_fields | {'historical_risk'}) or
+                                                        expected_fields | {'historical_risk'},
+                                                        expected_fields | {'historical_risk', 'successor'}) or
             plan['kind'] != 'developer-v1' or not isinstance(plan['revision'], str) or
             not re.fullmatch(r'[0-9a-f]{32}', plan['revision'])):
         raise ValueError('invalid developer plan')
@@ -269,6 +270,12 @@ def _developer_plan(plan):
                 (risk['stop_observed_responses'] is not None and
                  (type(risk['stop_observed_responses']) is not int or risk['stop_observed_responses'] != 10))):
             raise ValueError('invalid historical risk assumptions')
+    if 'successor' in plan:
+        successor = plan['successor']
+        if (not isinstance(successor, dict) or set(successor) != {'parent_revision', 'prior_attempt_id'} or
+                not all(isinstance(successor[key], str) and re.fullmatch(r'[0-9a-f]{32}', successor[key])
+                        for key in successor)):
+            raise ValueError('invalid successor boundary')
     return plan
 
 
@@ -325,6 +332,134 @@ def _risk_plan_identities(plan):
         conditions.update({key: route[key] for key in route_fields})
         identities.add(_risk_plan_identity({**plan, 'conditions': conditions}))
     return identities
+
+
+def _boundary_identity(record_ids):
+    """A start right belongs to a ledger boundary, not an economic label."""
+    payload = json.dumps(['historical-successor-boundary-v1', record_ids], separators=(',', ':'))
+    return hashlib.sha256(payload.encode('ascii')).hexdigest()
+
+
+def _prior_risk_plan(data):
+    """Find the last reconciled plan at the immediately preceding boundary."""
+    records = data['attempts']
+    if not records or records[-1]['status'] != 'finished':
+        return None
+    stamps = data.get('times', {}).get(records[-1]['id'])
+    if not stamps or not stamps['finished']:
+        return None
+    prefix = [record['id'] for record in records[:-1]]
+    found = None
+    for item in [*data.get('reconciliation_history', []), data.get('reconciliation')]:
+        if not item or item.get('kind') != 'aggregate-v1':
+            continue
+        plan = item.get('plan')
+        if (isinstance(plan, dict) and 'historical_risk' in plan and plan['record_ids'] == prefix and
+                _utc(plan['captured_at']) <= _utc(stamps['started']) and
+                _utc(item['observed_at']) <= _utc(stamps['started'])):
+            found = plan
+    return found
+
+
+def _successor_parent(plan, data):
+    """Validate the one permitted successor against durable prior state.
+
+    This is an estimate of exposure, not proof of a provider-side spending cap.
+    The old economic identity and its consumed record are never removed.
+    """
+    records = data['attempts']
+    ids = [record['id'] for record in records]
+    successor = plan.get('successor')
+    parent = _prior_risk_plan(data)
+    current = data.get('reconciliation')
+    if (data.get('version') != 6 or not records or not parent or 'successor' in parent or
+            not isinstance(successor, dict) or successor.get('parent_revision') != parent['revision'] or
+            successor.get('prior_attempt_id') != ids[-1] or plan['record_ids'] != ids or
+            not (_risk_plan_identities(parent) & set(data.get('consumed_risk_plans', []))) or
+            _boundary_identity(ids) in data.get('consumed_risk_plans', []) or
+            not current or current.get('kind') != 'aggregate-v1' or set(current['records']) != set(ids)):
+        raise ValueError('successor boundary unavailable')
+    last = records[-1]
+    result = last['result']
+    stamps = data['times'][last['id']]
+    journal = data.get('private_journals', {}).get(last['id'])
+    prior_conditions = parent['conditions']
+    if (last['status'] != 'finished' or result['connection_attempts'] != 1 or
+            result['finalization'] not in ('closed', 'unconfirmed') or
+            (last['model'], last['backend']) != (prior_conditions['model'], prior_conditions['backend_model']) or
+            prior_conditions.get('timing_mode') != TECHNICAL_MODE or not journal or not journal['sealed'] or
+            any(journal[key] != prior_conditions[condition] for key, condition in (
+                ('max_calls', 'private_response_calls'), ('input_bytes', 'private_response_input_bytes'),
+                ('input_tokens', 'private_response_input_tokens'), ('output_tokens', 'private_response_output_tokens'))) or
+            _private_uncertain(journal, result['responses'])):
+        raise ValueError('successor prior result unavailable')
+    # Only the source fingerprint and the independently captured observation
+    # may change. New prices must still satisfy the normal freshness checks.
+    if ({k: v for k, v in plan['conditions'].items() if k != 'runtime_sha256'} !=
+            {k: v for k, v in prior_conditions.items() if k != 'runtime_sha256'} or
+            any(plan[k] != parent[k] for k in (*PLAN_FIELDS, 'live_price_source', 'responses_price_source', 'price_conditions')) or
+            {k: v for k, v in plan['historical_risk'].items() if k != 'observation'} !=
+            {k: v for k, v in parent['historical_risk'].items() if k != 'observation'}):
+        raise ValueError('successor assumptions differ from prior plan')
+    previous = parent['historical_risk']['observation']
+    observed = plan['historical_risk']['observation']
+    if (any((Decimal(str(observed[k])) != Decimal(str(current[k])) if k == 'amount' else observed[k] != current[k])
+            for k in OBSERVATION_FIELDS) or
+            (observed['source'], observed['organization'], observed['project']) !=
+            (previous['source'], previous['organization'], previous['project']) or
+            _utc(observed['period_start']) > _utc(previous['period_start']) or
+            _utc(observed['period_end']) < max(_utc(previous['period_end']), _utc(stamps['finished'])) or
+            _utc(observed['observed_at']) <= max(_utc(previous['observed_at']), _utc(stamps['finished'])) or
+            Decimal(str(observed['amount'])) < Decimal(str(previous['amount']))):
+        raise ValueError('successor observation or boundary differs')
+    _, floor_input, floor_calls = _observed_floor(records[:-1], data.get('private_journals'))
+    max_input, max_calls = max(parent['input_tokens'], floor_input), max(parent['calls'], floor_calls)
+    private_ids = {entry['usage']['id_hash'] for entry in journal['attempts'] if entry['usage'] is not None}
+    managed = [response for response in result['responses'] if response['id_hash'] not in private_ids]
+    if ((result['live_seconds'] is not None and Decimal(str(result['live_seconds'])) >
+         Decimal(str(prior_conditions['usage'])) + Decimal(str(parent['delay_seconds']))) or
+            len(managed) > max_calls or
+            any(not _usage_within_bounds(r, max_input, OUTPUT_TOKENS) for r in managed)):
+        raise ValueError('successor prior observations exceed reservation')
+    return parent, journal
+
+
+def _successor_offer(data):
+    """Publish only opaque references; registration revalidates under the lock."""
+    try:
+        parent = _prior_risk_plan(data)
+        if not parent:
+            return None
+        current = data['reconciliation']
+        ids = [record['id'] for record in data['attempts']]
+        ref = {'parent_revision': parent['revision'], 'prior_attempt_id': ids[-1]}
+        candidate = {**parent, 'record_ids': ids, 'successor': ref,
+                     'conditions': {**parent['conditions'], 'runtime_sha256': _LOADED_FINGERPRINT},
+                     'historical_risk': {**parent['historical_risk'],
+                                         'observation': {k: current[k] for k in OBSERVATION_FIELDS}}}
+        _successor_parent(candidate, data)
+        return ref
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _successor_exposure(plan, data):
+    """Keep old historical stress and the previous reservation separate."""
+    parent, journal = _successor_parent(plan, data)
+    prefix = data['attempts'][:-1]
+    journals = data.get('private_journals', {})
+    historic_live, historic_response, effective = _historical_risk(parent, prefix, journals)
+    _, observed_input, observed_calls = _observed_floor(prefix, journals)
+    old_effective = {**parent, 'input_tokens': max(parent['input_tokens'], observed_input),
+                     'calls': max(parent['calls'], observed_calls)}
+    live, responses, delay_live, delay_responses = _delayed_components(old_effective)
+    # A sealed durable journal with no leases proves that this specific private
+    # Responses allowance was never issued. It says nothing about managed calls.
+    if not journal['attempts']:
+        plain = {**old_effective, 'conditions': {k: v for k, v in old_effective['conditions'].items()
+                                                  if k not in PRIVATE_RESPONSE_CONDITIONS}}
+        responses = _projection(plain)[1]
+    return historic_live, historic_response, effective, live + delay_live, responses + delay_responses
 
 
 def _validate_reconciliation(item, records):
@@ -1035,7 +1170,8 @@ class BudgetLedger:
             return self._begin_locked(directory, data, active, model, backend_model)
         return self._locked(True, add)
 
-    def _begin_locked(self, directory, data, active, model, backend_model, risk_identity=None, private_proxy=False):
+    def _begin_locked(self, directory, data, active, model, backend_model, risk_identity=None, private_proxy=False,
+                      boundary_identity=None):
         records = data['attempts']
         if (self._reconciliation_dirty(directory) or active is not None or len(records) >= MAX_RECORDS or
                 any(record['status'] == 'pending' for record in records)):
@@ -1048,11 +1184,12 @@ class BudgetLedger:
         data['times'][ident] = {'started': _stamp(), 'finished': None}
         if risk_identity is not None:
             consumed = data.get('consumed_risk_plans', [])
-            if risk_identity in consumed or len(consumed) >= MAX_RECORDS:
+            additions = list(dict.fromkeys(ident for ident in (risk_identity, boundary_identity) if ident is not None))
+            if any(ident in consumed for ident in additions) or len(consumed) + len(additions) > MAX_RECORDS:
                 raise ValueError('historical risk plan already consumed')
             data.update(version=6 if data['version'] == 6 else 5, developer_plan=data.get('developer_plan'),
                         reconciliation_history=data.get('reconciliation_history', []),
-                        consumed_risk_plans=[*consumed, risk_identity])
+                        consumed_risk_plans=[*consumed, *additions])
         if private_proxy:
             if data['version'] != 6:
                 data.update(version=6, developer_plan=data.get('developer_plan'),
@@ -1108,10 +1245,21 @@ class BudgetLedger:
                         conditions['incoming_external_consent'], conditions['incoming_profile'],
                         conditions['incoming_sip_profile'], conditions['allow_backend_charges']):
                     raise ValueError('paid trial settings differ from plan')
-            risk_identity = _risk_plan_identity(plan) if plan and 'historical_risk' in plan else None
-            if risk_identity and _risk_plan_identities(plan) & set(data.get('consumed_risk_plans', [])):
-                raise ValueError('historical risk plan already consumed')
-            ident = self._begin_locked(directory, data, active, model, backend_model, risk_identity, private_proxy)
+            risk_identity = None
+            boundary_identity = None
+            if plan and 'historical_risk' in plan:
+                boundary_identity = _boundary_identity(plan['record_ids'])
+                if 'successor' in plan:
+                    _successor_parent(plan, data)
+                    risk_identity = boundary_identity
+                else:
+                    risk_identity = _risk_plan_identity(plan)
+                    if _risk_plan_identities(plan) & set(data.get('consumed_risk_plans', [])):
+                        raise ValueError('historical risk plan already consumed')
+                if boundary_identity in data.get('consumed_risk_plans', []):
+                    raise ValueError('historical risk boundary already consumed')
+            ident = self._begin_locked(directory, data, active, model, backend_model, risk_identity, private_proxy,
+                                       boundary_identity)
             policy = plan['historical_risk']['stop_observed_responses'] if risk_identity else None
             return (ident, policy) if capture_policy else ident
         return self._locked(True, add)
@@ -1122,7 +1270,8 @@ class BudgetLedger:
             # A failed plan update must not revive an old plan after a later cost reconciliation.
             self._mark_plan_dirty(directory)
             if not isinstance(submission, dict) or set(submission) not in (PLAN_SUBMISSION_FIELDS, PLAN_SUBMISSION_FIELDS | {'unconfirmed_bounds'},
-                                                                            PLAN_SUBMISSION_FIELDS | {'historical_risk'}):
+                                                                            PLAN_SUBMISSION_FIELDS | {'historical_risk'},
+                                                                            PLAN_SUBMISSION_FIELDS | {'historical_risk', 'successor'}):
                 raise ValueError('invalid developer plan submission')
             item = json.loads(json.dumps({**submission, 'kind': 'developer-v1',
                                           'captured_at': _stamp(), 'revision': secrets.token_hex(16),
@@ -1136,8 +1285,22 @@ class BudgetLedger:
             old = data['reconciliation']
             if old and (old['organization'], old['project']) != (item['organization'], item['project']):
                 raise ValueError('plan scope differs from reconciliation')
-            if 'historical_risk' in item and _risk_plan_identities(item) & set(data.get('consumed_risk_plans', [])):
-                raise ValueError('historical risk plan already consumed')
+            if 'historical_risk' in item:
+                provenance = [data.get('developer_plan')] + [entry.get('plan') for entry in
+                    [*data.get('reconciliation_history', []), old] if isinstance(entry, dict)]
+                if (data.get('consumed_risk_plans') and not any(isinstance(p, dict) and 'historical_risk' in p
+                                                                for p in provenance)):
+                    raise ValueError('consumed history lacks plan provenance')
+                if 'successor' in item:
+                    _successor_parent(item, data)
+                else:
+                    if _risk_plan_identities(item) & set(data.get('consumed_risk_plans', [])):
+                        raise ValueError('historical risk plan already consumed')
+                    prior = _prior_risk_plan(data)
+                    if prior and _risk_plan_identities(prior) & set(data.get('consumed_risk_plans', [])):
+                        raise ValueError('successor evidence required')
+                if _boundary_identity(item['record_ids']) in data.get('consumed_risk_plans', []):
+                    raise ValueError('historical risk boundary already consumed')
             _, observed_input, observed_calls = _observed_floor(data['attempts'], data.get('private_journals'))
             if 'historical_risk' not in item and (item['input_tokens'] < observed_input or item['calls'] < observed_calls):
                 raise ValueError('plan contradicts observed usage')
@@ -1312,6 +1475,8 @@ class BudgetLedger:
                                   unreflected_reserve_usd=None, unreflected_live_usd=None,
                                   unreflected_responses_usd=None, historical_risk=None,
                                   historical_risk_live_usd=None, historical_risk_responses_usd=None,
+                                  previous_exposure_live_usd=None, previous_exposure_responses_usd=None,
+                                  successor_context=None,
                                   stop_margin_usd=None, planned_total_usd=None, planned_headroom_usd=None)
                 if self._plan_dirty(directory):
                     result.update(allowed=False, plan_registration={'status': 'unconfirmed'},
@@ -1319,6 +1484,7 @@ class BudgetLedger:
                                   unreflected_reserve_usd=None, unreflected_live_usd=None,
                                   unreflected_responses_usd=None, historical_risk=None,
                                   historical_risk_live_usd=None, historical_risk_responses_usd=None,
+                                  previous_exposure_live_usd=None, previous_exposure_responses_usd=None,
                                   stop_margin_usd=None, planned_total_usd=None, planned_headroom_usd=None)
                     if not result['pending_attempts'] and not self._reconciliation_dirty(directory):
                         result['reason'] = 'plan_unconfirmed'
@@ -1420,6 +1586,8 @@ def _snapshot(records, active=None, data=None):
     view.update(reconciliation=None, unreflected_reserve_usd=None,
                 unreflected_live_usd=None, unreflected_responses_usd=None,
                 historical_risk=None, historical_risk_live_usd=None, historical_risk_responses_usd=None,
+                previous_exposure_live_usd=None, previous_exposure_responses_usd=None,
+                successor_context=_successor_offer(data),
                 stop_margin_usd=None, planned_total_usd=None, planned_headroom_usd=None,
                 reconciliation_history=[{key: old[key] for key in ('source', 'organization', 'project', 'period_start', 'period_end', 'observed_at', 'amount')}
                                         for old in data.get('reconciliation_history', [])],
@@ -1513,11 +1681,25 @@ def _snapshot(records, active=None, data=None):
             return view
         expected = plan['historical_risk']['observation']
         if (not aggregate or any((Decimal(str(expected[key])) != Decimal(str(item[key])) if key == 'amount'
-                                  else expected[key] != item[key]) for key in OBSERVATION_FIELDS) or
-                _risk_plan_identities(plan) & set(data.get('consumed_risk_plans', []))):
+                                  else expected[key] != item[key]) for key in OBSERVATION_FIELDS)):
             view['reason'] = 'plan_unconfirmed'
             return view
-        extra_live, extra_responses, effective = _historical_risk(plan, records, journals)
+        if 'successor' in plan:
+            try:
+                historic_live, historic_responses, effective, previous_live, previous_responses = _successor_exposure(plan, data)
+            except (KeyError, TypeError, ValueError):
+                view['reason'] = 'plan_unconfirmed'
+                return view
+            extra_live, extra_responses = historic_live + previous_live, historic_responses + previous_responses
+            view.update(previous_exposure_live_usd=float(previous_live),
+                        previous_exposure_responses_usd=float(previous_responses))
+        else:
+            if (_risk_plan_identities(plan) & set(data.get('consumed_risk_plans', [])) or
+                    _boundary_identity(plan['record_ids']) in data.get('consumed_risk_plans', [])):
+                view['reason'] = 'plan_unconfirmed'
+                return view
+            historic_live, historic_responses, effective = _historical_risk(plan, records, journals)
+            extra_live, extra_responses = historic_live, historic_responses
         exposure = extra_live, extra_responses
         view.update(historical_risk={'classification': 'assumption_not_bound',
                                      'source_ref': plan['historical_risk']['source_ref'],
@@ -1527,7 +1709,7 @@ def _snapshot(records, active=None, data=None):
                                                  ('live_seconds', 'response_calls', 'response_input_tokens', 'response_output_tokens', 'stop_observed_responses')},
                                      'effective': effective,
                                      'next_input_tokens': effective_plan['input_tokens'], 'next_calls': effective_plan['calls']},
-                    historical_risk_live_usd=float(extra_live), historical_risk_responses_usd=float(extra_responses),
+                    historical_risk_live_usd=float(historic_live), historical_risk_responses_usd=float(historic_responses),
                     stop_margin_usd=float(delayed_live + delayed_responses))
     else:
         exposure = _unconfirmed_reserves(plan, records, data.get('times', {}), _now(), journals)

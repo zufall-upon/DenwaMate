@@ -27,10 +27,12 @@ def _capture_observation(plan, budget):
         return
     if (not isinstance(budget, dict) or budget.get('ledger_status') != 'ready' or
             budget.get('pending_attempts') != 0 or
-            budget.get('reason') not in ('plan_unconfirmed', 'within_plan', 'insufficient') or
-            (budget.get('plan_registration') or {}).get('status') == 'unconfirmed'):
+            budget.get('reason') not in ('plan_unconfirmed', 'within_plan', 'insufficient')):
         raise ValueError('save a current provider observation in the UI first')
-    current = {key: budget['reconciliation'][key] for key in api_budget.OBSERVATION_FIELDS}
+    try:
+        current = {key: budget['reconciliation'][key] for key in api_budget.OBSERVATION_FIELDS}
+    except (KeyError, TypeError):
+        raise ValueError('save a current provider observation in the UI first') from None
     original = plan['historical_risk']['observation']
     api_budget._scope(current)
     now = api_budget._now()
@@ -47,7 +49,7 @@ def _capture_observation(plan, budget):
     plan['historical_risk']['observation'] = current
 
 
-def submit(port, plan, *, private_proxy=False, technical_short=False):
+def submit(port, plan, *, private_proxy=False, technical_short=False, successor=False):
     if not isinstance(plan, dict) or 'conditions' in plan:
         raise ValueError('developer plan must omit conditions')
     captured = copy.deepcopy(plan)
@@ -58,6 +60,11 @@ def submit(port, plan, *, private_proxy=False, technical_short=False):
         if ready.get('type') != 'ready' or not isinstance(ready.get('token'), str):
             raise ValueError('setup connection unavailable')
         _capture_observation(captured, ready.get('budget'))
+        if successor:
+            offer = (ready.get('budget') or {}).get('successor_context')
+            if 'successor' in captured or not isinstance(offer, dict):
+                raise ValueError('successor evidence unavailable')
+            captured['successor'] = copy.deepcopy(offer)
         ws.send(json.dumps({'action': 'register-budget-plan', 'token': ready['token'], 'settings': captured}))
         result = json.loads(ws.recv(timeout=5))
         if result.get('action') != 'register-budget-plan' or result.get('ok') is not True:
@@ -70,6 +77,7 @@ def main():
     parser.add_argument('--plan', type=Path, required=True, help='developer-reviewed private JSON, without conditions or secrets')
     parser.add_argument('--private-proxy', action='store_true', help='include the additional bounded private Responses assumption')
     parser.add_argument('--technical-short', action='store_true', help='select the separate startup-inclusive 120-second private browser trial')
+    parser.add_argument('--successor', action='store_true', help='request the validated one-time successor at the current boundary')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('invalid port')
@@ -78,7 +86,8 @@ def main():
             raise ValueError('plan too large')
         with args.plan.open(encoding='utf-8') as source:
             plan = json.load(source)
-        submit(args.port, plan, private_proxy=args.private_proxy, technical_short=args.technical_short)
+        submit(args.port, plan, private_proxy=args.private_proxy, technical_short=args.technical_short,
+               successor=args.successor)
     except Exception:
         print('Plan not registered. Save a current provider observation in the UI; verify reviewed assumptions, scope, prices and server state.')
         raise SystemExit(1) from None

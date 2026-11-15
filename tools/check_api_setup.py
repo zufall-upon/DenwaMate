@@ -1669,6 +1669,16 @@ if __name__ == "__main__":
                                 self.assertEqual(saved['budget']['record_references'][0]['finalization'], 'unconfirmed')
                                 with self.assertRaises(ValueError):
                                     plan_browser_trial.submit(port, {**plan, 'conditions': api_budget.developer_plan_conditions()})
+                                # A failed registration dirties only the plan, not the
+                                # already saved observation. Recover through the same
+                                # public helper and require reconciliation again.
+                                bad = {**plan, 'conditions': api_budget.developer_plan_conditions('browser'), 'input_tokens': 0}
+                                refused_plan = request('register-budget-plan', bad)
+                                self.assertFalse(refused_plan['ok'])
+                                self.assertEqual(refused_plan['budget']['plan_registration']['status'], 'unconfirmed')
+                                plan_browser_trial.submit(port, plan)
+                                self.assertFalse(ledger.snapshot()['allowed'])
+                                self.assertEqual(request('reconcile-budget', latest)['budget']['allowed'], allowed)
                                 mismatched = request('reconcile-budget', {**latest, 'amount': str(float(amount) + 1)})
                                 self.assertFalse(mismatched['ok'])
                                 durable = (ledger.directory / 'ledger.json').read_bytes()
@@ -1881,7 +1891,7 @@ if __name__ == "__main__":
                         self.assertAlmostEqual(view['next_live_estimate_usd'] + view['next_responses_estimate_usd'], 5.472896)
                         self.assertAlmostEqual(view['stop_margin_usd'], .5637896)
                         self.assertAlmostEqual(view['planned_total_usd'], 12.830271895)
-                        self.assertAlmostEqual(view['planned_headroom_usd'], 17.169728105)
+                        self.assertAlmostEqual(view['planned_headroom_usd'], float(api_budget.LIMIT) - 12.830271895)
                         self.assertTrue(request('audio-prepare')['ok'])
                         self.assertTrue(request('prepare', settings(model='gpt-live-1', voice='harema',
                             backend_model='gpt-6-luna', elapsed=300, usage=420, source='external-pcm',
@@ -2000,6 +2010,200 @@ if __name__ == "__main__":
             # A new pending intent is never covered by the old risk plan.
             ledger.begin('gpt-live-1', 'gpt-6-luna')
             self.assertFalse(ledger.snapshot()['allowed'])
+
+            # A consumed historical assumption can only get one successor at
+            # the next complete boundary, with the earlier reservation retained.
+            import copy
+            import plan_browser_trial
+            def stamp(value):
+                return value.isoformat(timespec='seconds').replace('+00:00', 'Z')
+            base = api_budget._now()
+            def successor_fixture(name, amount='2.10', private_lease=None):
+                account = api_budget.BudgetLedger(self.root / name)
+                first_at = stamp(base - timedelta(seconds=60))
+                original = self.aggregate_fixture(account, period_end=first_at, observed_at=first_at)
+                conditions = api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)
+                original_plan = self.developer_plan_fixture(conditions=conditions, calls=8, price_observed_at=first_at,
+                    historical_risk=self.historical_risk_fixture(original))
+                settings = dict(media='incoming', source='external-pcm', managed_audio=False, incoming_wait=30,
+                    incoming_technology='Local', incoming_local_caller=True, incoming_external_consent=True,
+                    incoming_profile=None, incoming_sip_profile=None, allow_backend_charges=True,
+                    browser_audio=True, private_proxy=True, technical_short=True)
+                with patch('api_budget._now', return_value=base - timedelta(seconds=50)):
+                    account.register_plan(original_plan); account.reconcile(original)
+                    old_view = account.snapshot()
+                    self.assertTrue(old_view['allowed'])
+                with patch('api_budget._now', return_value=base - timedelta(seconds=40)):
+                    first = account.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **settings)
+                    if private_lease:
+                        token = account.reserve_private(first)
+                        if private_lease == 'settled':
+                            self.assertTrue(account.settle_private(first, token, {'response_id': 'fixture-private-lease',
+                                'usage': {'input_tokens': 20, 'output_tokens': 3, 'total_tokens': 23,
+                                          'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0}}}))
+                    account.finish(first, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                           'usage_seconds': None, 'backend_usage': []})
+                later_at = stamp(base - timedelta(seconds=20))
+                latest = self.aggregate_fixture(account, amount=amount, period_end=later_at, observed_at=later_at)
+                account.reconcile(latest)
+                return account, original_plan, latest, old_view, settings, first
+
+            account, original_plan, latest, old_view, trial_settings, first = successor_fixture('successor-one-shot')
+            before = json.loads((account.directory / 'ledger.json').read_text())
+            with self.assertRaisesRegex(ValueError, 'already consumed'):
+                account.register_plan(original_plan)
+            failed = account.snapshot()
+            self.assertEqual(failed['plan_registration']['status'], 'unconfirmed')
+            self.assertEqual(failed['pending_attempts'], 0)
+            captured = copy.deepcopy(original_plan)
+            plan_browser_trial._capture_observation(captured, failed)
+            self.assertEqual(captured['historical_risk']['observation'],
+                             {k: latest[k] for k in api_budget.OBSERVATION_FIELDS})
+            self.assertEqual(original_plan['historical_risk']['observation']['amount'], '2.00')
+            for change in ({'ledger_status': 'pending'}, {'pending_attempts': 1},
+                           {'reason': 'reconciliation_unconfirmed'}, {'reconciliation': None}):
+                with self.subTest(observation_rejected=change):
+                    with self.assertRaises(ValueError):
+                        plan_browser_trial._capture_observation(copy.deepcopy(original_plan), {**failed, **change})
+            for change in ({'project': 'other-project'}, {'amount': '1.00'},
+                           {'period_start': '2026-11-11T00:00:00Z'},
+                           {'observed_at': original_plan['historical_risk']['observation']['observed_at']}):
+                with self.subTest(observation_change=change):
+                    with self.assertRaises(ValueError):
+                        plan_browser_trial._capture_observation(copy.deepcopy(original_plan),
+                            {**failed, 'reconciliation': {**failed['reconciliation'], **change}})
+            offer = failed['successor_context']
+            self.assertIsInstance(offer, dict)
+            # A fresh price capture may replace an expired timestamp without
+            # changing the reviewed assumptions or the original plan.
+            successor_plan = {**captured, 'successor': offer, 'price_observed_at': stamp(base - timedelta(seconds=5))}
+            for changed in (
+                {**successor_plan, 'successor': {**offer, 'parent_revision': '0' * 32}},
+                {**successor_plan, 'successor': {**offer, 'prior_attempt_id': '0' * 32}},
+                {**successor_plan, 'calls': successor_plan['calls'] + 1},
+                {**successor_plan, 'price_observed_at': stamp(base - timedelta(hours=25))},
+                {**successor_plan, 'conditions': api_budget.developer_plan_conditions('browser')},
+                {**successor_plan, 'historical_risk': {**successor_plan['historical_risk'], 'source_sha256': 'c' * 64}},
+                {**successor_plan, 'historical_risk': {**successor_plan['historical_risk'],
+                    'observation': original_plan['historical_risk']['observation']}},
+            ):
+                with self.subTest(invalid_successor=True):
+                    with self.assertRaises(ValueError): account.register_plan(changed)
+                    self.assertFalse(account.snapshot()['allowed'])
+            # Relabelling or changing a number is not a successor.
+            with self.assertRaises(ValueError):
+                account.register_plan({**captured, 'calls': captured['calls'] + 1})
+            account.register_plan(successor_plan)
+            self.assertFalse(account.snapshot()['allowed'])
+            account.reconcile(latest)
+            view = account.snapshot()
+            self.assertTrue(view['allowed'], view)
+            self.assertEqual(view['record_references'][-1]['finalization'], 'unconfirmed')
+            self.assertEqual(view['historical_risk_live_usd'], old_view['historical_risk_live_usd'])
+            self.assertEqual(view['historical_risk_responses_usd'], old_view['historical_risk_responses_usd'])
+            self.assertGreater(view['previous_exposure_live_usd'], 1)
+            self.assertGreater(view['previous_exposure_responses_usd'], 0)
+            self.assertAlmostEqual(view['previous_exposure_live_usd'] + view['previous_exposure_responses_usd'],
+                old_view['next_live_estimate_usd'] + old_view['next_responses_estimate_usd'] + old_view['stop_margin_usd'] -
+                (api_budget.PRIVATE_RESPONSE_INPUT_TOKENS * .55 + api_budget.OUTPUT_TOKENS * 1.65) *
+                api_budget.PRIVATE_RESPONSE_CALLS / 1000000)
+            stored = json.loads((account.directory / 'ledger.json').read_text())
+            self.assertEqual(stored['attempts'], before['attempts'])
+            self.assertEqual(stored['private_journals'], before['private_journals'])
+            self.assertEqual(stored['consumed_risk_plans'], before['consumed_risk_plans'])
+            self.assertIn(before['developer_plan'], [item.get('plan') for item in stored['reconciliation_history']])
+            import budget_transfer
+            with self.assertRaisesRegex(ValueError, 'successor history'):
+                budget_transfer.build_transfer(account)
+            with self.assertRaises(ValueError):
+                account.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120,
+                              **{**trial_settings, 'private_proxy': False})
+            barrier, wins, losses = threading.Barrier(2), [], []
+            def compete():
+                barrier.wait(timeout=3)
+                try:
+                    wins.append(api_budget.BudgetLedger(account.directory).admit(
+                        'gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **trial_settings))
+                except ValueError:
+                    losses.append(True)
+            threads = [threading.Thread(target=compete) for _ in range(2)]
+            for thread in threads: thread.start()
+            for thread in threads: thread.join(5); self.assertFalse(thread.is_alive())
+            self.assertEqual((len(wins), len(losses)), (1, 1))
+            account.finish(wins[0], {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                     'usage_seconds': None, 'backend_usage': []})
+            future = base + timedelta(seconds=3)
+            with patch('api_budget._now', return_value=future):
+                after = self.aggregate_fixture(account, amount='2.20', period_end=stamp(future), observed_at=stamp(future))
+                account.reconcile(after)
+                self.assertFalse(account.snapshot()['allowed'])
+                with self.assertRaises(ValueError): account.register_plan(successor_plan)
+                with self.assertRaises(ValueError): account.register_plan({**captured, 'calls': captured['calls'] + 1})
+            self.assertEqual(account.snapshot()['record_references'][-2]['id'], first)
+
+            costly, costly_original, costly_latest, _, costly_settings, _ = successor_fixture('successor-over-limit', '34.90')
+            costly_view = costly.snapshot()
+            costly_plan = copy.deepcopy(costly_original)
+            plan_browser_trial._capture_observation(costly_plan, costly_view)
+            costly_plan['successor'] = costly_view['successor_context']
+            costly.register_plan(costly_plan); costly.reconcile(costly_latest)
+            self.assertEqual(costly.snapshot()['reason'], 'insufficient')
+            self.assertFalse(costly.snapshot()['allowed'])
+            with self.assertRaises(ValueError):
+                costly.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **costly_settings)
+
+            issued, issued_original, issued_latest, issued_old, _, _ = successor_fixture(
+                'successor-issued-private', private_lease='settled')
+            issued_view = issued.snapshot()
+            issued_plan = copy.deepcopy(issued_original)
+            plan_browser_trial._capture_observation(issued_plan, issued_view)
+            issued_plan['successor'] = issued_view['successor_context']
+            issued.register_plan(issued_plan); issued.reconcile(issued_latest)
+            self.assertAlmostEqual(issued.snapshot()['previous_exposure_live_usd'] +
+                issued.snapshot()['previous_exposure_responses_usd'],
+                issued_old['next_live_estimate_usd'] + issued_old['next_responses_estimate_usd'] +
+                issued_old['stop_margin_usd'])
+            uncertain, _, _, _, _, _ = successor_fixture('successor-unknown-private', private_lease='unsettled')
+            self.assertIsNone(uncertain.snapshot()['successor_context'])
+            self.assertFalse(uncertain.snapshot()['allowed'])
+
+            # The original v1 transfer intentionally strips plans. Such a
+            # legacy import cannot reconstruct a consumed start's provenance.
+            legacy, legacy_plan, _, _, _, _ = successor_fixture('successor-legacy-source')
+            exported = budget_transfer.build_transfer(legacy)
+            target = api_budget.BudgetLedger(self.root / 'successor-legacy-target')
+            def install_fixture(directory, _data, _active):
+                target._write(directory, copy.deepcopy(exported['ledger']))
+            target._locked(True, install_fixture)
+            with self.assertRaisesRegex(ValueError, 'provenance'):
+                target.register_plan({**legacy_plan, 'calls': legacy_plan['calls'] + 1})
+            self.assertFalse(target.snapshot()['allowed'])
+
+            # Exercise the actual helper and setup protocol, including the
+            # captured short/private mode rather than the next selected mode.
+            wire, wire_plan, wire_latest, _, _, _ = successor_fixture('successor-public-wire')
+            wire_plan = {key: value for key, value in wire_plan.items() if key != 'conditions'}
+            port = app.lab.reserve_port(socket.SOCK_STREAM)
+            with app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                                setup_history_store=ReceptionHistory(self.root / 'successor-wire-history')) as server:
+                server.setup.budget_ledger = wire
+                thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+                try:
+                    with self.assertRaises(ValueError):
+                        plan_browser_trial.submit(port, wire_plan, private_proxy=True, successor=True)
+                    self.assertFalse(wire.snapshot()['allowed'])
+                    plan_browser_trial.submit(port, wire_plan, private_proxy=True, technical_short=True, successor=True)
+                    self.assertFalse(wire.snapshot()['allowed'])
+                    with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
+                        token = json.loads(ws.recv(timeout=3))['token']
+                        ws.send(json.dumps({'action': 'reconcile-budget', 'token': token, 'settings': wire_latest}))
+                        response = json.loads(ws.recv(timeout=3))
+                        self.assertTrue(response['ok'])
+                        self.assertTrue(response['budget']['allowed'])
+                        self.assertEqual(response['budget']['plan_conditions'],
+                            api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True))
+                finally:
+                    server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
 
         def test_explicit_api_capture_paths_preserve_prior_observations(self):
             cases = (
@@ -3556,6 +3760,27 @@ if __name__ == "__main__":
                             self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
                             self.assertIn('転記された公式観測', driver.text('#api-budget'))
                             self.assertIn('引当 Live', driver.text('#api-budget'))
+                            # Only synthetic numbers are rendered here. Ensure the
+                            # successor's prior exposure is not hidden in the total.
+                            display = {'phase': 'idle', 'budget': {'ledger_status': 'ready', 'limit_usd': 35,
+                                'attempts': 6, 'actual_total_usd': 2, 'historical_risk': {},
+                                'historical_risk_live_usd': .2, 'historical_risk_responses_usd': .3,
+                                'previous_exposure_live_usd': 1.2, 'previous_exposure_responses_usd': .4,
+                                'stop_margin_usd': .1, 'planned_headroom_usd': 20, 'reserve_usd': 1,
+                                'next_live_estimate_usd': 1.1, 'next_responses_estimate_usd': .5,
+                                'plan_conditions': {'private_sideband_reserve_usd': '1'}}}
+                            display['budget']['historical_risk'] = {'classification': 'assumption_not_bound'}
+                            driver.js('setupRender(' + json.dumps(display) + ');return true')
+                            text = driver.text('#api-budget')
+                            for label in ('転記された公式観測', '過去の仮定付き引当', '前回未確定の予約持越し',
+                                          '次回の停止後余裕', '次回Live・sideband余裕', '確定額ではない'):
+                                self.assertIn(label, text)
+                            for width, name in ((1360, 'desktop'), (390, '390')):
+                                driver.viewport(width, 1000)
+                                self.assertTrue(driver.js('return document.documentElement.scrollWidth <= innerWidth'))
+                                driver.js("document.querySelector('#api-budget').scrollIntoView({block:'center'});return true")
+                                save_capture_exclusive(archive / f'budget-successor-{name}.png',
+                                                       base64.b64decode(driver.call('/screenshot')))
                         finally:
                             server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
                 finally:

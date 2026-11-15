@@ -90,6 +90,12 @@ def build_transfer(ledger):
             raise ValueError('source has no prior cumulative observation')
         history = data.get('reconciliation_history', [])
         observations = [*history, data['reconciliation']]
+        # The v1 portable format discards reconciled plans. Dropping a
+        # successor's predecessor and boundary evidence could renew a spent
+        # right, so this older format must not transfer that state.
+        if (isinstance(data.get('developer_plan'), dict) and 'successor' in data['developer_plan'] or
+                any(isinstance(item.get('plan'), dict) and 'successor' in item['plan'] for item in observations)):
+            raise ValueError('successor history requires the source ledger')
         converted = [_observation(item) for item in observations]
         portable = {'version': 6 if data['version'] == 6 else 5, 'attempts': copy.deepcopy(data['attempts']),
                     'times': copy.deepcopy(data.get('times', {})),
