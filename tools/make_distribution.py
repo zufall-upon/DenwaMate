@@ -39,7 +39,7 @@ SOURCE_FILES = (
 # reviewed again when any included content changes. The CLI cannot override it.
 # Each value must be the SHA-256 of its reviewed blob at the intended revision.
 REVIEWED_SHA256 = {
-    'docs/distribution.md': 'cfbb28ab3554cffcfeb579d627878e4a4c5bcdc2bf4657591899e847cf255f32',
+    'docs/distribution.md': '5138cf82fcbf2baca0f0985296735285c4645f364a004a590720f604271f47e6',
     'src/main.rs': 'c12c31531df3d605c087e2aad159651067d0a62a708f2f1e4bc410dd5d06ee92',
     'web/app.js': 'f621a2750d0dc4887634eba7812685da19d9e5a044e892f02c0405d8dd321ee8',
     'web/audio-worklet.js': 'f05e2c16a152940c23b857754a9eaf43cc8342b9f92af2261a1a63e2bf3eeafb',

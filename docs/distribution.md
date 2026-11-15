@@ -1,14 +1,14 @@
 # Windows・Ubuntu向けソース配布基盤
 
-基準日：2026-11-10。更新日：2026-11-14。これは配布基盤であり、インストーラー・配布許可・実機合格・フェーズ1完成・初版完成ではない。
+基準日：2026-11-10。更新日：2026-11-15。これは配布基盤であり、インストーラー・配布許可・実機合格・フェーズ1完成・初版完成ではない。
 
 ## 同一版の梱包
 
-`.github/workflows/distribution.yml`は手動の`workflow_dispatch`のみ。push・タグでは起動しない。WindowsとUbuntuは同じ選択コミットをcheckoutし、指定した完全コミットSHAとHEADの一致を確認する。明示リストにある通常ファイルのGit blobだけを読み、個別に内容確認したSHA-256と一致したときだけWindows ZIPとUbuntu tar.gzを作る。作業treeの変更・未追跡ファイル・任意ディレクトリ・シンボリックリンクは取り込まない。両方の`DenwaMate/DISTRIBUTION.json`に同じ`source_commit`と各ファイルハッシュを記録する。出力は排他的に新規作成し、既存ファイルを置換しない。
+`.github/workflows/distribution.yml`は`distribution/windows-ubuntu`ブランチへのpushで自動起動し、手動の`workflow_dispatch`も保持する。他のブランチへのpush、タグ、pull requestでは自動起動しない。GitHubの手動起動は既定ブランチにworkflowが存在することが必要。WindowsとUbuntuは同じイベントの完全コミットSHAをcheckoutし、指定SHAとHEADの一致を確認する。明示リストにある通常ファイルのGit blobだけを読み、個別に内容確認したSHA-256と一致したときだけWindows ZIPとUbuntu tar.gzを作る。作業treeの変更・未追跡ファイル・任意ディレクトリ・シンボリックリンクは取り込まない。両方の`DenwaMate/DISTRIBUTION.json`に同じ`source_commit`と各ファイルハッシュを記録する。出力は排他的に新規作成し、既存ファイルを置換しない。
 
 対象内容はアプリケーションのRust/Python/Webソース、セットアップと起動用シェル、合成音声fixture、この手引き。秘密・私的費用観測・台帳・録音・履歴・元の実験画像・個人用デスクトップ自動操作・開発専用検査・過去の相談文書は含めない。fixtureの発話・Rust/Python内の模擬受付例は架空の試験入力であり、実通話記録ではない。内容確認済みハッシュは変更検出用で、自動秘密検出や将来の変更の安全性を証明するものではない。含まれるファイルの変更時は内容を再確認して一覧を更新する。
 
-Actions artifactの保持は3日で、Releaseは作成しない。手動起動でも利用枠・費用・保存容量を使い得るため、実行前に本人の許可・残枠・権限・対象コミットを確認する。片方だけ成功した場合は両OS配布未成立。新しいOSS repositoryへ移す場合も権限・予算・利用可否を再確認する。今回、CI実行・タグ作成・Release公開・有料API・実通話は行わない。
+Actionsの各jobは10分以内、artifactの保持は3日で、Releaseは作成しない。pushまたは手動起動は利用枠・費用・保存容量を使い得るため、実行前に本人の許可・権限・対象コミットと追加課金を生じない条件を確認する。quota拒否、未起動、片方だけ成功、成果物取得失敗は両OS配布の成功ではない。新しいOSS repositoryへ移す場合も権限・予算・利用可否を再確認する。タグ作成・Release公開・有料API・実通話は今回の対象外。
 
 ## 対象と未検証
 

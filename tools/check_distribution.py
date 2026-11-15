@@ -363,18 +363,29 @@ class DistributionTests(unittest.TestCase):
             distribution.write_bundle(invalid, 'windows', REVISION, {'../private': b'not written'})
         self.assertFalse(invalid.exists())
 
-    def test_workflow_requires_manual_same_commit_and_successful_packaging(self):
+    def test_workflow_requires_manual_or_branch_push_same_commit_and_successful_packaging(self):
         text = (distribution.ROOT / '.github/workflows/distribution.yml').read_text(encoding='utf-8')
-        self.assertIn('on:\n  workflow_dispatch:\n', text)
-        self.assertNotIn('  push:', text)
-        self.assertNotIn('  pull_request:', text)
+        triggers = text.split('\non:\n', 1)[1].split('\npermissions:', 1)[0]
+        self.assertEqual(triggers, '  workflow_dispatch:\n  push:\n    branches:\n'
+                         '      - distribution/windows-ubuntu\n')
+        self.assertIn('permissions:\n  contents: read\n', text)
+        self.assertIn('timeout-minutes: 10', text)
+        self.assertIn('actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683', text)
+        self.assertIn('actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02', text)
         self.assertIn('ref: ${{ github.sha }}', text)
+        self.assertIn('persist-credentials: false', text)
         self.assertIn('--revision "${{ github.sha }}"', text)
+        self.assertIn('os: windows-latest', text)
+        self.assertIn('os: ubuntu-24.04', text)
         self.assertIn('target: windows', text)
         self.assertIn('target: ubuntu', text)
         self.assertIn('if-no-files-found: error', text)
         self.assertIn('retention-days: 3', text)
         self.assertNotIn('always()', text)
+        documentation = (distribution.ROOT / 'docs/distribution.md').read_text(encoding='utf-8')
+        self.assertIn('`distribution/windows-ubuntu`ブランチへのpushで自動起動', documentation)
+        self.assertIn('手動の`workflow_dispatch`も保持', documentation)
+        self.assertIn('他のブランチへのpush、タグ、pull requestでは自動起動しない', documentation)
 
 
 if __name__ == '__main__':
