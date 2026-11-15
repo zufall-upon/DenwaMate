@@ -342,6 +342,15 @@ class DistributionTests(unittest.TestCase):
                 self.assertTrue((installed / 'uninstall.sh').is_file())
                 result = run(package / 'install.sh')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                compiler_bin = home / 'different compiler'
+                compiler_bin.mkdir(mode=0o700)
+                compiler = compiler_bin / 'cc'
+                compiler.write_text('#!/bin/sh\nexec "' + shutil.which('cc') + '" "$@"\n')
+                compiler.chmod(0o700)
+                changed_compiler = {**env, 'PATH': str(compiler_bin) + os.pathsep + env['PATH']}
+                result = run(package / 'start.sh', environment=changed_compiler)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('selected C compiler changed', result.stderr)
                 with socket.socket() as sock:
                     sock.bind(('127.0.0.1', 0))
                     port = sock.getsockname()[1]
@@ -526,6 +535,19 @@ class DistributionTests(unittest.TestCase):
         self.assertIn('incompatible or broken', result.stderr)
         self.assertEqual((bad / '__init__.py').read_text(), '__version__ = "0.0"\n')
         self.assertFalse((private / '.sortie-env/websockets-15.0.1').exists())
+        shims = self.root / 'compiler-shims'
+        shims.mkdir(mode=0o700)
+        broken = shims / 'cc'
+        broken.write_text('#!/bin/sh\necho synthetic-compiler-error >&2\nexit 42\n')
+        broken.chmod(0o700)
+        compiler_env = {**env, 'PATH': str(shims) + os.pathsep + os.environ['PATH']}
+        result = subprocess.run(['sh', str(package / 'install.sh')], env=compiler_env,
+                                capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Existing C compiler or linker is unusable', result.stderr)
+        self.assertIn('synthetic-compiler-error', result.stderr)
+        self.assertEqual((runtime / 'sentinel').read_text(), 'preserve')
+        self.assertFalse((self.root / 'install').exists())
 
     def test_missing_transitive_library_is_downloaded_into_private_runtime(self):
         revision = 'e' * 40

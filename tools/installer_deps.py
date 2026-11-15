@@ -90,9 +90,29 @@ def check_os(require_wsl):
         fail('Ubuntu 26.04 amd64 is required. No system settings were changed.')
     if require_wsl and 'microsoft-standard-wsl2' not in platform.release().lower():
         fail('The selected distribution is not WSL2. Existing WSL settings were not changed.')
-    for program in ('dpkg', 'dpkg-deb', 'apt-get', 'gcc', 'ldd', 'ldconfig'):
+    for program in ('dpkg', 'dpkg-deb', 'apt-get', 'cc', 'ldd', 'ldconfig'):
         if not shutil.which(program):
             fail('Required system tool is missing: ' + program + '. Install it using your normal OS administration process.')
+
+
+def check_compiler(private):
+    """Check the actual cc selected by rustc, without replacing an existing tool."""
+    compiler = shutil.which('cc')
+    if not compiler:
+        fail('Required system tool is missing: cc. No system packages were changed.')
+    base = private / '.sortie-env'
+    private_dir(base)
+    with tempfile.TemporaryDirectory(prefix='compiler-check-', dir=base) as temporary:
+        output = Path(temporary) / 'check'
+        result = subprocess.run([compiler, '-x', 'c', '-', '-o', str(output)],
+                                input='int main(void) { return 0; }\n', text=True,
+                                capture_output=True, timeout=30)
+        if result.returncode:
+            fail('Existing C compiler or linker is unusable; left unchanged: ' + result.stderr)
+        result = subprocess.run([str(output)], capture_output=True, timeout=15)
+        if result.returncode:
+            fail('Existing C compiler produced an unusable executable; left unchanged')
+    return str(Path(compiler).resolve())
 
 
 def runtime_ok(runtime):

@@ -179,6 +179,7 @@ def install(source, data, raw):
     root, private, version, receipt_path = paths(data['source_commit'])
     deps.check_os(os.environ.get('DENWAMATE_REQUIRE_WSL2') == '1')
     deps.private_dir(private)
+    compiler = deps.check_compiler(private)
     python, pythonpath = deps.prepare_python(private)
     runtime = deps.prepare_runtime(private)
     deps.private_dir(root)
@@ -187,25 +188,26 @@ def install(source, data, raw):
     deps.private_dir(root / 'locks')
     lockfd, lock_identity = acquire_lock(root, data['source_commit'], exclusive=True, create=True)
     try:
-        install_locked(source, data, raw, private, python, pythonpath, runtime, version, receipt_path, lock_identity)
+        install_locked(source, data, raw, private, python, pythonpath, runtime, compiler, version, receipt_path, lock_identity)
     finally:
         os.close(lockfd)
 
 
-def install_locked(source, data, raw, private, python, pythonpath, runtime, version, receipt_path, lock_identity):
+def install_locked(source, data, raw, private, python, pythonpath, runtime, compiler, version, receipt_path, lock_identity):
     if version.exists() or version.is_symlink() or receipt_path.exists() or receipt_path.is_symlink():
         receipt = load_receipt(receipt_path, data, raw, version)
         verify_owned(version, receipt, allow_missing=True)
         require(receipt.get('private') == str(private) and receipt.get('runtime') == str(runtime) and
                 receipt.get('python') == str(python) and receipt.get('pythonpath') == (str(pythonpath) if pythonpath else None) and
-                receipt.get('lock_identity') == lock_identity,
+                receipt.get('compiler') == compiler and receipt.get('lock_identity') == lock_identity,
                 'Existing installation uses different private dependencies; left unchanged')
     else:
         version.mkdir(mode=0o700)
         receipt = {'format': 1, 'revision': data['source_commit'], 'manifest_sha256': digest(raw),
                    'private': str(private), 'runtime': str(runtime), 'python': str(python),
                    'pythonpath': str(pythonpath) if pythonpath else None,
-                   'lock_identity': lock_identity, 'directories': {'': identity(version)}, 'files': {}, 'complete': False}
+                   'compiler': compiler, 'lock_identity': lock_identity,
+                   'directories': {'': identity(version)}, 'files': {}, 'complete': False}
         save_receipt(receipt_path, receipt)
     content = {name: read_regular(source / name) for name in data['files']}
     content['DISTRIBUTION.json'] = raw
@@ -250,6 +252,10 @@ def start_locked(data, receipt, version, lockfd, lock_identity):
     deps.check_os(os.environ.get('DENWAMATE_REQUIRE_WSL2') == '1')
     private, runtime, python = (Path(receipt[key]) for key in ('private', 'runtime', 'python'))
     deps.no_symlink(private)
+    require(private.is_dir() and private.stat().st_uid == os.getuid() and not private.stat().st_mode & 0o077,
+            'Recorded private data directory is missing or unsafe; left unchanged')
+    require(deps.check_compiler(private) == receipt.get('compiler'),
+            'The selected C compiler changed since installation; left unchanged')
     require(deps.runtime_ok(runtime), 'Installed runtime is no longer compatible; left unchanged')
     env = {**os.environ, 'DENWAMATE_PRIVATE': str(private), 'DENWAMATE_RUNTIME': str(runtime),
            'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1', 'PYTHONDONTWRITEBYTECODE': '1'}

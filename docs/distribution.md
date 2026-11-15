@@ -12,7 +12,7 @@ Actionsの各jobは10分以内、artifactの保持は3日で、Releaseは作成�
 
 ## 対象と未検証
 
-対象は**Ubuntu 26.04 amd64**とWindowsの**WSL2 Ubuntu 26.04 amd64**。Windowsネイティブ実行形式ではない。梱包runnerのUbuntu 24.04はアプリの対応版ではない。ランタイムは同梱せず、ネットワークで固定版を取得する。`python3`、`dpkg`/`dpkg-deb`、`apt-get`、`gcc`、必要なOS共有ライブラリと接続可能なUbuntu package repositoryが必要。OS packageの導入やsudoは行わず、不足時は理由を出して停止する。
+対象は**Ubuntu 26.04 amd64**とWindowsの**WSL2 Ubuntu 26.04 amd64**。Windowsネイティブ実行形式ではない。梱包runnerのUbuntu 24.04はアプリの対応版ではない。ランタイムは同梱せず、ネットワークで固定版を取得する。`python3`、`dpkg`/`dpkg-deb`、`apt-get`、利用可能なCコンパイラとリンカ（`cc`）、必要なOS共有ライブラリと接続可能なUbuntu package repositoryが必要。OS packageの導入やsudoは行わず、不足や既存コンパイラの故障時は理由を出して停止する。
 
 検査は同一版・包含/除外と、実際の両形式からの隔離環境での導入・非課金起動・削除・保全を扱う。Windows runnerの梱包やWSL入口の検査は、実Windows/WSL2での導入・起動の代わりではない。実Windows/WSL2、本人のUbuntu実機での新パッケージ確認、ブラウザ聴取、HGW、Bluetooth、実API、実通話、実費、製品としての安全性はそれぞれ別に確認が必要。梱包・CI成功を実機成功や製品完成へ読み替えない。
 
@@ -59,7 +59,7 @@ sh uninstall.sh
 
 実際の名前を`wsl --list --verbose`で確認して指定する。導入後は展開物を消してもWSL内の`~/.local/share/DenwaMate/versions/<コミットSHA>/start.sh`と`uninstall.sh`を使用できる。配布物の入口も同じ版だけを対象にする。WSL内のパスまたは`DENWAMATE_INSTALL_ROOT`の絶対パスに空白があっても引用して使う。
 
-既定の導入先は`~/.local/share/DenwaMate/versions/<コミットSHA>`、私有データは従来どおり`$HOME/_temp/DenwaMate`。`DENWAMATE_INSTALL_ROOT`と`DENWAMATE_PRIVATE`は別々の絶対パスに変更できる。導入時の私有領域・runtime・Pythonを記録し、起動時に別の環境変数で勝手に切り替えない。`DENWAMATE_PORT=8767`等は起動ごとに指定できる。既存サービスを停止せず、port競合時は別portを使う。
+既定の導入先は`~/.local/share/DenwaMate/versions/<コミットSHA>`、私有データは従来どおり`$HOME/_temp/DenwaMate`。`DENWAMATE_INSTALL_ROOT`と`DENWAMATE_PRIVATE`は別々の絶対パスに変更できる。導入時の私有領域・runtime・Python・コンパイラを記録し、起動時に別の環境変数で勝手に切り替えない。`DENWAMATE_PORT=8767`等は起動ごとに指定できる。既存サービスを停止せず、port競合時は別portを使う。
 
 固定版Ubuntu debのSHA-256を検査し、私有`.sortie-env/runtime`に展開する。必要な共有ライブラリのうち対応する固定版を用意したものは、システムに欠落している場合だけ私有runtimeに追加する。既存の互換runtimeは再利用し、不完全・非互換ならそのまま停止する。Pythonの既存専用環境またはシステムの`websockets==15.0.1`を再利用する。システムに本当に未導入かつ専用環境がない場合のみ、固定URL・SHA-256のpure Python wheelをライセンス表示と共に私有`.sortie-env`に配置する。既存の別版や壊れた版は未導入と見なさず変更しない。取得物は各提供元のライセンス条件を確認する必要がある。セットアップは有料APIや電話を開始しない。
 
