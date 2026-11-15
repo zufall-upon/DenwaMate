@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Non-billing checks for distribution gates, Git input and archive layout."""
 import ast
+import email.message
 import hashlib
 import io
 import json
@@ -18,6 +19,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import urllib.request
+import urllib.response
 import zipfile
 
 sys.dont_write_bytecode = True
@@ -38,6 +40,15 @@ def digest(data):
 
 def blob_id(data):
     return hashlib.sha1(b'blob ' + str(len(data)).encode() + b'\0' + data).hexdigest().encode()
+
+
+def http_response(url, status, data=b'', location=None):
+    headers = email.message.Message()
+    if location:
+        headers['Location'] = location
+    response = urllib.response.addinfourl(io.BytesIO(data), headers, url, status)
+    response.msg = 'OK'
+    return response
 
 
 class DistributionTests(unittest.TestCase):
@@ -702,7 +713,7 @@ class DistributionTests(unittest.TestCase):
         self.assertFalse((isolated / '.sortie-env/runtime').exists())
         self.assertEqual((runtime / 'sentinel').read_text(), 'preserve')
         with patch.object(installer_deps.subprocess, 'run', side_effect=select) as commands, \
-                patch.object(installer_deps.urllib.request, 'urlopen', return_value=io.BytesIO(b'altered package')):
+                patch.object(installer_deps, 'download_https', return_value=b'altered package'):
             with self.assertRaisesRegex(RuntimeError, 'package hash mismatch'):
                 installer_deps.prepare_runtime(isolated)
         self.assertEqual([call.args[0] for call in commands.call_args_list], [['ldconfig', '-p']])
@@ -722,6 +733,199 @@ class DistributionTests(unittest.TestCase):
                 installer_deps.runtime_ok(broken)
         self.assertEqual(probe.call_args.args[0][0], 'ldd')
         self.assertEqual((broken / 'usr/sbin/asterisk').read_text(), 'fixture')
+
+    def test_pinned_deb_and_wheel_follow_https_redirects_and_refuse_downgrades(self):
+        import installer_deps
+        package = installer_deps.APT_PACKAGES[0]
+        deb_url = 'https://archive.ubuntu.com/ubuntu/' + installer_deps.PACKAGE_PATHS[package]
+        deb = b'synthetic deb contents'
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, 'w') as archive:
+            archive.writestr('websockets/__init__.py', 'synthetic wheel')
+        wheel = buffer.getvalue()
+
+        for kind, initial, content in (('deb', deb_url, deb), ('wheel', installer_deps.WHEEL_URL, wheel)):
+            with self.subTest(kind=kind, destination='https'):
+                visited = []
+                destination = 'https://redirect.invalid/' + kind
+                def https_open(handler, request):
+                    visited.append(request.full_url)
+                    if request.full_url == initial:
+                        return http_response(request.full_url, 302, location=destination)
+                    self.assertEqual(request.full_url, destination)
+                    return http_response(request.full_url, 200, content)
+                directory = self.root / ('success-' + kind)
+                directory.mkdir(mode=0o700)
+                with patch.object(urllib.request, 'getproxies', return_value={}), \
+                        patch.object(urllib.request.HTTPSHandler, 'https_open', new=https_open), \
+                        patch.object(urllib.request.HTTPHandler, 'http_open', side_effect=AssertionError('HTTP contacted')):
+                    if kind == 'deb':
+                        installer_deps.download_debs(directory, [(package, digest(content))])
+                        self.assertEqual((directory / installer_deps.PACKAGE_PATHS[package].rsplit('/', 1)[1]).read_bytes(), content)
+                    else:
+                        with patch.object(installer_deps, 'WHEEL_SHA256', digest(content)), \
+                                patch.object(installer_deps, 'python_status', side_effect=[(10, ''), (0, '')]):
+                            _, target = installer_deps.prepare_python(directory)
+                        self.assertEqual((target / 'websockets/__init__.py').read_text(), 'synthetic wheel')
+                        self.assertEqual(list((directory / '.sortie-env').glob('*stage-*')), [])
+                self.assertEqual(visited, [initial, destination])
+
+            for scheme in ('http', 'ftp'):
+                with self.subTest(kind=kind, destination=scheme):
+                    visited = []
+                    def redirect(handler, request):
+                        visited.append(request.full_url)
+                        if scheme == 'http' and request.full_url == initial:
+                            return http_response(request.full_url, 302, location='https://redirect.invalid/next')
+                        return http_response(request.full_url, 302, location=scheme + '://insecure.invalid/asset')
+                    directory = self.root / ('refused-' + kind + '-' + scheme)
+                    directory.mkdir(mode=0o700)
+                    with patch.object(urllib.request, 'getproxies', return_value={}), \
+                            patch.object(urllib.request.HTTPSHandler, 'https_open', new=redirect), \
+                            patch.object(urllib.request.HTTPHandler, 'http_open', side_effect=AssertionError('HTTP contacted')), \
+                            patch.object(urllib.request.FTPHandler, 'ftp_open', side_effect=AssertionError('FTP contacted')):
+                        with self.assertRaisesRegex(RuntimeError, 'Non-HTTPS dependency redirect refused'):
+                            if kind == 'deb':
+                                installer_deps.download_debs(directory, [(package, digest(content))])
+                            else:
+                                with patch.object(installer_deps, 'python_status', return_value=(10, '')):
+                                    installer_deps.prepare_python(directory)
+                    self.assertEqual(visited, [initial, 'https://redirect.invalid/next'] if scheme == 'http' else [initial])
+                    if kind == 'deb':
+                        self.assertEqual(list(directory.iterdir()), [])
+                    else:
+                        self.assertEqual(list((directory / '.sortie-env').iterdir()), [])
+
+        with self.assertRaisesRegex(RuntimeError, 'Non-HTTPS dependency URL refused'):
+            installer_deps.download_https('http://insecure.invalid/asset', 100, 'fixture')
+
+    def test_dependency_size_limits_are_enforced_before_storage_or_extraction(self):
+        import installer_deps
+        package = installer_deps.APT_PACKAGES[0]
+        for kind, limit in (('deb', 16_000_000), ('wheel', 4_000_000)):
+            with self.subTest(kind=kind):
+                reads = []
+                class TrackedBytes(io.BytesIO):
+                    def read(self, size=-1):
+                        reads.append(size)
+                        return super().read(size)
+                def https_open(handler, request):
+                    response = urllib.response.addinfourl(TrackedBytes(b'x' * (limit + 2)),
+                                                          email.message.Message(), request.full_url, 200)
+                    response.msg = 'OK'
+                    return response
+                directory = self.root / ('oversized-' + kind)
+                directory.mkdir(mode=0o700)
+                with patch.object(urllib.request, 'getproxies', return_value={}), \
+                        patch.object(urllib.request.HTTPSHandler, 'https_open', new=https_open):
+                    with self.assertRaisesRegex(RuntimeError, 'oversized download'):
+                        if kind == 'deb':
+                            installer_deps.download_debs(directory, [(package, '0' * 64)])
+                        else:
+                            with patch.object(installer_deps, 'python_status', return_value=(10, '')), \
+                                    patch.object(installer_deps.zipfile, 'ZipFile', side_effect=AssertionError('extracted')):
+                                installer_deps.prepare_python(directory)
+                self.assertEqual(reads, [limit + 1])
+                remaining = directory / '.sortie-env' if kind == 'wheel' else directory
+                self.assertEqual(list(remaining.iterdir()), [])
+
+    def test_dependency_opener_uses_current_proxy_settings_per_call(self):
+        import installer_deps
+        proxy_hosts = []
+        def https_open(handler, request):
+            proxy_hosts.append(request.host)
+            return http_response(request.full_url, 200, b'fixture')
+        previous_opener = urllib.request._opener
+        with patch.object(urllib.request, 'getproxies', side_effect=[
+                {'https': 'http://first.invalid:8080'}, {'https': 'http://second.invalid:8080'}]) as proxies, \
+                patch.object(urllib.request, 'proxy_bypass', return_value=False), \
+                patch.object(urllib.request.HTTPSHandler, 'https_open', new=https_open):
+            self.assertEqual(installer_deps.download_https('https://example.invalid/a', 7, 'fixture'), b'fixture')
+            self.assertEqual(installer_deps.download_https('https://example.invalid/b', 7, 'fixture'), b'fixture')
+        self.assertEqual(proxies.call_count, 2)
+        self.assertEqual(proxy_hosts, ['first.invalid:8080', 'second.invalid:8080'])
+        self.assertIs(urllib.request._opener, previous_opener)
+
+    def test_public_install_reports_dependency_failures_and_preserves_data(self):
+        revision = 'f' * 40
+        contents = self.working_contents(revision)
+        packages = {}
+        for target in ('ubuntu', 'windows'):
+            archive_path = self.root / ('failures-' + target)
+            distribution.write_bundle(archive_path, target, revision, contents)
+            destination = self.root / ('extracted-' + target)
+            if target == 'ubuntu':
+                with tarfile.open(archive_path) as archive:
+                    archive.extractall(destination, filter='data')
+            else:
+                with zipfile.ZipFile(archive_path) as archive:
+                    archive.extractall(destination)
+            packages[target] = destination / 'DenwaMate'
+
+        hook = self.root / 'transport hook'
+        hook.mkdir()
+        (hook / 'sitecustomize.py').write_text('''\
+import email.message, http.client, io, os, sys, urllib.request, urllib.response
+sys.path.insert(0, os.environ['FAKE_TOOLS'])
+import installer_deps
+installer_deps.python_status = lambda *args: (10 if os.environ['FAKE_STAGE'] == 'wheel' else 0, '')
+urllib.request.getproxies = lambda: {}
+class BrokenRead(io.BytesIO):
+    def read(self, size=-1):
+        raise http.client.IncompleteRead(b'partial', 12)
+def fake_https(handler, request):
+    kind = os.environ['FAKE_ERROR']
+    if kind == 'timeout':
+        raise TimeoutError('synthetic timeout')
+    status = 404 if kind == '404' else 200
+    body = BrokenRead() if kind == 'incomplete' else io.BytesIO(b'synthetic incorrect bytes')
+    result = urllib.response.addinfourl(body, email.message.Message(), request.full_url, status)
+    result.msg = 'Not Found' if status == 404 else 'OK'
+    return result
+urllib.request.HTTPSHandler.https_open = fake_https
+''')
+        cases = (('ubuntu', 'wheel', '404', 'HTTP 404'),
+                 ('windows', 'deb', 'timeout', 'synthetic timeout'),
+                 ('ubuntu', 'wheel', 'hash', 'hash mismatch'),
+                 ('windows', 'deb', 'hash', 'hash mismatch'),
+                 ('ubuntu', 'deb', 'incomplete', 'IncompleteRead'))
+        for target, stage, kind, diagnostic in cases:
+            with self.subTest(target=target, stage=stage, error=kind):
+                home = self.root / ('failure-' + target + '-' + stage + '-' + kind)
+                home.mkdir(mode=0o700)
+                private = home / 'private'
+                private.mkdir(mode=0o700)
+                for name in ('budget-private/baseline.json', 'budget-private/ledger.json',
+                             'recordings/recording.wav', 'history/history.json', 'settings/.env',
+                             '.sortie-env/existing/keep'):
+                    path = private / name
+                    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    path.write_text('preserve')
+                root = home / 'installed versions'
+                other = root / 'versions' / ('b' * 40)
+                other.mkdir(mode=0o700, parents=True)
+                (other / 'keep').write_text('other version')
+                package = packages[target]
+                env = {**os.environ, 'HOME': str(home), 'DENWAMATE_PRIVATE': str(private),
+                       'DENWAMATE_INSTALL_ROOT': str(root), 'PYTHONPATH': str(hook),
+                       'PYTHONDONTWRITEBYTECODE': '1', 'FAKE_TOOLS': str(package / 'tools'),
+                       'FAKE_STAGE': stage, 'FAKE_ERROR': kind}
+                env.pop('DENWAMATE_RUNTIME', None)
+                result = subprocess.run(['sh', str(package / 'install.sh')], env=env,
+                                        capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('DenwaMate:', result.stderr)
+                self.assertIn(diagnostic, result.stderr)
+                self.assertIn('retry', result.stderr.lower())
+                self.assertIn('Existing data and dependencies were not replaced', result.stderr)
+                self.assertNotIn('Traceback', result.stderr)
+                self.assertFalse((root / 'versions' / revision).exists())
+                self.assertEqual((other / 'keep').read_text(), 'other version')
+                self.assertEqual([path.name for path in (private / '.sortie-env').iterdir()], ['existing'])
+                for name in ('budget-private/baseline.json', 'budget-private/ledger.json',
+                             'recordings/recording.wav', 'history/history.json', 'settings/.env',
+                             '.sortie-env/existing/keep'):
+                    self.assertEqual((private / name).read_text(), 'preserve')
 
     def test_missing_transitive_library_is_downloaded_into_private_runtime(self):
         revision = 'e' * 40

@@ -2,12 +2,15 @@
 """Bounded, private dependency preparation for Ubuntu 26.04 amd64."""
 import ctypes
 import hashlib
+import http.client
 import os
 from pathlib import Path
 import platform
 import shutil
 import subprocess
 import tempfile
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -62,6 +65,30 @@ WHEEL_SHA256 = 'f7a866fbc1e97b5c617ee4116daaa09b722101d4a3c170c787450ba409f9736f
 
 def fail(message):
     raise RuntimeError(message)
+
+
+class HTTPSOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme.lower() != 'https':
+            raise urllib.error.URLError('Non-HTTPS dependency redirect refused')
+        return super().redirect_request(request, fp, code, msg, headers, newurl)
+
+
+def download_https(url, limit, description):
+    hint = (' Retry installation after checking the network and dependency availability; '
+            'if it persists, contact the maintainer. Existing data and dependencies were not replaced.')
+    if urllib.parse.urlsplit(url).scheme.lower() != 'https':
+        fail('Non-HTTPS dependency URL refused.' + hint)
+    try:
+        # A new opener applies the current proxy and TLS defaults on each call,
+        # without modifying the process-wide urllib opener.
+        opener = urllib.request.build_opener(HTTPSOnlyRedirectHandler())
+        with opener.open(url, timeout=45) as response:
+            return response.read(limit + 1)
+    except urllib.error.HTTPError as error:
+        fail('Could not download ' + description + ': HTTP ' + str(error.code) + '.' + hint)
+    except (OSError, http.client.HTTPException) as error:
+        fail('Could not download ' + description + ': ' + str(error) + '.' + hint)
 
 
 def no_symlink(path):
@@ -130,10 +157,10 @@ def runtime_ok(runtime):
 def download_debs(directory, packages):
     for package, expected in packages:
         path = PACKAGE_PATHS[package]
-        with urllib.request.urlopen('https://archive.ubuntu.com/ubuntu/' + path, timeout=45) as response:
-            content = response.read(16_000_001)
+        content = download_https('https://archive.ubuntu.com/ubuntu/' + path, 16_000_000, package)
         if len(content) > 16_000_000 or hashlib.sha256(content).hexdigest() != expected:
-            fail('Downloaded package hash mismatch or oversized download: ' + package)
+            fail('Downloaded package hash mismatch or oversized download: ' + package +
+                 '. Do not use it; retry or contact the maintainer. Existing data and dependencies were not replaced.')
         with (directory / path.rsplit('/', 1)[1]).open('xb') as output:
             output.write(content)
 
@@ -215,10 +242,10 @@ def prepare_python(private):
         return python, target
     with tempfile.TemporaryDirectory(prefix='python-stage-', dir=base) as temporary:
         stage = Path(temporary)
-        with urllib.request.urlopen(WHEEL_URL, timeout=45) as response:
-            wheel = response.read(4_000_001)
+        wheel = download_https(WHEEL_URL, 4_000_000, 'websockets wheel')
         if len(wheel) > 4_000_000 or hashlib.sha256(wheel).hexdigest() != WHEEL_SHA256:
-            fail('Downloaded websockets wheel hash mismatch or oversized download')
+            fail('Downloaded websockets wheel hash mismatch or oversized download. '
+                 'Do not use it; retry or contact the maintainer. Existing data and dependencies were not replaced.')
         import io
         payload = stage / 'websockets-15.0.1'
         payload.mkdir(mode=0o700)
