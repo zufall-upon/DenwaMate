@@ -895,6 +895,7 @@ urllib.request.HTTPSHandler.https_open = fake_https
                 home.mkdir(mode=0o700)
                 private = home / 'private'
                 private.mkdir(mode=0o700)
+                (private / '.sortie-env').mkdir(mode=0o700)
                 for name in ('budget-private/baseline.json', 'budget-private/ledger.json',
                              'recordings/recording.wav', 'history/history.json', 'settings/.env',
                              '.sortie-env/existing/keep'):
@@ -921,6 +922,7 @@ urllib.request.HTTPSHandler.https_open = fake_https
                 self.assertNotIn('Traceback', result.stderr)
                 self.assertFalse((root / 'versions' / revision).exists())
                 self.assertEqual((other / 'keep').read_text(), 'other version')
+                self.assertEqual((private / '.sortie-env').stat().st_mode & 0o777, 0o700)
                 self.assertEqual([path.name for path in (private / '.sortie-env').iterdir()], ['existing'])
                 for name in ('budget-private/baseline.json', 'budget-private/ledger.json',
                              'recordings/recording.wav', 'history/history.json', 'settings/.env',
