@@ -10,6 +10,7 @@ import re
 import secrets
 import stat
 import threading
+import time
 
 import live_trial
 import api_budget
@@ -107,10 +108,17 @@ class TrialSetup:
             # correcting the settings alone cannot resolve that independent stop.
             if self.prepared and self.prepared[2] is None and budget['allowed']:
                 args = self.prepared[0]
+                short = getattr(args, 'incoming_technical_short', False)
+                timing = ((api_budget.TECHNICAL_SECONDS, api_budget.TECHNICAL_USAGE_SECONDS) if short else
+                          (api_budget.CONVERSATION_SECONDS, api_budget.CONVERSATION_USAGE_SECONDS))
                 if (args.model, args.voice, args.backend_model, args.max_elapsed, args.max_usage_seconds) != (
-                        'gpt-live-1', 'harema', 'gpt-6-luna', api_budget.CONVERSATION_SECONDS, api_budget.CONVERSATION_USAGE_SECONDS):
+                        'gpt-live-1', 'harema', 'gpt-6-luna', *timing):
                     budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 conditions = budget.get('plan_conditions')
+                if short and not conditions:
+                    budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
+                if conditions and (conditions['elapsed'], conditions['usage'], 'timing_mode' in conditions) != (args.max_elapsed, args.max_usage_seconds, short):
+                    budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 if getattr(args, 'incoming_private_proxy', False) and not conditions:
                     budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 if conditions and bool(set(conditions) & set(api_budget.PRIVATE_RESPONSE_CONDITIONS)) != getattr(args, 'incoming_private_proxy', False):
@@ -268,7 +276,7 @@ class TrialSetup:
         expected = {"key", "model", "voice", "backend", "backend_model", "elapsed", "usage",
                     "live_consent", "backend_consent", "spec_reviewed"}
         if (not isinstance(data, dict) or not expected <= set(data) or
-                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy"}):
+                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy", "technical_short"}):
             raise ValueError("invalid settings")
         # The new permission field is not a formerly accepted legacy setting.
         if "external_audio_consent" in data and data.get("source") != "external-pcm":
@@ -328,6 +336,11 @@ class TrialSetup:
         private_proxy = data.pop('private_proxy', False)
         if type(private_proxy) is not bool or (private_proxy and (backend != 'responses' or backend_model != 'gpt-6-luna')):
             raise ValueError('invalid private Responses selection')
+        technical_short = data.pop('technical_short', False)
+        if (type(technical_short) is not bool or (technical_short and
+                (not private_proxy or not browser_audio or source != 'external-pcm' or managed_audio or
+                 (data['elapsed'], data['usage']) != (api_budget.TECHNICAL_SECONDS, api_budget.TECHNICAL_USAGE_SECONDS)))):
+            raise ValueError('invalid short technical trial')
         if backend not in ("client", "responses") or not isinstance(backend_model, str):
             raise ValueError("invalid backend")
         if backend == "responses":
@@ -370,6 +383,7 @@ class TrialSetup:
         args.incoming_fixed_test_greeting = fixed_test_greeting
         args.incoming_reception_audit = reception_audit
         args.incoming_private_proxy = private_proxy
+        args.incoming_technical_short = technical_short
         live_trial.validate(args)
         with self.lock:
             if self.phase != "idle":
@@ -379,6 +393,7 @@ class TrialSetup:
             self.phase = "prepared"
 
     def start(self, owner, *, nonbilling=False):
+        requested_at = time.monotonic()
         with self.lock:
             if self.phase != "prepared" or self.owner != owner:
                 raise ValueError("no owned preparation")
@@ -416,15 +431,19 @@ class TrialSetup:
                                                                  incoming_profile=args.incoming_profile,
                                                                   incoming_sip_profile=getattr(args, 'incoming_sip_profile_binding', args.incoming_sip_profile),
                                                                   allow_backend_charges=args.allow_backend_charges,
-                                                                  browser_audio=getattr(args, 'incoming_browser_audio', False),
-                                                                  private_proxy=args.incoming_private_proxy,
-                                                                  capture_policy=True)
+                                                                   browser_audio=getattr(args, 'incoming_browser_audio', False),
+                                                                   private_proxy=args.incoming_private_proxy,
+                                                                   technical_short=args.incoming_technical_short,
+                                                                   capture_policy=True)
                     except (OSError, ValueError, UnicodeError, TypeError):
                         raise ValueError("paid trial budget is unresolved") from None
                 self.prepared, self.owner = None, None
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.stop_event = threading.Event()
+                if args.incoming_technical_short:
+                    # Includes lock/admission/thread scheduling, not just connection.
+                    args.incoming_started_at = requested_at
                 self.private_budget = (api_budget.PrivateResponsesBudget(self.budget_ledger, budget_run_id, self.stop_event)
                                        if budget_run_id is not None and args.incoming_private_proxy else None)
                 self.phase = "starting"
@@ -467,6 +486,10 @@ class TrialSetup:
         def observe(stage, console):
             nonlocal adapter_started, response_stop_requested, response_observation_failed, reception_audit, reception_diagnostics, managed_audio_failed
             with self.lock:
+                # A timed-out short runner may still be unwinding in its owned
+                # reaper. Its late callbacks cannot revive public trial state.
+                if self.phase == 'finished':
+                    return
                 self.current = console
                 stopping = self.stop_event.is_set()
                 if stage in {"stopping", "finished"}:
@@ -564,10 +587,11 @@ class TrialSetup:
         finally:
             if private_budget is not None:
                 self.stop_event.set()
-                try:
-                    private_budget.seal()
-                except Exception:
-                    pass  # finish atomically seals too; failures retain the pending intent.
+                if result is None or result.get('cleanup_running') is not True:
+                    try:
+                        private_budget.seal()
+                    except Exception:
+                        pass  # finish atomically seals too; failures retain the pending intent.
             key_input.clear()
             if hasattr(args, 'incoming_sip_profile_binding'):
                 args.incoming_sip_profile = None
@@ -589,16 +613,32 @@ class TrialSetup:
             visible["reception_diagnostics"] = reception_diagnostics
         if budget_run_id is not None:
             try:
-                self.budget_ledger.finish(budget_run_id, result)
-                visible["budget_recorded"] = True
+                if result is not None and result.get('cleanup_running') is True:
+                    # The owned reaper may still be unwinding: do not release
+                    # the durable intent or claim that its usage is final.
+                    visible["budget_recorded"] = False
+                else:
+                    self.budget_ledger.finish(budget_run_id, result)
+                    visible["budget_recorded"] = True
             except (OSError, ValueError, UnicodeError, TypeError):
                 # The durable pending marker must remain unresolved on failure.
                 visible["budget_recorded"] = False
+        if getattr(args, 'incoming_technical_short', False) is True:
+            # Include local journal sealing and ledger persistence in the
+            # public receipt; a slow filesystem cannot be hidden by the
+            # runner's earlier timestamp or presented as on-time recovery.
+            started = getattr(args, 'incoming_started_at', None)
+            if type(started) in (int, float) and math.isfinite(started):
+                total = max(0, time.monotonic() - started)
+                visible['elapsed_seconds'] = round(total, 3)
+                visible['elapsed_limit_exceeded'] = (visible.get('elapsed_limit_exceeded') is True or
+                                                     total > api_budget.TECHNICAL_SECONDS)
         with self.lock:
             # The closed console can retain the adapter and WebSocket handshake
             # headers. Keep only its detached public status, never the engine.
             try:
-                self.current = FrozenConsole(self.current.status()) if self.current is not None else None
+                self.current = (FrozenConsole(self.current.status()) if self.current is not None and
+                                not (result and result.get('cleanup_running') is True) else None)
             except Exception:
                 self.current = None
             self.result = visible

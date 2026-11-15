@@ -87,6 +87,29 @@ def check_browser_caller(driver, server, console, port):
       }
       return true;
     """)
+    # The actual form captures the opt-in timing mode independently of later
+    # edits; simply changing numeric fields cannot authorize this route.
+    driver.js("""
+      const short=document.querySelector('#api-technical-short'); short.checked=true; short.dispatchEvent(new Event('change'));
+      return true;
+    """)
+    lab.check(driver.js("return [document.querySelector('#api-elapsed').value,document.querySelector('#api-usage').value]") == ['120', '120'],
+              'short mode did not select the separate 120-second settings')
+    lab.check(driver.js("return document.querySelector('#api-check').disabled"), 'short mode omitted private permission')
+    driver.js("const e=document.querySelector('#api-private-proxy');e.checked=true;e.dispatchEvent(new Event('input'));return true")
+    lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 5, 'short setup unavailable')
+    driver.click('#api-check')
+    lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'prepared', 5, 'short setup not captured')
+    lab.check(server.setup.prepared[0].incoming_technical_short and not server.setup.prepared[0].incoming_conversation_timed,
+              'short timing was not captured')
+    driver.click('#api-cancel')
+    lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'idle', 5, 'short setup did not cancel')
+    driver.js("""
+      const short=document.querySelector('#api-technical-short'); short.checked=false; short.dispatchEvent(new Event('change'));
+      const proxy=document.querySelector('#api-private-proxy'); proxy.checked=false; proxy.dispatchEvent(new Event('input'));
+      document.querySelector('#api-key').value='synthetic-key';
+      return true;
+    """)
     lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 5, 'browser setup unavailable')
     driver.click('#api-check')
     lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'prepared', 5, 'browser setup not captured')

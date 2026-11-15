@@ -216,9 +216,23 @@ class ReflectedRelay:
         self.lock = threading.RLock()
         self.collector = ReflectedCandidates()
         self.recovery = None
+        self.observed_audio_bytes = 0
+        self.dispatch_revision = None
+        self.dispatch_audio_baseline = 0
         self.stopped = threading.Event()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
+
+    def mark_dispatch(self, revision):
+        """Remember a local observation boundary, not provider provenance."""
+        with self.lock:
+            self.dispatch_revision = revision
+            self.dispatch_audio_baseline = self.observed_audio_bytes
+
+    def audio_observed_after_dispatch(self, revision):
+        with self.lock:
+            return (self.dispatch_revision == revision and
+                    self.observed_audio_bytes > self.dispatch_audio_baseline)
 
     def begin(self, revision, intent, context, control, review):
         # Caller serializes this with the Rust dispatch and gate. Resetting the
@@ -386,6 +400,8 @@ class ReflectedRelay:
                             try:
                                 if kind == 'session.output_audio.delta':
                                     pcm = self.collector.audio(event, now)
+                                    if pcm and any(pcm):
+                                        self.observed_audio_bytes += len(pcm)
                                     if pcm and self.recovery is None:
                                         self.forward(pcm)
                                 else:

@@ -311,7 +311,7 @@ function render(s) {
   const proxyMessage = proxy?.state === "reviewing" && proxy.media_sent
     ? "審査した音声の一部を媒体へ送出し、続く区間を審査中です。相手の聴取や了承は未確認です。"
     : (proxyStates[proxy?.state] || proxyStates.unavailable);
-  $("private-proxy-status").textContent = proxyMessage + (proxy?.uncertain ? (proxy.recovery_capable ? " 以前の音声の送出状況は不明で、既送出分は取り消せません。" : " 過去の送信の完了が不明なため、このAI区間では自動再開できません。") : "");
+  $("private-proxy-status").textContent = proxyMessage + (proxy?.recovery_capable ? " 同じsessionへの反射接続を観測。" : "") + (proxy?.reflected_audio_after_dispatch ? " この指示の発話要求後に反射PCMを観測（内容や生成元の証明ではありません）。" : "") + (proxy?.uncertain ? (proxy.recovery_capable ? " 以前の音声の送出状況は不明で、既送出分は取り消せません。" : " 過去の送信の完了が不明なため、このAI区間では自動再開できません。") : "");
   const external = !!s.external_caller;
   $("listen-box").hidden = !s.local_caller || external;
   $("listen").disabled = !s.local_caller || external || s.binding?.owner !== "ai" || !["greeting", "mock-ai"].includes(s.state);
@@ -731,7 +731,7 @@ const budgetReasons = {unreconciled: "公式額と過去分の包含を確認し
   observed_conflict: "転記額または計画が既知の利用観測より小さく、照合できません。公式範囲と想定を見直してください。",
   plan_unconfirmed: "開発側の計画未確認です。公式額の不足とは別の問題です。開発側に計画と適用料金の確認を依頼してください。",
   stale: "照合から24時間を超えました。公式額を再確認してください。",
-  settings_mismatch: "計画と今回の設定が一致していません。「取消・試験停止」で戻り、gpt-live-1 / harema・gpt-6-luna・会話300秒・usage420秒を確認してください。Dots用の計画では「Dotsと会話して試す」で音声接続・手動確認を済ませ、「4. 実AIの設定へ」から設定してください。料金の再照合では設定の不一致は解消しません。",
+  settings_mismatch: "計画と今回の設定が一致していません。「取消・試験停止」で戻り、モデル・音声・経路・試験条件を確認してください。通常は会話300秒・usage420秒、短い技術試験は開始から120秒・usage120秒です。Dots用の計画では音声接続と手動確認も必要です。料金の再照合では設定の不一致は解消しません。",
   insufficient: "引当・次回見込み・余裕を含めると30米ドルを超えます。有料開始を停止します。",
   within_plan: "本人が転記した金額と想定上は計画内です。請求上限を保証しません。"};
 function dotsRender() {
@@ -758,7 +758,7 @@ function dotsRender() {
     "対象を識別できない場合は停止し、準備を解除してください。音声が届くことや聴取できたことは別の確認です。";
 }
 const sipInputs = ["sip-registrar", "sip-registrar-port", "sip-user", "sip-password", "sip-client-host", "sip-bind", "sip-media", "sip-identify", "sip-expiration", "sip-client-user", "sip-client-port", "sip-port", "sip-rtp-port", "sip-consent"];
-const setupInputs = ["api-key", "api-model", "api-voice", "api-backend", "api-backend-model", "api-elapsed", "api-usage", "api-spec", "api-live-consent", "api-backend-consent", "api-private-proxy", "api-source", "api-external-consent", ...sipInputs];
+const setupInputs = ["api-key", "api-model", "api-voice", "api-backend", "api-backend-model", "api-elapsed", "api-usage", "api-spec", "api-live-consent", "api-backend-consent", "api-private-proxy", "api-technical-short", "api-source", "api-external-consent", ...sipInputs];
 function missingSetup() {
   const missing = [];
   if (!$("api-key").value.trim() && !($("api-use-saved").checked && setupKeyState === "saved")) missing.push("利用キー");
@@ -767,6 +767,7 @@ function missingSetup() {
   if (!$("api-backend").value) missing.push("受付backendの選択");
   if ($("api-backend").value === "responses" && !$("api-backend-model").value.trim()) missing.push("Responsesモデル");
   if ($("api-private-proxy").checked && ($("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna")) missing.push("私的指示用のgpt-6-luna");
+  if ($("api-technical-short").checked && ($("api-source").value !== "browser-pcm" || !$("api-private-proxy").checked || Number($("api-elapsed").value) !== 120 || Number($("api-usage").value) !== 120)) missing.push("短い試験のブラウザ発信者・私的指示・120秒設定");
   for (const id of ["api-elapsed", "api-usage"]) {
     const value = Number($(id).value);
     if (!Number.isFinite(value) || value <= 0 || value > 420) missing.push(id === "api-elapsed" ? "停止までの経過時間（420秒以内）" : "usage停止時間（420秒以内）");
@@ -855,6 +856,8 @@ function setupRender(status, ok = true) {
   if (status.result) {
     const r = status.result;
     output += ` 理由: ${r.reason || "未確認"} / session: ${r.finalization || "未確認"} / 対象channel終話: ${r.channel_end_confirmed ? "確認" : "未確認"} / PBX回収: ${r.owned_pbx_stopped ? "確認" : "未確認"}`;
+    output += ` / 接続試行: ${Number.isFinite(r.connection_attempts) ? r.connection_attempts : "未確認"} / 経過: ${Number.isFinite(r.elapsed_seconds) ? `${r.elapsed_seconds}秒` : "未確認"} / usage: ${Number.isFinite(r.usage_seconds) ? `${r.usage_seconds}秒` : "未確認"} / 費用記録: ${r.budget_recorded === true ? "保存" : r.budget_recorded === false ? "未確認" : "対象外"}`;
+    if (r.elapsed_limit_exceeded === true) output += " / 時間内の回収は未確認";
     if (r.startup_diagnostic && typeof r.startup_diagnostic === "object") {
       const d = r.startup_diagnostic;
       const stages = {connect_attempt: "接続試行", ws_established: "WS確立", session_start_sent: "session.start送信", session_started: "session.started受信"};
@@ -887,6 +890,7 @@ function setupSend(action, settings, fields = {}) {
 $("api-mode").onchange = () => { $("api-fields").hidden = $("api-mode").value !== "live"; $("api-key").value = ""; $("sip-password").value = ""; setupRender({phase: setupPhase}); };
 $("api-backend").onchange = () => { if ($("api-backend").value !== "responses") { $("api-backend-model").value = ""; $("api-backend-consent").checked = false; $("api-private-proxy").checked = false; } setupRender({phase: setupPhase}); };
 $("api-source").onchange = () => { if (!["external-pcm", "browser-pcm"].includes($("api-source").value)) $("api-external-consent").checked = false; if ($("api-source").value !== "pjsip") { $("sip-password").value = ""; $("sip-consent").checked = false; } setupRender({phase: setupPhase}); };
+$("api-technical-short").onchange = () => { $("api-elapsed").value = $("api-technical-short").checked ? "120" : "300"; $("api-usage").value = $("api-technical-short").checked ? "120" : "420"; setupRender({phase: setupPhase}); };
 for (const id of [...setupInputs, "api-use-saved"]) $(id).addEventListener("input", () => setupRender({phase: setupPhase}));
 for (const id of budgetInputs) $(id).addEventListener("input", () => { budgetDirty = true; setupRender({phase: setupPhase}); });
 $("api-save-key").onclick = () => {
@@ -915,7 +919,7 @@ $("api-check").onclick = () => {
     backend: $("api-backend").value, backend_model: $("api-backend-model").value.trim(), source: $("api-source").value,
     elapsed: Number($("api-elapsed").value), usage: Number($("api-usage").value),
     spec_reviewed: $("api-spec").checked, live_consent: $("api-live-consent").checked, backend_consent: $("api-backend-consent").checked,
-    private_proxy: $("api-private-proxy").checked, use_saved_key: $("api-use-saved").checked};
+    private_proxy: $("api-private-proxy").checked, technical_short: $("api-technical-short").checked, use_saved_key: $("api-use-saved").checked};
   if (settings.source === "external-pcm") { settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = true; }
   if (settings.source === "browser-pcm") { settings.source = "external-pcm"; settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = false; settings.browser_audio = true; }
   if (settings.source === "pjsip") {

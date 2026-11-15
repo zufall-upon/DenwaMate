@@ -2435,6 +2435,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
         resumed_frames = console.local_caller.received_frames
         lab.wait_for(lambda: console.local_caller.received_frames > resumed_frames, 3,
                      "same-call synthetic output did not resume")
+        if reflection is not None:
+            lab.wait_for(lambda: console.status()['private_proxy']['reflected_audio_after_dispatch'] and
+                         '発話要求後に反射PCMを観測' in driver.text('#private-proxy-status'), 5,
+                         'post-dispatch reflected audio observation missing from public UI')
+            self.assertTrue(console.status()['private_proxy']['recovery_capable'])
         screenshot("private-requested.png")
         if reflection is not None:
             # Keep the primary fixture producing while stopping only the
@@ -7243,6 +7248,123 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.assertGreater(receipt['elapsed_seconds'], 300)
         self.assertGreater(max(polls), 299)
         self.assertTrue(receipt['owned_pbx_stopped'])
+
+    def test_short_private_incoming_deadlines_include_admission_and_gate_startup(self):
+        args = live_trial.parser().parse_args(self.live_arguments())
+        args.max_elapsed, args.max_usage_seconds = 120, 120
+        args.incoming_technical_short, args.incoming_started_at = True, 90.0
+        args.incoming_conversation_timed = False
+        now, timers = [100.0], []
+        adapter = Mock(finalized=True, state='closed', usage_seconds=23,
+                       backend_usage=[], delegation_mode='responses', startup_diagnostic=None)
+        peer, caller = Mock(), Mock()
+        console = SimpleNamespace(cancel=threading.Event(), resources={'ai': peer, 'local_caller': caller})
+        def timer(seconds, callback):
+            item = Mock(); timers.append((seconds, callback, item)); return item
+        def incoming(options, **hooks):
+            self.assertEqual((hooks['media_deadline'], hooks['cleanup_deadline'], hooks['conversation_seconds']),
+                             (190.0, 210.0, None))
+            hooks['observer']('poll', console)
+            hooks['adapter_factory']()
+            now[0] = 190.0
+            timers[0][1]()
+            self.assertTrue(hooks['stop_event'].is_set())
+            self.assertTrue(console.cancel.is_set())
+            peer.gate.assert_called_once()
+            caller.gate_external.assert_called_once()
+            now[0] = 210.0
+            timers[1][1]()
+            adapter.transport.abort.assert_called_once()
+            return {'reason': 'elapsed-limit'}
+        with patch.object(trial, 'run', side_effect=incoming), \
+             patch.object(trial.time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(trial.threading, 'Timer', side_effect=timer):
+            receipt = trial.run_authorized(args, 'synthetic-key', Mock(return_value=adapter), connector_kind='injected-test')
+        self.assertEqual([item[0] for item in timers], [90.0, 110.0])
+        self.assertEqual((receipt['elapsed_seconds'], receipt['elapsed_limit_exceeded'], receipt['connection_attempts']),
+                         (120.0, False, 1))
+        self.assertEqual(receipt['usage_seconds'], 23)
+        self.assertEqual(receipt['finalization'], 'closed')
+
+        # If admission or thread scheduling consumed the media window, the
+        # connector is never called and the durable attempt remains visible.
+        now[0], timers[:] = 191.0, []
+        connector = Mock()
+        def expired(_options, **hooks):
+            self.assertTrue(hooks['stop_event'].is_set())
+            with self.assertRaises(RuntimeError): hooks['adapter_factory']()
+            return {'reason': 'incoming-timeout'}
+        with patch.object(trial, 'run', side_effect=expired), \
+             patch.object(trial.time, 'monotonic', side_effect=lambda: now[0]), \
+             patch.object(trial.threading, 'Timer', side_effect=timer):
+            receipt = trial.run_authorized(args, 'synthetic-key', connector, connector_kind='injected-test')
+        connector.assert_not_called()
+        self.assertEqual((receipt['connection_attempts'], receipt['finalization']), (0, 'not-started'))
+
+    def test_short_private_receiver_loop_stops_at_media_deadline_after_startup(self):
+        now, polls = [100.0], []
+        class Event:
+            def __init__(self): self.value = False
+            def is_set(self): return self.value
+            def set(self): self.value = True
+            def wait(self, seconds): now[0] += seconds
+        class Console:
+            def __init__(self, *args, **_kwargs):
+                self.ready, self.cancel = Event(), Event()
+                self.resources, self.local_caller, self.call = {}, None, None
+                self.conversation_started_at = self.conversation_ended_at = None
+                self.summary, self.state, self.pbx_stopped = None, 'starting', False
+                self.mobile_module_prepared, self.rejected_events = None, 0
+                self.managed_audio_failed, self.media_faults = False, []
+                self.action_lock, self.pending_processes, self.ami = threading.Lock(), [], None
+            def action(self, _command):
+                now[0] = 130.0
+                self.conversation_started_at = now[0]
+                self.call, self.state = {}, 'greeting'
+            def request_finish(self, *_args): self.call = None
+            def close(self): self.pbx_stopped = True
+        class Thread:
+            def __init__(self, target, **_kwargs): self.target = target
+            def start(self): self.target()
+            def is_alive(self): return False
+            def join(self, timeout=None): pass
+        options = SimpleNamespace(accept=True, technology='Local', wait_seconds=30, max_elapsed=120,
+                                  mobile_profile=None, sip_profile=None, browser_port=None)
+        with patch.object(trial, 'IncomingConsole', Console), patch.object(trial.threading, 'Thread', Thread), \
+             patch.object(trial.time, 'monotonic', side_effect=lambda: now[0]):
+            result = trial.run(options, stop_event=Event(), media_deadline=200.0, cleanup_deadline=220.0,
+                               observer=lambda stage, _console: polls.append(now[0]) if stage == 'poll' else None)
+        self.assertEqual(result['reason'], 'elapsed-limit')
+        self.assertGreaterEqual(now[0], 200.0)
+        self.assertLess(now[0], 200.02)
+        self.assertLess(max(polls), 200.0)
+        self.assertTrue(result['owned_pbx_stopped'])
+
+    def test_short_private_stuck_cleanup_returns_unconfirmed_at_deadline(self):
+        args = live_trial.parser().parse_args(self.live_arguments())
+        args.max_elapsed, args.max_usage_seconds = 120, 120
+        args.incoming_technical_short, args.incoming_started_at = True, 100.0
+        args.incoming_conversation_timed = False
+        release, done = threading.Event(), threading.Event()
+        def stuck(_options, **_hooks):
+            try:
+                release.wait(5)
+                return {'reason': 'incoming-timeout'}
+            finally:
+                done.set()
+        try:
+            with patch.object(trial, 'run', side_effect=stuck), \
+                 patch.object(trial.time, 'monotonic', return_value=220.0), \
+                 patch.object(trial.threading, 'Timer'):
+                receipt = trial.run_authorized(args, 'synthetic-key', Mock(), connector_kind='injected-test')
+            self.assertEqual(receipt['reason'], 'cleanup-unconfirmed')
+            self.assertTrue(receipt['cleanup_running'])
+            self.assertEqual(receipt['finalization'], 'unconfirmed')
+            self.assertTrue(receipt['elapsed_limit_exceeded'])
+            self.assertFalse(receipt['channel_end_confirmed'])
+        finally:
+            release.set()
+            self.assertTrue(done.wait(3))
 
     def test_five_minute_incoming_watchdog_and_close_headroom_are_separate(self):
         args = live_trial.parser().parse_args(self.live_arguments())

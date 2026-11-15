@@ -739,6 +739,113 @@ if __name__ == "__main__":
             risk.update(changes)
             return risk
 
+        def test_short_private_browser_plan_is_captured_and_admitted_once(self):
+            """Public setup, source-bound budget and runner share the short mode."""
+            from datetime import timedelta
+            ledger = api_budget.BudgetLedger(self.root / 'short-browser-budget')
+            port = app.lab.reserve_port(socket.SOCK_STREAM)
+            observed = (api_budget._now() - timedelta(seconds=2)).isoformat(timespec='seconds').replace('+00:00', 'Z')
+            observation = self.aggregate_fixture(ledger, period_end=observed, observed_at=observed)
+            conditions = api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)
+            full_conditions = api_budget.developer_plan_conditions('browser', private_proxy=True)
+            short = self.developer_plan_fixture(conditions=conditions, calls=8)
+            full = self.developer_plan_fixture(conditions=full_conditions, calls=8)
+            self.assertEqual(api_budget._projection(short)[1:], api_budget._projection(full)[1:])
+            self.assertEqual(api_budget._projection(full)[0] - api_budget._projection(short)[0],
+                             api_budget.LIVE_PER_MINUTE * api_budget.Decimal('1.1') * 300 / 60)
+            risk = self.historical_risk_fixture(observation)
+            self.assertEqual(api_budget._risk_plan_identity({**short, 'historical_risk': risk}),
+                             api_budget._risk_plan_identity({**full, 'historical_risk': risk}))
+            seen = []
+            def runner(args, **kwargs):
+                seen.append((args.incoming_technical_short, args.incoming_conversation_timed,
+                             args.max_elapsed, args.max_usage_seconds, args.incoming_started_at,
+                             kwargs['private_budget'] is not None))
+                return {'reason': 'incoming-timeout', 'finalization': 'not-started', 'connection_attempts': 0,
+                        'usage_seconds': None, 'backend_usage': []}
+            with patch('api_setup.live_trial.run', side_effect=runner), \
+                    app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                                   setup_history_store=ReceptionHistory(self.root / 'short-history')) as server:
+                server.setup.budget_ledger = ledger
+                thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+                try:
+                    with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
+                        token = json.loads(ws.recv(timeout=3))['token']
+                        def request(action, value=None):
+                            body = {'action': action, 'token': token}
+                            if value is not None: body['settings'] = value
+                            ws.send(json.dumps(body)); return json.loads(ws.recv(timeout=3))
+                        self.assertTrue(request('register-budget-plan', short)['ok'])
+                        self.assertTrue(request('reconcile-budget', observation)['budget']['allowed'])
+                        config = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                            elapsed=120, usage=120, source='external-pcm', external_audio_consent=True,
+                            managed_audio=False, browser_audio=True, private_proxy=True, technical_short=True)
+                        for invalid in ({**config, 'usage': 119}, {**config, 'private_proxy': False},
+                                        {**config, 'browser_audio': False}):
+                            self.assertFalse(request('prepare', invalid)['ok'])
+                            self.assertEqual(ledger.snapshot()['pending_attempts'], 0)
+                        wrong = {**config, 'technical_short': False, 'elapsed': 300, 'usage': 420}
+                        self.assertTrue(request('prepare', wrong)['ok'])
+                        self.assertEqual(request('status')['budget']['reason'], 'settings_mismatch')
+                        self.assertFalse(request('start')['ok'])
+                        self.assertEqual(ledger.snapshot()['pending_attempts'], 0)
+                        self.assertTrue(request('cancel')['ok'])
+                        prepared = request('prepare', config)
+                        self.assertTrue(prepared['ok']); self.assertTrue(prepared['budget']['allowed'])
+                        config.update(elapsed=300, usage=420, technical_short=False)
+                        self.assertTrue(request('start')['ok'])
+                        server.setup.thread.join(3)
+                        self.assertFalse(server.setup.thread.is_alive())
+                        self.assertEqual(seen[0][:4], (True, False, 120, 120))
+                        self.assertIsInstance(seen[0][4], float)
+                        self.assertTrue(seen[0][5])
+                        result = request('status')
+                        self.assertTrue(result['result']['budget_recorded'])
+                        self.assertEqual(result['result']['connection_attempts'], 0)
+                        self.assertFalse(request('start')['ok'])
+                        self.assertFalse(result['budget']['monetary_cap_guaranteed'])
+                finally:
+                    server.shutdown(); thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
+        def test_short_cleanup_unconfirmed_keeps_pending_and_retires_late_callback(self):
+            from unittest.mock import Mock
+            ledger = Mock()
+            setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
+            setup.phase, setup.stop_event = 'starting', threading.Event()
+            budget = Mock()
+            saved = []
+            def runner(_args, **kwargs):
+                saved.append(kwargs['observer'])
+                return {'reason': 'cleanup-unconfirmed', 'cleanup_running': True, 'finalization': 'unconfirmed',
+                        'channel_end_confirmed': False, 'elapsed_limit_exceeded': True}
+            with patch('api_setup.live_trial.run', side_effect=runner):
+                setup._run(SimpleNamespace(), Mock(), None, budget_run_id='fixture', private_budget=budget)
+            ledger.finish.assert_not_called()
+            budget.seal.assert_not_called()
+            self.assertEqual(setup.phase, 'finished')
+            self.assertFalse(setup.result['budget_recorded'])
+            self.assertTrue(setup.result['elapsed_limit_exceeded'])
+            late = SimpleNamespace(cancel=threading.Event())
+            saved[0]('finished', late)
+            self.assertEqual(setup.phase, 'finished')
+            self.assertIsNone(setup.current)
+
+        def test_short_receipt_includes_ledger_finalization_time(self):
+            from unittest.mock import Mock
+            ledger = Mock()
+            setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
+            setup.phase, setup.stop_event = 'starting', threading.Event()
+            args = SimpleNamespace(incoming_technical_short=True, incoming_started_at=100.0)
+            receipt = {'reason': 'elapsed-limit', 'finalization': 'closed', 'connection_attempts': 1,
+                       'elapsed_seconds': 119.5, 'elapsed_limit_exceeded': False}
+            with patch('api_setup.live_trial.run', return_value=receipt), patch('api_setup.time.monotonic', return_value=221.0):
+                setup._run(args, Mock(), None, budget_run_id='fixture', private_budget=Mock())
+            ledger.finish.assert_called_once()
+            self.assertEqual(setup.result['elapsed_seconds'], 121.0)
+            self.assertTrue(setup.result['elapsed_limit_exceeded'])
+            self.assertTrue(setup.result['budget_recorded'])
+
         def test_private_responses_plan_and_durable_competing_leases(self):
             from datetime import datetime, timedelta, timezone
             import budget_transfer

@@ -156,6 +156,8 @@ class LiveContractTests(unittest.TestCase):
                 if not release_first.wait(3): raise TimeoutError
             return 'allow'
         try:
+            self.assertFalse(relay.audio_observed_after_dispatch(3))
+            relay.mark_dispatch(3)
             relay.begin(3, '明日返事', [], control, review)
             relay.activate(3)
             conn.emit({'type': 'session.output_transcript.delta', 'event_id': 'one',
@@ -165,6 +167,8 @@ class LiveContractTests(unittest.TestCase):
                 conn.emit({'type': 'session.output_audio.delta', 'start_ms': index * 20, 'end_ms': (index + 1) * 20,
                            'delta': base64.b64encode(pcm).decode()})
             self.assertTrue(first_started.wait(2))
+            self.assertTrue(relay.audio_observed_after_dispatch(3))
+            self.assertFalse(relay.audio_observed_after_dispatch(4))
             conn.emit({'type': 'session.output_transcript.delta', 'event_id': 'two',
                        'start_ms': 40, 'end_ms': 60, 'delta': '追加'})
             self.assertTrue(second_done.wait(2))
@@ -176,6 +180,8 @@ class LiveContractTests(unittest.TestCase):
             self.assertTrue(any(line.startswith('RPROXYINVALID ') for line in controls))
             self.assertEqual(forwarded, [])
             relay.cancel()
+            relay.mark_dispatch(4)
+            self.assertFalse(relay.audio_observed_after_dispatch(4))
             relay.RECOVERY_SECONDS = .1
             relay.begin(4, '別の指示', [], control, review)
             relay.activate(4)
@@ -346,6 +352,16 @@ class LiveContractTests(unittest.TestCase):
             self.assertEqual(client(review), receipt)
         review_reserve.assert_called_once_with()
         review_settle.assert_called_once_with('review-lease', {'response_id': 'resp-fixture', 'usage': receipt['usage']})
+
+        # Both request forms are bounded on the complete encoded wire body,
+        # before a lease or HTTPS connection, including non-ASCII content.
+        for original in (request, review):
+            oversized = {**original, 'extra': '私' * 23000}
+            reserve, settle = Mock(), Mock()
+            client = PrivateResponsesTransport('test-key', reserve=reserve, settle=settle)
+            with patch('voice_ai.http.client.HTTPSConnection') as factory, self.assertRaisesRegex(ValueError, 'too large'):
+                client(oversized)
+            reserve.assert_not_called(); settle.assert_not_called(); factory.assert_not_called()
 
         # An unadmitted request must not even construct a network connection.
         denied = PrivateResponsesTransport('test-key', reserve=Mock(side_effect=ValueError('denied')),

@@ -81,7 +81,7 @@
           <details class="api-technical"><summary>開発側の計画と参考計算</summary>
             <p id="budget-plan">開発側の計画を確認中です。</p>
             <p class="small">根拠と適用条件を確認済みの既存計画だけを再利用します。計画がない・古い・観測に合わない場合は、金額が足りないのとは別に開始を停止します。開発側に計画と現在の公式料金条件の確認を依頼してください。利用者にtoken数や回数の推測は求めません。</p>
-            <p class="small">次回はgpt-live-1 / harema・Responses gpt-6-luna。接続後の会話300秒、累積usage420秒で停止要求。準備と終了処理は会話時間に含めません。Responses単回出力1024 tokenは総委譲回数や請求の上限ではありません。見込み、反映遅れの引当、余裕は実費でも厳密な請求上限でもありません。</p>
+            <p class="small">通常条件はgpt-live-1 / harema・Responses gpt-6-luna、接続後の会話300秒・累積usage420秒。別途選ぶ短い技術試験は開始から120秒で、最後の20秒を終了処理に確保します。いずれもResponses単回出力1024 tokenは総委譲回数や請求の上限ではありません。見込み、反映遅れの引当、余裕は実費でも厳密な請求上限でもありません。</p>
           </details>
         </details>
         <details id="api-technical" class="api-technical"><summary>モデル・音声・接続方法（詳細設定）</summary>
@@ -122,6 +122,8 @@
         <label class="setup-check"><input id="api-live-consent" type="checkbox"> Liveの課金利用を今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-backend-consent" type="checkbox" disabled> Responsesの別途課金利用も今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-private-proxy" type="checkbox" disabled> 私的な文字指示のための追加Responses利用も今回許可する</label>
+        <label class="setup-check"><input id="api-technical-short" type="checkbox"> 短い同一通話の技術試験を選ぶ（開始から120秒・最後の20秒は終了処理）</label>
+        <p class="small">短い試験はブラウザ発信者と私的指示を選び、対応する開発側計画と費用再照合が必要です。開始から100秒で媒体停止を要求し、120秒で接続を中断します。終了・回収が間に合わなければ未確認として扱います。通常の5分設定とは別です。</p>
         <p class="small">私的指示の判断と取消後の音声審査は合計最大4回、1回の送信データは65,536バイト以内、出力は最大1,024 token。同じLiveセッションへの観測用接続を1本追加し、計画上は追加接続の仮の余裕として1米ドルを計上します。これは公式料金や上限の保証ではありません。入力は1回65,536 tokenとして別途見積もりますが、提供元の入力tokenや請求額の上限保証ではありません。受付用の許可や古い費用計画だけでは有効にならず、追加分を含む新しい計画と費用照合が必要です。実APIでの復帰は未検証です。</p>
         <p id="api-capability" class="small"></p>
         <div class="buttons"><button id="api-check" disabled>設定を確認（通信なし）</button><button id="api-start" class="primary" disabled>今回1回だけ実API試験を開始</button><button id="api-start-test" disabled hidden>非課金のローカル試験を開始</button><button id="api-cancel" disabled>取消・試験停止</button><button id="api-reset" disabled>終了結果を確認して戻る</button></div>

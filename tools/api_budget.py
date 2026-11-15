@@ -47,6 +47,11 @@ CONVERSATION_SECONDS = 300
 CONVERSATION_USAGE_SECONDS = 420
 STARTUP_GRACE_SECONDS = 60
 CLOSE_GRACE_SECONDS = 20
+# The technical probe is a separate source-bound browser/private scenario.
+# Its elapsed time includes startup and cleanup, not just connected media.
+TECHNICAL_SECONDS = 120
+TECHNICAL_USAGE_SECONDS = 120
+TECHNICAL_MODE = 'private-browser-120-v1'
 PLAN_FIELDS = ('input_tokens', 'calls', 'plan_basis', 'delay_seconds', 'delay_calls', 'delay_basis', 'price_confirmed')
 AGGREGATE_FIELDS = {'kind', 'source', 'organization', 'project', 'period_start', 'period_end', 'observed_at',
                     'amount', 'history_included', 'account_confirmed', 'records', 'coverage_evidence'}
@@ -86,7 +91,7 @@ def _runtime_fingerprint():
 _LOADED_FINGERPRINT = _runtime_fingerprint()
 
 
-def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_proxy=False):
+def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_proxy=False, technical_short=False):
     """Public conditions for one captured natural-conversation trial."""
     conditions = {'model': 'gpt-live-1', 'voice': 'harema', 'backend': 'responses',
             'backend_model': 'gpt-6-luna', 'media': 'incoming', 'source': 'external-pcm',
@@ -97,10 +102,15 @@ def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_prox
             'live_usd_per_minute': str(LIVE_PER_MINUTE), 'input_usd_per_million': '0.125',
             'output_usd_per_million': '0.5', 'input_multiplier': '4.4', 'output_multiplier': '3.3',
             'live_multiplier': '1.1', 'runtime_sha256': _LOADED_FINGERPRINT}
-    if type(private_proxy) is not bool:
+    if type(private_proxy) is not bool or type(technical_short) is not bool:
         raise ValueError('invalid private Responses mode')
+    if technical_short and (scenario != 'browser' or sip_binding is not None or not private_proxy):
+        raise ValueError('short technical trial requires browser and private Responses')
     if private_proxy:
         conditions.update(PRIVATE_RESPONSE_CONDITIONS)
+    if technical_short:
+        conditions.update(elapsed=TECHNICAL_SECONDS, usage=TECHNICAL_USAGE_SECONDS,
+                          timing_mode=TECHNICAL_MODE, close_reserve_seconds=CLOSE_GRACE_SECONDS)
     if scenario == 'pjsip':
         if not isinstance(sip_binding, str) or not re.fullmatch(r'[0-9a-f]{32}', sip_binding):
             raise ValueError('captured PJSIP binding required')
@@ -116,11 +126,12 @@ def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_prox
 
 def _expected_plan_conditions(conditions):
     private = isinstance(conditions, dict) and bool(set(conditions) & set(PRIVATE_RESPONSE_CONDITIONS))
+    technical = isinstance(conditions, dict) and 'timing_mode' in conditions
     if isinstance(conditions, dict) and conditions.get('source') == 'pjsip':
-        return developer_plan_conditions('pjsip', conditions.get('incoming_sip_profile'), private_proxy=private)
+        return developer_plan_conditions('pjsip', conditions.get('incoming_sip_profile'), private_proxy=private, technical_short=technical)
     if isinstance(conditions, dict) and conditions.get('source') == 'external-pcm' and conditions.get('managed_audio') is False:
-        return developer_plan_conditions('browser', private_proxy=private)
-    return developer_plan_conditions(private_proxy=private)
+        return developer_plan_conditions('browser', private_proxy=private, technical_short=technical)
+    return developer_plan_conditions(private_proxy=private, technical_short=technical)
 
 
 def _now():
@@ -283,6 +294,10 @@ def _risk_plan_identity(plan):
     # assumption reusable under a new label.
     for key in PRIVATE_RESPONSE_CONDITIONS:
         conditions.pop(key, None)
+    # Shrinking a future run does not make the same historic exposure reusable.
+    if conditions.pop('timing_mode', None) is not None:
+        conditions.pop('close_reserve_seconds', None)
+        conditions.update(elapsed=CONVERSATION_SECONDS, usage=CONVERSATION_USAGE_SECONDS)
     if conditions['source'] == 'pjsip':
         # A new captured profile identity is not a new economic risk assumption.
         conditions['incoming_sip_profile'] = 'captured-pjsip-profile'
@@ -1053,12 +1068,17 @@ class BudgetLedger:
     def admit(self, model, voice, backend_model, elapsed, usage, *, media=None, source=None,
               managed_audio=None, incoming_wait=None, incoming_technology=None, incoming_local_caller=None,
               incoming_external_consent=None, incoming_profile=None, incoming_sip_profile=None,
-              allow_backend_charges=None, capture_policy=False, browser_audio=False, private_proxy=False):
+              allow_backend_charges=None, capture_policy=False, browser_audio=False, private_proxy=False,
+              technical_short=False):
         """Check the current ledger and reserve an intent in the same cross-server lock."""
         def add(directory, data, active):
             view = _snapshot(data['attempts'], active, data)
+            if type(technical_short) is not bool:
+                raise ValueError('invalid trial timing mode')
+            timing = ((TECHNICAL_SECONDS, TECHNICAL_USAGE_SECONDS) if technical_short else
+                      (CONVERSATION_SECONDS, CONVERSATION_USAGE_SECONDS))
             if (self._reconciliation_dirty(directory) or self._plan_dirty(directory) or not view['allowed'] or (model, voice, backend_model, elapsed, usage) !=
-                    ('gpt-live-1', 'harema', 'gpt-6-luna', CONVERSATION_SECONDS, CONVERSATION_USAGE_SECONDS)):
+                    ('gpt-live-1', 'harema', 'gpt-6-luna', *timing)):
                 raise ValueError('paid trial budget is unresolved')
             plan = data.get('developer_plan')
             if incoming_technology == 'PJSIP' and (not plan or plan['conditions']['source'] != 'pjsip'):
@@ -1067,7 +1087,9 @@ class BudgetLedger:
                 raise ValueError('captured PJSIP developer plan required')
             if type(private_proxy) is not bool:
                 raise ValueError('invalid private Responses mode')
-            if browser_audio and (not plan or plan['conditions'] != developer_plan_conditions('browser', private_proxy=private_proxy)):
+            if technical_short and (not browser_audio or not private_proxy):
+                raise ValueError('short technical trial settings differ from plan')
+            if browser_audio and (not plan or plan['conditions'] != developer_plan_conditions('browser', private_proxy=private_proxy, technical_short=technical_short)):
                 raise ValueError('browser caller developer plan required')
             if private_proxy and (not plan or any(plan['conditions'].get(k) != v for k, v in PRIVATE_RESPONSE_CONDITIONS.items())):
                 raise ValueError('private Responses developer plan required')
@@ -1075,6 +1097,8 @@ class BudgetLedger:
                 raise ValueError('paid trial settings differ from plan')
             if plan:
                 conditions = plan['conditions']
+                if (conditions['elapsed'], conditions['usage'], 'timing_mode' in conditions) != (elapsed, usage, technical_short):
+                    raise ValueError('paid trial settings differ from plan')
                 if (media, source, managed_audio, incoming_wait) != (conditions['media'], conditions['source'],
                         conditions['managed_audio'], conditions['incoming_wait']):
                     raise ValueError('paid trial settings differ from plan')

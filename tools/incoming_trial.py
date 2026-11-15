@@ -276,8 +276,10 @@ class IncomingConsole(app.Console):
                          callable(getattr(peer.ai, "_private_response_create", None)) and self.reception_identity)
         result = {"available": available, "revision": None, "state": "unavailable", "held": True, "uncertain": False,
                   "media_sent": False,
+                  "reflected_audio_after_dispatch": False,
                   "recovery_capable": bool(available and getattr(peer, 'reflection_selected', False) and
-                                           getattr(peer, 'reflection', None) is not None)}
+                                           getattr(peer, 'reflection', None) is not None and
+                                           not peer.reflection.stopped.is_set())}
         if not available or call["bridge"].poll() is not None:
             return result
         try:
@@ -289,6 +291,8 @@ class IncomingConsole(app.Console):
                 raise ValueError("invalid proxy state")
             result.update(revision=int(parts[1]), state=parts[2], held=parts[3] == "1", uncertain=parts[4] == "1",
                           media_sent=len(parts) == 6 and parts[5] == '1')
+            if result['recovery_capable']:
+                result['reflected_audio_after_dispatch'] = peer.reflection.audio_observed_after_dispatch(result['revision'])
         except (OSError, ValueError, UnicodeError):
             result["available"] = False
         return result
@@ -1054,6 +1058,10 @@ class IncomingConsole(app.Console):
                         dispatching = True
                         ai.ai.send({"type": "session.commentary.append", "event_id": "proxy_" + uuid.uuid4().hex,
                                      "delegation_id": None, "content": args["speech"]})
+                        if reflected is not None:
+                            # Mark after the Live send returns: earlier reflected
+                            # PCM cannot count as a post-request observation.
+                            reflected.mark_dispatch(revision)
                         released = lab.send_control(control_port, f"RPROXYRELEASE {identity} {revision}")
                         if released != ('proxy:reviewing' if recovering else 'proxy:requested'):
                             raise ValueError("private proxy release unconfirmed")
@@ -1845,7 +1853,8 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
         media_deadline=None, max_usage_seconds=None, backend_model=None, human_factory=None,
         browser_server_factory=None, connector_kind=None, local_caller=False, startup_diagnostic=None,
         caller_source="phone-free", fixed_test_greeting=False, history_store=None,
-        conversation_seconds=None, on_connected=None, reception_audit=False, private_proxy_admitted=False):
+        conversation_seconds=None, on_connected=None, reception_audit=False, private_proxy_admitted=False,
+        cleanup_deadline=None):
     if not all(math.isfinite(x) and x > 0 for x in (args.wait_seconds, args.max_elapsed)):
         raise ValueError("finite positive bounds required")
     if not args.accept:
@@ -1871,6 +1880,8 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
         sip_profile.validate()
         if args.technology != "PJSIP": raise ValueError("SIP registration profile requires PJSIP technology")
     stop_event = stop_event if stop_event is not None else threading.Event()
+    def join_budget(seconds):
+        return min(seconds, max(0, cleanup_deadline - time.monotonic())) if cleanup_deadline is not None else seconds
     result = {"mode": "incoming", "technology_requested": args.technology, "reason": "error",
               "channel_end_confirmed": False, "cellular_call_end": "unconfirmed",
               "real_ai_quality": "not-evaluated", "real_hfp_sco": "not-tested", "hgw_compatibility": "not-tested"}
@@ -1983,13 +1994,13 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                 except Exception:
                     result["reason"] = "cleanup-unconfirmed"
             if thread_started:
-                thread.join(timeout=args.wait_seconds + 18)
+                thread.join(timeout=join_budget(args.wait_seconds + 18))
             if thread_started and thread.is_alive():
                 result["reason"] = "cleanup-unconfirmed"
                 for process in reversed(list(console.pending_processes)):
                     console.terminate(process)
                 if console.ami: console.ami.close()
-                thread.join(timeout=5)
+                thread.join(timeout=join_budget(5))
             else:
                 with console.action_lock:
                     console.request_finish("media-fault" if result["reason"] == "media-fault" else "local-end",
@@ -2013,7 +2024,7 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
             finally:
                 if browser_server:
                     browser_server.shutdown()
-                    browser_thread.join(timeout=3)
+                    browser_thread.join(timeout=join_budget(3))
                 console.close()
                 result["owned_pbx_stopped"] = console.pbx_stopped
                 result["mobile_module_prepared"] = console.mobile_module_prepared
@@ -2035,13 +2046,21 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
     """
     if getattr(args, "incoming_fixed_test_greeting", False) and connector_kind != "injected-test":
         raise ValueError("fixed diagnostic greeting requires an injected test connector")
-    started = time.monotonic()
+    short = getattr(args, 'incoming_technical_short', False) is True
+    entered = time.monotonic()
+    started = getattr(args, 'incoming_started_at', entered) if short else entered
+    if (short and (type(started) not in (int, float) or not math.isfinite(started) or started > entered or
+                   (args.max_elapsed, args.max_usage_seconds) != (api_budget.TECHNICAL_SECONDS, api_budget.TECHNICAL_USAGE_SECONDS))):
+        raise ValueError('invalid short technical timing')
     conversation_timed = getattr(args, "incoming_conversation_timed", False) is True
+    if short and conversation_timed:
+        raise ValueError('incompatible incoming timing modes')
     startup_grace, close_grace = api_budget.STARTUP_GRACE_SECONDS, api_budget.CLOSE_GRACE_SECONDS
     deadline = started + args.max_elapsed + startup_grace + close_grace if conversation_timed else started + args.max_elapsed
     # Reserve time for gating, session.close, channel end and owned cleanup.
     # This is headroom, not a real-time scheduler or a guarantee of completion.
-    media_deadline = started + startup_grace if conversation_timed else deadline - min(10, args.max_elapsed / 4)
+    media_deadline = (started + startup_grace if conversation_timed else
+                      deadline - close_grace if short else deadline - min(10, args.max_elapsed / 4))
     stop_event = stop_event if stop_event is not None else threading.Event()
     box, adapters, watchdogs = [key], [], []
     attempts = 0
@@ -2051,7 +2070,26 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
     del key
     def abort():
         if adapters and hasattr(adapters[0].transport, "abort"):
-            adapters[0].transport.abort()
+            try: adapters[0].transport.abort()
+            except Exception: pass  # An unconfirmed abort is never a successful close.
+    console_box = [None]
+    def stop_short_media():
+        stop_event.set()
+        console = console_box[0]
+        if console is not None:
+            console.cancel.set()
+            resources = getattr(console, 'resources', None) or {}
+            peer, caller = resources.get('ai'), resources.get('local_caller')
+            for obj, method in ((peer, 'gate'), (caller, 'gate_external')):
+                if obj is not None:
+                    try: getattr(obj, method)()
+                    except Exception: pass  # Teardown records unconfirmed separately.
+    def observe_short(stage, console):
+        console_box[0] = console
+        if stop_event.is_set():
+            console.cancel.set()
+        if observer:
+            observer(stage, console)
     def connected(at):
         if not conversation_timed or not watchdogs:
             return
@@ -2112,34 +2150,72 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             if not valid_live_capture_directory(capture_dir):
                 raise RuntimeError("private Live capture unavailable")
             adapter.enable_short_output_capture()
-        try:
-            timer = threading.Timer(max(0, deadline - time.monotonic()), abort)
-            timer.daemon = True
-            timer.start()
-        except Exception:
-            diagnostic.fail(code="thread_start")
-            raise
-        watchdogs.append(timer)
+        if not short:
+            try:
+                timer = threading.Timer(max(0, deadline - time.monotonic()), abort)
+                timer.daemon = True
+                timer.start()
+            except Exception:
+                diagnostic.fail(code="thread_start")
+                raise
+            watchdogs.append(timer)
         return adapter
     result = {"mode": "live", "media_mode": "incoming", "reason": "error", "finalization": "unconfirmed",
               "channel_end_confirmed": False}
     try:
+        if short:
+            # Arm both limits before any startup, not after a connector returns.
+            for when, callback in ((media_deadline, stop_short_media), (deadline, abort)):
+                timer = threading.Timer(max(0, when - time.monotonic()), callback)
+                timer.daemon = True
+                timer.start()
+                watchdogs.append(timer)
+            if time.monotonic() >= media_deadline:
+                stop_short_media()
         options = SimpleNamespace(accept=True, technology=args.incoming_technology,
                                   wait_seconds=min(args.incoming_wait, args.max_elapsed),
                                   max_elapsed=args.max_elapsed, mobile_profile=args.incoming_profile,
                                   sip_profile=args.incoming_sip_profile,
                                   browser_port=getattr(args, "incoming_browser_port", None))
-        result = run(options, observer=observer, stop_event=stop_event, adapter_factory=factory,
-                     model=args.model, voice=args.voice, media_deadline=media_deadline,
+        def receive_call():
+            return run(options, observer=observe_short if short else observer, stop_event=stop_event, adapter_factory=factory,
+                       model=args.model, voice=args.voice, media_deadline=media_deadline,
                        max_usage_seconds=args.max_usage_seconds, backend_model=getattr(args, "backend_model", None),
                        browser_server_factory=app.run_authorized_incoming_server, connector_kind=connector_kind,
-                        local_caller=getattr(args, "incoming_local_caller", False), startup_diagnostic=lambda: diagnostic,
-                        caller_source=getattr(args, "incoming_caller_source", "phone-free"),
-                         fixed_test_greeting=getattr(args, "incoming_fixed_test_greeting", False), history_store=history_store,
-                         conversation_seconds=args.max_elapsed if conversation_timed else None,
-                          on_connected=connected if conversation_timed else None,
-                          reception_audit=getattr(args, "incoming_reception_audit", False) is True,
-                          private_proxy_admitted=private_budget is not None)
+                       local_caller=getattr(args, "incoming_local_caller", False), startup_diagnostic=lambda: diagnostic,
+                       caller_source=getattr(args, "incoming_caller_source", "phone-free"),
+                       fixed_test_greeting=getattr(args, "incoming_fixed_test_greeting", False), history_store=history_store,
+                       conversation_seconds=args.max_elapsed if conversation_timed else None,
+                       on_connected=connected if conversation_timed else None,
+                       reception_audit=getattr(args, "incoming_reception_audit", False) is True,
+                       private_proxy_admitted=private_budget is not None,
+                       cleanup_deadline=deadline if short else None)
+        if short:
+            # Some owned cleanup APIs can block independently of their nominal
+            # timeout. Never hold the public runner past its total deadline or
+            # pretend that a still-running cleanup has reclaimed its resources.
+            completed, outcome = threading.Event(), []
+            def supervised():
+                try:
+                    outcome.append((True, receive_call()))
+                except BaseException as error:
+                    outcome.append((False, error))
+                finally:
+                    completed.set()
+            worker = threading.Thread(target=supervised, daemon=True)
+            worker.start()
+            if not completed.wait(max(0, deadline - time.monotonic())):
+                stop_event.set()
+                abort()
+                result = {'reason': 'cleanup-unconfirmed', 'cleanup_running': True,
+                          'finalization': 'unconfirmed', 'channel_end_confirmed': False,
+                          'owned_pbx_stopped': False}
+            elif outcome[0][0]:
+                result = outcome[0][1]
+            else:
+                raise outcome[0][1]
+        else:
+            result = receive_call()
     except KeyboardInterrupt:
         result["reason"] = "interrupted"
     except Exception:
@@ -2147,15 +2223,27 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         result["reason"] = "error"
     finally:
         box.clear()
-        if adapters:
+        if adapters and not result.get('cleanup_running'):
             adapter = adapters[0]
             if not adapter.finalized and adapter.state in {"new", "starting", "active"}:
-                try: adapter.close(timeout=max(0, deadline - time.monotonic()))
-                except Exception: abort()
+                if short:
+                    closed = threading.Event()
+                    def close_adapter():
+                        try: adapter.close(timeout=max(0, deadline - time.monotonic()))
+                        except Exception: abort()
+                        finally: closed.set()
+                    closer = threading.Thread(target=close_adapter, daemon=True)
+                    closer.start()
+                    if not closed.wait(max(0, deadline - time.monotonic())):
+                        stop_event.set(); abort()
+                        result.update(reason='cleanup-unconfirmed', cleanup_running=True)
+                else:
+                    try: adapter.close(timeout=max(0, deadline - time.monotonic()))
+                    except Exception: abort()
             result["usage_seconds"] = adapter.usage_seconds
             result["backend_usage"] = list(adapter.backend_usage)
             result["structured_reception"] = "responses" if adapter.delegation_mode == "responses" else "not-connected-client-mode"
-            result["finalization"] = "closed" if adapter.finalized else "unconfirmed"
+            result["finalization"] = "closed" if adapter.finalized and not result.get('cleanup_running') else "unconfirmed"
             if capture_dir is not None:
                 captured = adapter.short_output_capture()
                 result["diagnostic_audio"] = {"saved": False, "pcmu_bytes": len(captured[0]) if captured else 0,
@@ -2166,16 +2254,16 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                         result["diagnostic_audio"]["saved"] = True
                     except OSError:
                         pass  # A partial diagnostic is not a successful capture.
-        elif not attempts:
+        elif not attempts and not result.get('cleanup_running'):
             result["finalization"] = "not-started"
         for timer in watchdogs:
             timer.cancel()
-            timer.join(timeout=1)
+            timer.join(timeout=max(0, min(1, deadline - time.monotonic())) if short else 1)
         elapsed = time.monotonic() - started
         result.update(mode="live", media_mode="incoming", connection_attempts=attempts,
                        monetary_cap_guaranteed=False, real_ai_quality="not-evaluated",
                        call_end_reason=result.get("end_reason"), elapsed_seconds=round(elapsed, 3),
-                       elapsed_limit_exceeded=elapsed > (args.max_elapsed + startup_grace + close_grace if conversation_timed else args.max_elapsed),
+                       elapsed_limit_exceeded=bool(result.get('cleanup_running')) or elapsed > (args.max_elapsed + startup_grace + close_grace if conversation_timed else args.max_elapsed),
                        startup_diagnostic=failed_diagnostic or diagnostic.snapshot())
     return result
 
