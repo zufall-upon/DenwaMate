@@ -26,7 +26,9 @@ DIRECTIVE_B = '訂正：明後日の正午までに返事します。'
 
 
 class ProbeError(Exception):
-    pass
+    def __init__(self, reason, diagnostic=None):
+        super().__init__(reason)
+        self.diagnostic = diagnostic
 
 
 class Setup:
@@ -51,12 +53,70 @@ class Setup:
 class Control:
     def __init__(self, ws):
         self.ws, self.latest = ws, None
+        self.binding, self.ai_established, self.revision, self.diagnostic = None, False, None, None
+
+    def bind(self, status):
+        """Pin one call before media attach; never replace it after a failure."""
+        current = status.get('binding') if isinstance(status.get('binding'), dict) else {}
+        id_present = isinstance(current.get('call_record_id'), str) and bool(current['call_record_id'])
+        generation_valid = type(current.get('connection_generation')) is int and current['connection_generation'] >= 0
+        if self.binding is not None or not id_present or not generation_valid:
+            owner = current.get('owner')
+            raise ProbeError('control-binding-unconfirmed', {
+                'phase': 'unbound' if self.binding is None else 'already-bound',
+                'call_id_present': id_present, 'generation_valid': generation_valid,
+                'owner': owner if owner in ('pending', 'ai', 'human', 'none') else 'other'})
+        self.binding = {key: current[key] for key in ('call_record_id', 'connection_generation')}
+        self._observe(status)
+        return self.binding.copy()
+
+    def _observe(self, status):
+        current = status.get('binding') if isinstance(status.get('binding'), dict) else {}
+        proxy = status.get('private_proxy') if isinstance(status.get('private_proxy'), dict) else {}
+        owner, revision = current.get('owner'), proxy.get('revision')
+        id_match = current.get('call_record_id') == self.binding['call_record_id']
+        generation_match = (type(current.get('connection_generation')) is int and
+                            current['connection_generation'] == self.binding['connection_generation'])
+        revision_valid = type(revision) is int and revision >= 0
+        relation = ('initial' if self.revision is None and revision_valid else
+                    'not-observed' if self.revision is None else
+                    'missing' if not revision_valid else
+                    'older' if revision < self.revision else
+                    'same' if revision == self.revision else 'advanced')
+        call_state = status.get('state')
+        proxy_state = proxy.get('state')
+        # Fixed enums and booleans only: never persist identifiers, text or server errors.
+        diagnostic = {'phase': 'ai-established' if self.ai_established else 'pre-ai',
+                      'call_id_match': id_match, 'generation_match': generation_match,
+                      'owner': owner if owner in ('pending', 'ai', 'human', 'none') else 'other',
+                      'revision': relation,
+                      'call_state': call_state if call_state in ('starting', 'greeting', 'mock-ai', 'human', 'ending', 'ended', 'fault') else 'other',
+                      'proxy_state': proxy_state if proxy_state in ('unavailable', 'failed', 'clarify', 'frozen') else 'other'}
+        self.diagnostic = diagnostic
+        if not id_match or not generation_match or (owner != 'ai' and (owner != 'pending' or self.ai_established)):
+            raise ProbeError('call-binding-changed', diagnostic)
+        if call_state in ('human', 'ending', 'ended', 'fault'):
+            raise ProbeError('call-state-ended', diagnostic)
+        if proxy_state in ('failed', 'clarify', 'frozen'):
+            raise ProbeError('private-proxy-not-applied', diagnostic)
+        if relation in ('older', 'missing'):
+            raise ProbeError('proxy-revision-' + ('regressed' if relation == 'older' else 'unconfirmed'), diagnostic)
+        if owner == 'ai':
+            self.ai_established = True
+        if revision_valid:
+            self.revision = revision
 
     def receive(self, timeout=1):
         message = json.loads(self.ws.recv(timeout=timeout))
         if message.get('type') == 'status':
+            if self.binding is not None:
+                self._observe(message)
             self.latest = message
         return message
+
+    def receive_terminal(self, timeout):
+        # Read-only collection after the stop request, not a new call baseline.
+        return json.loads(self.ws.recv(timeout=timeout))
 
     def action(self, action, status, deadline, text=None):
         proxy, binding = status.get('private_proxy') or {}, status.get('binding') or {}
@@ -69,6 +129,11 @@ class Control:
             command['text'] = text
         if time.monotonic() >= deadline:
             raise ProbeError('stage-deadline')
+        if (self.binding is None or not self.ai_established or self.latest is not status or
+                binding.get('call_record_id') != self.binding['call_record_id'] or
+                binding.get('connection_generation') != self.binding['connection_generation'] or
+                revision != self.revision):
+            raise ProbeError('control-binding-unconfirmed')
         self.ws.send(json.dumps(command, ensure_ascii=False))
         deadline = min(deadline, time.monotonic() + 5)
         while time.monotonic() < deadline:
@@ -146,6 +211,8 @@ def check_ready(view):
 
 
 def wait_status(control, predicate, deadline, *, binding=None, media=None):
+    if binding is not None and control.binding != binding:
+        raise ProbeError('control-binding-unconfirmed')
     while time.monotonic() < deadline:
         if media is not None and media.error:
             raise ProbeError('media-unconfirmed')
@@ -155,15 +222,11 @@ def wait_status(control, predicate, deadline, *, binding=None, media=None):
             continue
         if status.get('type') != 'status':
             continue
-        current = status.get('binding') or {}
-        if binding is not None and (current.get('call_record_id'), current.get('connection_generation'), current.get('owner')) != (
-                binding['call_record_id'], binding['connection_generation'], 'ai'):
-            raise ProbeError('call-binding-changed')
         if (status.get('private_proxy') or {}).get('state') in {'failed', 'clarify', 'frozen'}:
             raise ProbeError('private-proxy-not-applied')
-        if predicate(status):
+        if (binding is None or (control.ai_established and (status.get('binding') or {}).get('owner') == 'ai')) and predicate(status):
             return status
-    raise ProbeError('stage-deadline')
+    raise ProbeError('stage-deadline', control.diagnostic if binding is not None else None)
 
 
 def terminal_session_digest(status, binding):
@@ -214,8 +277,7 @@ def execute(port):
             media_deadline = started_at + 90
             status = wait_status(control, lambda s: (s.get('external_caller') or {}).get('available') is True,
                                  min(media_deadline, started_at + 35))
-            b = status['binding']
-            binding = {'call_record_id': b['call_record_id'], 'connection_generation': b['connection_generation']}
+            binding = control.bind(status)
             media = SyntheticMedia(origin, binding)
             media.thread.start()  # Exactly one attach, including on failure.
             if not media.ready.wait(max(0, min(5, media_deadline - time.monotonic()))) or media.error:
@@ -249,6 +311,8 @@ def execute(port):
             receipt.update(b_media_sent=True, same_call=True, stage='scenario-observed')
         except Exception as error:
             receipt['failure'] = str(error) if isinstance(error, ProbeError) else 'operation-unconfirmed'
+            if isinstance(error, ProbeError) and error.diagnostic is not None:
+                receipt['binding_diagnostic'] = error.diagnostic
         finally:
             # The same public setup socket asks for stop; an uncertain start is
             # never retried and a missing reply is not treated as completion.
@@ -279,7 +343,7 @@ def execute(port):
                     until = min(time.monotonic() + 3, (started_at + 125) if started_at is not None else time.monotonic() + 3)
                     while time.monotonic() < until:
                         try:
-                            terminal = control.receive(timeout=max(.01, until - time.monotonic()))
+                            terminal = control.receive_terminal(timeout=max(.01, until - time.monotonic()))
                         except TimeoutError:
                             break
                         digest = terminal_session_digest(terminal, binding)

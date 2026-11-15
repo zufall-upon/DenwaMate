@@ -987,13 +987,16 @@ if __name__ == "__main__":
             from websockets.sync.server import serve
             import private_browser_short_trial as probe
 
-            for fail_attach in (False, True):
-                with self.subTest(fail_attach=fail_attach):
+            for scenario in ('steady', 'attach-failure', 'pending-buffered', 'human-after-send'):
+                with self.subTest(scenario=scenario):
+                    fail_attach = scenario == 'attach-failure'
                     port = app.lab.reserve_port(socket.SOCK_STREAM)
                     origin = f'http://127.0.0.1:{port}'
                     state = {'phase': 'idle', 'revision': 0, 'proxy': 'idle', 'started': 0,
-                             'attaches': 0, 'controls': 0, 'cancels': 0, 'actions': [], 'frames': 0, 'config': None}
-                    binding = {'call_record_id': 'fixture-call', 'connection_generation': 7, 'owner': 'ai'}
+                             'attaches': 0, 'controls': 0, 'cancels': 0, 'actions': [], 'frames': 0, 'config': None,
+                             'owner': 'pending' if scenario == 'pending-buffered' else 'ai',
+                             'pending_after_attach': 0, 'ai_transition_frame': None}
+                    identity = {'call_record_id': 'fixture-call', 'connection_generation': 7}
                     budget = {'limit_usd': 35, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
                               'plan_registration': {'status': 'registered'},
                               'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)}
@@ -1023,14 +1026,20 @@ if __name__ == "__main__":
                             elif ws.request.path == '/control':
                                 state['controls'] += 1
                                 while True:
-                                    proxy = {'available': state['phase'] == 'running', 'revision': state['revision'],
-                                             'state': state['proxy'], 'recovery_capable': state['attaches'] == 1 and not fail_attach,
+                                    owner = state['owner']
+                                    if state['attaches'] and owner == 'pending': state['pending_after_attach'] += 1
+                                    binding = {**identity, 'owner': owner}
+                                    ai_ready = state['phase'] == 'running' and owner == 'ai'
+                                    proxy = {'available': ai_ready, 'revision': state['revision'] if ai_ready else None,
+                                             'state': state['proxy'] if ai_ready else 'unavailable',
+                                             'recovery_capable': ai_ready and state['attaches'] == 1 and not fail_attach,
                                              'reflected_audio_after_dispatch': state['proxy'] == 'requested',
                                              'media_sent': state['proxy'] == 'media-sent'}
-                                    summary = ({'identifiers': {'call_record_id': binding['call_record_id'],
-                                                               'live_session_id': 'fixture-live-session'}}
+                                    summary = ({'identifiers': {'call_record_id': identity['call_record_id'],
+                                                                'live_session_id': 'fixture-live-session'}}
                                                if state['phase'] == 'finished' else None)
-                                    ws.send(json.dumps({'type': 'status', 'binding': binding, 'private_proxy': proxy, 'summary': summary,
+                                    call_state = 'ended' if state['phase'] == 'finished' else ('human' if owner == 'human' else 'mock-ai' if owner == 'ai' else 'starting')
+                                    ws.send(json.dumps({'type': 'status', 'state': call_state, 'binding': binding, 'private_proxy': proxy, 'summary': summary,
                                                         'external_caller': {'available': state['phase'] == 'running' and state['attaches'] == 0}}))
                                     try:
                                         cmd = json.loads(ws.recv(timeout=.02))
@@ -1042,12 +1051,14 @@ if __name__ == "__main__":
                                     state['revision'] += 1
                                     state['proxy'] = ('uncertain' if cmd['action'] == 'proxy-cancel' else
                                                       'requested' if len(state['actions']) == 1 else 'media-sent')
+                                    if scenario == 'human-after-send' and len(state['actions']) == 1:
+                                        state['owner'] = 'human'
                                     ws.send(json.dumps({'type': 'result', 'ok': True}))
                             elif ws.request.path == '/external-caller':
                                 hello = json.loads(ws.recv(timeout=3))
                                 self.assertEqual(hello, {'type': 'external-pcm', 'clock': 'browser-v1',
-                                                         'call_record_id': binding['call_record_id'],
-                                                         'connection_generation': binding['connection_generation']})
+                                                         'call_record_id': identity['call_record_id'],
+                                                         'connection_generation': identity['connection_generation']})
                                 state['attaches'] += 1
                                 if fail_attach:
                                     return
@@ -1061,6 +1072,8 @@ if __name__ == "__main__":
                                         continue
                                     self.assertIsInstance(frame, bytes); self.assertEqual(len(frame), 328)
                                     state['frames'] += 1
+                                    if scenario == 'pending-buffered' and state['frames'] == 4:
+                                        state['owner'] = 'ai'; state['ai_transition_frame'] = state['frames']
                                     if state['frames'] == 1:
                                         ws.send(struct.pack('!d', time.monotonic()) + bytes(320))
                                 ws.send(json.dumps({'type': 'stopped'}))
@@ -1071,7 +1084,8 @@ if __name__ == "__main__":
                     with serve(handler, '127.0.0.1', port, origins=[origin]) as server:
                         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                         try:
-                            with patch.object(probe, 'load_clip', return_value=array('h', [1] * 160)):
+                            clip_frames = 25 if scenario == 'pending-buffered' else 1
+                            with patch.object(probe, 'load_clip', return_value=array('h', [1] * 160 * clip_frames)):
                                 receipt = probe.execute(port)
                         finally:
                             server.shutdown(); thread.join(3)
@@ -1093,6 +1107,11 @@ if __name__ == "__main__":
                         self.assertFalse(receipt['b_media_sent'])
                         self.assertFalse(probe.receipt_succeeded(receipt))
                         self.assertEqual(state['actions'], [])
+                    elif scenario == 'human-after-send':
+                        self.assertEqual(state['actions'], ['proxy-send'])
+                        self.assertEqual(receipt['failure'], 'call-binding-changed')
+                        self.assertEqual(receipt['binding_diagnostic']['owner'], 'human')
+                        self.assertFalse(probe.receipt_succeeded(receipt))
                     else:
                         self.assertEqual(state['actions'], ['proxy-send', 'proxy-cancel', 'proxy-send'])
                         self.assertTrue(receipt['a_reflected'])
@@ -1104,6 +1123,10 @@ if __name__ == "__main__":
                                        {'control_cleanup': 'unconfirmed'}):
                             self.assertFalse(probe.receipt_succeeded({**receipt, **change}))
                         self.assertGreater(state['frames'], 0)
+                        if scenario == 'pending-buffered':
+                            self.assertGreater(state['pending_after_attach'], 0)
+                            self.assertEqual(state['ai_transition_frame'], 4)
+                            self.assertGreaterEqual(state['frames'], clip_frames)
 
         def test_short_synthetic_runner_rejects_nonmatching_preflight(self):
             import copy
@@ -1131,6 +1154,60 @@ if __name__ == "__main__":
             ws.send.assert_not_called(); ws.recv.assert_not_called()
             stale = {'summary': {'identifiers': {'call_record_id': 'different', 'live_session_id': 'fixture-session'}}}
             self.assertIsNone(probe.terminal_session_digest(stale, status['binding']))
+            # The same ordered control connection may carry pending snapshots
+            # before AI ownership. Once AI is observed, none may be skipped.
+            base = {'type': 'status', 'state': 'mock-ai',
+                    'binding': {'call_record_id': 'private-fixture-id', 'connection_generation': 7, 'owner': 'ai'},
+                    'private_proxy': {'revision': 3, 'state': 'idle'}}
+            pending = copy.deepcopy(base); pending['state'] = 'starting'; pending['binding']['owner'] = 'pending'
+            pending['private_proxy'].update(revision=None, state='unavailable')
+            wire = Mock(); control = probe.Control(wire); control.latest = pending
+            binding = control.bind(pending)
+            wire.recv.side_effect = [json.dumps(pending), json.dumps(base)]
+            self.assertEqual(probe.wait_status(control, lambda _: True, time.monotonic() + 1, binding=binding), base)
+            self.assertTrue(control.ai_established)
+            with self.assertRaisesRegex(probe.ProbeError, 'control-binding-unconfirmed'):
+                control.bind(base)  # No failure-time rebind.
+            for field, value in (('call_record_id', ''), ('connection_generation', True)):
+                changed = copy.deepcopy(pending); changed['binding'][field] = value
+                with self.subTest(unbound=field), self.assertRaises(probe.ProbeError) as failure:
+                    probe.Control(Mock()).bind(changed)
+                self.assertEqual(str(failure.exception), 'control-binding-unconfirmed')
+                self.assertNotIn('private-fixture-id', json.dumps(failure.exception.diagnostic))
+            changed = copy.deepcopy(pending); changed['binding']['owner'] = 'human'
+            with self.assertRaisesRegex(probe.ProbeError, 'call-binding-changed'):
+                probe.Control(Mock()).bind(changed)
+            bad_cases = []
+            for field, value in (('call_record_id', 'other-secret-id'), ('connection_generation', 8),
+                                 ('connection_generation', True), ('owner', 'human'), ('owner', 'pending')):
+                changed = copy.deepcopy(base); changed['binding'][field] = value
+                bad_cases.append((field, changed, 'call-binding-changed'))
+            changed = copy.deepcopy(base); changed['state'] = 'ended'
+            bad_cases.append(('ended', changed, 'call-state-ended'))
+            changed = copy.deepcopy(base); changed['private_proxy']['state'] = 'frozen'
+            bad_cases.append(('frozen', changed, 'private-proxy-not-applied'))
+            changed = copy.deepcopy(base); changed['private_proxy']['revision'] = 2
+            bad_cases.append(('older', changed, 'proxy-revision-regressed'))
+            changed = copy.deepcopy(base); changed['private_proxy']['revision'] = None
+            bad_cases.append(('missing', changed, 'proxy-revision-unconfirmed'))
+            for name, changed, reason in bad_cases:
+                with self.subTest(guard=name):
+                    wire = Mock(); control = probe.Control(wire); control.latest = base; control.bind(base)
+                    wire.recv.return_value = json.dumps(changed)
+                    with self.assertRaises(probe.ProbeError) as failure:
+                        probe.wait_status(control, lambda _: True, time.monotonic() + 1, binding=binding)
+                    self.assertEqual(str(failure.exception), reason)
+                    diagnostic = json.dumps(failure.exception.diagnostic)
+                    self.assertNotIn('private-fixture-id', diagnostic)
+                    self.assertNotIn('other-secret-id', diagnostic)
+                    wire.send.assert_not_called()
+            # Statuses arriving before an action result must be checked too.
+            wire = Mock(); control = probe.Control(wire); control.latest = base; control.bind(base)
+            changed = copy.deepcopy(base); changed['binding']['owner'] = 'human'
+            wire.recv.return_value = json.dumps(changed)
+            with self.assertRaisesRegex(probe.ProbeError, 'call-binding-changed'):
+                control.action('proxy-send', base, time.monotonic() + 1, 'private-fixture-text')
+            self.assertEqual(wire.send.call_count, 1)
 
         def test_private_responses_public_setup_runner_fake_https_and_stop(self):
             """Real setup, runner and Rust call boundary; only network peers are synthetic."""
