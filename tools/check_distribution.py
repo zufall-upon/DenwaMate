@@ -2,6 +2,7 @@
 """Non-billing checks for distribution gates, Git input and archive layout."""
 import ast
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -405,6 +406,18 @@ class DistributionTests(unittest.TestCase):
                 (other / 'keep').write_text('other version')
                 env = {**os.environ, 'HOME': str(home), 'DENWAMATE_INSTALL_ROOT': str(root),
                        'DENWAMATE_PRIVATE': str(private), 'PYTHONDONTWRITEBYTECODE': '1'}
+                # A newly provisioned or cache-cleaned OS need not have any APT
+                # indexes. Never prime or modify the host indexes for install.
+                apt_lists = home / 'empty apt lists'
+                apt_lists.mkdir(mode=0o700)
+                apt_config = home / 'empty apt.conf'
+                apt_config.write_text('Dir::State::Lists ' + json.dumps(str(apt_lists)) + ';\n'
+                                      'Dir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n')
+                env['APT_CONFIG'] = str(apt_config)
+                def index_state():
+                    return {str(path): (path.stat().st_ino, path.stat().st_size, path.stat().st_mtime_ns)
+                            for path in Path('/var/lib/apt/lists').rglob('*') if path.is_file()}
+                system_indexes = index_state()
                 env.pop('DENWAMATE_RUNTIME', None)
                 if prior_runtime:
                     env['DENWAMATE_RUNTIME'] = str(prior_runtime)
@@ -579,6 +592,8 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertFalse(installed.exists())
                 self.assertEqual(run(package / 'uninstall.sh').returncode, 0)
+                self.assertEqual(list(apt_lists.iterdir()), [])
+                self.assertEqual(index_state(), system_indexes)
                 self.assertEqual((other / 'keep').read_text(), 'other version')
                 for name in ('budget-private/baseline.json', 'budget-private/ledger.json',
                              'recordings/recording.wav', 'history/history.json', 'settings/.env'):
@@ -674,17 +689,24 @@ class DistributionTests(unittest.TestCase):
         def select(args, **kwargs):
             if args[:2] == ['ldconfig', '-p']:
                 return subprocess.CompletedProcess(args, 0, stdout='libcap.so.2 (libc6,x86-64) => /broken/libcap.so.2\n')
-            if args[:2] == ['apt-get', 'download']:
-                selection.extend(args[2:])
-                raise subprocess.CalledProcessError(1, args)
             self.fail('unexpected dependency selection command')
-        with patch.object(installer_deps.subprocess, 'run', side_effect=select):
-            with self.assertRaises(subprocess.CalledProcessError):
+        def refuse_download(directory, packages):
+            selection.extend(package for package, _ in packages)
+            raise RuntimeError('stop after dependency selection')
+        with patch.object(installer_deps.subprocess, 'run', side_effect=select), \
+                patch.object(installer_deps, 'download_debs', side_effect=refuse_download):
+            with self.assertRaisesRegex(RuntimeError, 'stop after dependency selection'):
                 installer_deps.prepare_runtime(isolated)
         self.assertIn('liburiparser1=0.9.8+dfsg-2build1', selection)
         self.assertNotIn('libcap2=1:2.75-10ubuntu2', selection)
         self.assertFalse((isolated / '.sortie-env/runtime').exists())
         self.assertEqual((runtime / 'sentinel').read_text(), 'preserve')
+        with patch.object(installer_deps.subprocess, 'run', side_effect=select) as commands, \
+                patch.object(installer_deps.urllib.request, 'urlopen', return_value=io.BytesIO(b'altered package')):
+            with self.assertRaisesRegex(RuntimeError, 'package hash mismatch'):
+                installer_deps.prepare_runtime(isolated)
+        self.assertEqual([call.args[0] for call in commands.call_args_list], [['ldconfig', '-p']])
+        self.assertFalse((isolated / '.sortie-env/runtime').exists())
 
         # Preserve loader diagnostics from an incompatible existing runtime.
         broken = self.root / 'broken runtime'

@@ -19,6 +19,25 @@ APT_PACKAGES = (
     'asterisk=1:22.5.2~dfsg+~cs6.15.60671435-1',
     'asterisk-modules=1:22.5.2~dfsg+~cs6.15.60671435-1',
 )
+# Exact Ubuntu pool paths for the already-pinned packages. Downloads do not
+# require local APT indexes or run update hooks against the host OS.
+PACKAGE_PATHS = {
+    APT_PACKAGES[0]: 'pool/universe/a/asterisk/asterisk_22.5.2~dfsg+~cs6.15.60671435-1_amd64.deb',
+    APT_PACKAGES[1]: 'pool/universe/a/asterisk/asterisk-modules_22.5.2~dfsg+~cs6.15.60671435-1_amd64.deb',
+    'liburiparser1=0.9.8+dfsg-2build1': 'pool/universe/u/uriparser/liburiparser1_0.9.8+dfsg-2build1_amd64.deb',
+    'libxml2-16=2.15.2+dfsg-0.1ubuntu0.3': 'pool/main/libx/libxml2/libxml2-16_2.15.2+dfsg-0.1ubuntu0.3_amd64.deb',
+    'libxslt1.1=1.1.45-0.1': 'pool/main/libx/libxslt/libxslt1.1_1.1.45-0.1_amd64.deb',
+    'libjansson4=2.14-2build4': 'pool/main/j/jansson/libjansson4_2.14-2build4_amd64.deb',
+    'libsqlite3-0=3.46.1-9ubuntu0.3': 'pool/main/s/sqlite3/libsqlite3-0_3.46.1-9ubuntu0.3_amd64.deb',
+    'libedit2=3.1-20251016-1': 'pool/main/libe/libedit/libedit2_3.1-20251016-1_amd64.deb',
+    'libffi8=3.5.2-4': 'pool/main/libf/libffi/libffi8_3.5.2-4_amd64.deb',
+    'libbsd0=0.12.2-2build2': 'pool/main/libb/libbsd/libbsd0_0.12.2-2build2_amd64.deb',
+    'libmd0=1.1.0-2build4': 'pool/main/libm/libmd/libmd0_1.1.0-2build4_amd64.deb',
+    'libcap2=1:2.75-10ubuntu2': 'pool/main/libc/libcap2/libcap2_2.75-10ubuntu2_amd64.deb',
+    'libzstd1=1.5.7+dfsg-3': 'pool/main/libz/libzstd/libzstd1_1.5.7+dfsg-3_amd64.deb',
+    'libtinfo6=6.6+20251231-1': 'pool/main/n/ncurses/libtinfo6_6.6+20251231-1_amd64.deb',
+    'zlib1g=1:1.3.dfsg+really1.3.1-1ubuntu3.2': 'pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.1-1ubuntu3.2_amd64.deb',
+}
 # Only absent SONAMEs are added. Existing, possibly incompatible libraries are
 # never described as missing or replaced; runtime validation still fails closed.
 OPTIONAL_LIBS = (
@@ -108,6 +127,17 @@ def runtime_ok(runtime):
     return True
 
 
+def download_debs(directory, packages):
+    for package, expected in packages:
+        path = PACKAGE_PATHS[package]
+        with urllib.request.urlopen('https://archive.ubuntu.com/ubuntu/' + path, timeout=45) as response:
+            content = response.read(16_000_001)
+        if len(content) > 16_000_000 or hashlib.sha256(content).hexdigest() != expected:
+            fail('Downloaded package hash mismatch or oversized download: ' + package)
+        with (directory / path.rsplit('/', 1)[1]).open('xb') as output:
+            output.write(content)
+
+
 def prepare_runtime(private):
     base = private / '.sortie-env'
     private_dir(base)
@@ -128,8 +158,7 @@ def prepare_runtime(private):
         cache = subprocess.run(['ldconfig', '-p'], check=True, capture_output=True, text=True, timeout=20).stdout
         available = {line.split()[0] for line in cache.splitlines() if '=>' in line}
         missing = [(package, sha) for soname, package, sha in OPTIONAL_LIBS if soname not in available]
-        subprocess.run(['apt-get', 'download', *APT_PACKAGES, *(item[0] for item in missing)],
-                       cwd=downloads, check=True, timeout=300)
+        download_debs(downloads, [*zip(APT_PACKAGES, PACKAGES.values()), *missing])
         expected_hashes = set(PACKAGES.values()) | {item[1] for item in missing}
         files = sorted(downloads.iterdir())
         actual_hashes = {hashlib.sha256(path.read_bytes()).hexdigest() for path in files if path.is_file()}
