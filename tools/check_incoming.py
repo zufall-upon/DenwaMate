@@ -7249,6 +7249,29 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.assertGreater(max(polls), 299)
         self.assertTrue(receipt['owned_pbx_stopped'])
 
+    def test_private_startup_wait_bounds_each_stage_and_reports_which_timed_out(self):
+        from voice_ai import StartupDiagnostics
+        for primary, sideband, expected in ((False, True, 'primary_start_timeout'),
+                                            (True, False, 'sideband_start_timeout'),
+                                            (True, True, None)):
+            with self.subTest(primary=primary, sideband=sideband):
+                diagnostic = StartupDiagnostics()
+                peer = SimpleNamespace(reflection_selected=True, primary_started=Mock(), startup_ready=Mock(),
+                                       ai=SimpleNamespace(startup_diagnostic=diagnostic))
+                peer.primary_started.wait.return_value = primary
+                peer.startup_ready.wait.return_value = sideband
+                self.assertEqual(trial.wait_for_peer_startup(peer), primary and sideband)
+                peer.primary_started.wait.assert_called_once_with(2)
+                if primary: peer.startup_ready.wait.assert_called_once_with(2)
+                else: peer.startup_ready.wait.assert_not_called()
+                self.assertEqual(diagnostic.snapshot()['failure'], expected)
+        diagnostic = StartupDiagnostics()
+        peer = SimpleNamespace(reflection_selected=False, startup_ready=Mock(),
+                               ai=SimpleNamespace(startup_diagnostic=diagnostic))
+        peer.startup_ready.wait.return_value = False
+        self.assertFalse(trial.wait_for_peer_startup(peer))
+        self.assertEqual(diagnostic.snapshot()['failure'], 'timeout')
+
     def test_short_private_incoming_deadlines_include_admission_and_gate_startup(self):
         args = live_trial.parser().parse_args(self.live_arguments())
         args.max_elapsed, args.max_usage_seconds = 120, 120

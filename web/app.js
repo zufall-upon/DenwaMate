@@ -865,7 +865,8 @@ function setupRender(status, ok = true) {
       const stages = {connect_attempt: "接続試行", ws_established: "WS確立", session_start_sent: "session.start送信", session_started: "session.started受信"};
       const failures = {timeout: "時間切れ", dns: "DNS", tls: "TLS", connection_refused: "接続拒否",
         http_rejected: "HTTP拒否", session_rejected: "session開始拒否", thread_start: "開始処理失敗",
-        sideband_unavailable: "観測用接続の開始失敗", unknown: "不明"};
+        sideband_unavailable: "観測用接続の開始失敗", primary_start_timeout: "session開始の時間切れ",
+        sideband_start_timeout: "観測用接続の準備時間切れ", unknown: "不明"};
       const stage = Object.hasOwn(stages, d.stage) ? stages[d.stage] : "未観測";
       const failure = Object.hasOwn(failures, d.failure) ? failures[d.failure] : "未確認";
       output += ` / 到達: ${stage} / 接続診断: ${failure}`;

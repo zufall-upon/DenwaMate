@@ -42,6 +42,22 @@ NO_RESPONSE_IDLE_SECONDS = 18.0  # Provisional consultation value, not a user de
 NO_RESPONSE_SEND_SECONDS = 12.0  # Existing announcement-observation window.
 
 
+def wait_for_peer_startup(peer):
+    """Bound primary start and the one optional attachment separately."""
+    if getattr(peer, 'reflection_selected', False):
+        if not peer.primary_started.wait(2):
+            peer.ai.startup_diagnostic.fail(code='primary_start_timeout')
+            return False
+        if not peer.startup_ready.wait(2):
+            peer.ai.startup_diagnostic.fail(code='sideband_start_timeout')
+            return False
+        return True
+    if not peer.startup_ready.wait(2):
+        peer.ai.startup_diagnostic.fail(code='timeout')
+        return False
+    return True
+
+
 class NoResponseWatch:
     """Per-call observation, not an assertion that the caller is silent or heard us."""
     def __init__(self, observation):
@@ -1612,10 +1628,11 @@ permit=127.0.0.1/255.255.255.255
                 reserved = None  # The peer now owns this socket.
                 self.resources["ai"] = ai
                 self.setup_reception(ai, control_port)
-            startup_ready = ai.startup_ready.wait(2)
-            if not startup_ready:
-                ai.ai.startup_diagnostic.fail(code="timeout")
-            elif ai.route_error or ai.ai.state != "active":
+            # The primary session and its one optional sideband attachment
+            # have separate bounded startup phases. The enclosing media and
+            # cleanup deadlines still bound the complete trial.
+            startup_ready = wait_for_peer_startup(ai)
+            if startup_ready and (ai.route_error or ai.ai.state != "active"):
                 ai.ai.startup_diagnostic.fail(code="unknown")
             if not startup_ready or ai.route_error or ai.ai.state != "active":
                 raise RuntimeError("incoming AI media not ready")

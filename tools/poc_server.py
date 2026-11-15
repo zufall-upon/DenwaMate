@@ -410,8 +410,10 @@ class LiveMediaPeer:
         self.live_input_voiced_frames = 0
         self.live_input_last_voiced = None
         self.sender_stopped = threading.Event()
+        self.primary_started = threading.Event()
         self.startup_ready = threading.Event()
         if self.ai.state == "active":
+            self.primary_started.set()
             self.startup_ready.set()
         self.initialized = threading.Event()
         self.sender = threading.Thread(target=self.send_input, daemon=True)
@@ -747,16 +749,21 @@ class LiveMediaPeer:
                 self.gate(description, fault_code='live-receive', fault_exception=error)
                 return
             if event.kind == "started":
+                self.primary_started.set()
                 if self.reflection_selected:
                     try:
                         # One factory invocation only, for this session ID. The
                         # sideband receiver ignores duplicated tool/usage events.
                         self._attach_reflection()
                     except Exception:
-                        # This is a local fixed classification, not the provider's
-                        # response, an exception message, or a retry decision.
-                        self.ai.startup_diagnostic.fail(code='sideband_unavailable')
-                        self.gate('reflected Live route unavailable', fault_code='live-receive')
+                        # An attachment retired by an earlier gate is not a
+                        # provider failure. Never retain an exception message.
+                        with self.lock:
+                            active = self.active
+                            if active:
+                                self.ai.startup_diagnostic.fail(code='sideband_unavailable')
+                        if active:
+                            self.gate('reflected Live route unavailable', fault_code='live-receive')
                         return
                 self.startup_ready.set()
             if event.kind == "closed":
@@ -779,7 +786,10 @@ class LiveMediaPeer:
         if self.sender.is_alive() and hasattr(self.transport, "abort"):
             self.transport.abort()
             self.sender.join(timeout=1)
-        self.receiver.join(timeout=1)
+        # The receiver may be finishing the one bounded sideband connect
+        # (open_timeout=1.5s). Allow it to relinquish recv before abandoning
+        # the close/usage drain; the wait remains bounded within cleanup.
+        self.receiver.join(timeout=2)
         if self.sender.is_alive():
             self.error = self.error or "mock Live sender did not stop"
             self.ai.state = "finalization-unconfirmed"
@@ -841,6 +851,7 @@ class LiveMediaPeer:
             # locks. The receiver/finalizer retires pending results after the
             # immediate local gate, before session.close.
             self.ai.stop_audio(resolve_pending=False)
+            self.primary_started.set()
             self.startup_ready.set()
             self.receive_stopped.set()
             self.sender_stopped.set()

@@ -43,6 +43,88 @@ class MemoryTransport:
 
 
 class LiveContractTests(unittest.TestCase):
+    def test_startup_wait_combines_primary_and_sideband_delays(self):
+        import poc_server
+        transport = poc_server.MockLiveTransport()
+        original_send = transport.send
+        timers = []
+        attaches = []
+        def send(value):
+            if json.loads(value)['type'] == 'session.start':
+                timer = threading.Timer(.9, lambda: transport.emit(
+                    {'type': 'session.started', 'session': {'id': 'loopback-mock'}}))
+                timers.append(timer)
+                timer.start()
+                return
+            return original_send(value)
+        transport.send = send
+        adapter = OpenAILiveAdapter(transport)
+        class SilentSideband:
+            def __init__(self): self.closed = threading.Event()
+            def recv(self, timeout):
+                self.closed.wait(timeout)
+                raise TimeoutError('fixture poll')
+            def close(self): self.closed.set()
+        def attach(_session_id):
+            attaches.append(1)
+            threading.Event().wait(1.25)  # Below the real attach's 1.5s bound.
+            return SilentSideband()
+        adapter.private_reflection_connect = attach
+        peer = poc_server.LiveMediaPeer(adapter_factory=lambda: adapter, wait_started=False,
+                                        backend_model='gpt-6-luna', private_proxy_enabled=True, live_greeting=False)
+        try:
+            self.assertFalse(peer.startup_ready.wait(2))
+            self.assertTrue(peer.startup_ready.wait(2))
+            self.assertEqual(attaches, [1])
+            self.assertTrue(peer.active)
+        finally:
+            peer.close()
+            for timer in timers: timer.join()
+
+    def test_close_drains_after_bounded_sideband_attach_is_retired(self):
+        import poc_server
+        entered, release = threading.Event(), threading.Event()
+        sent = []
+        transport = poc_server.MockLiveTransport()
+        # Keep this case focused on the attach/close race, not a full primary
+        # audio queue while the intentionally blocked receiver owns recv.
+        transport.produce = lambda: transport.stop.wait()
+        original_send = transport.send
+        def send(value):
+            sent.append(json.loads(value)['type'])
+            return original_send(value)
+        transport.send = send
+        adapter = OpenAILiveAdapter(transport)
+        class SilentSideband:
+            def __init__(self): self.closed = threading.Event()
+            def recv(self, timeout):
+                self.closed.wait(timeout)
+                raise TimeoutError('fixture poll')
+            def close(self): self.closed.set()
+        def attach(_session_id):
+            entered.set()
+            if not release.wait(1.8):
+                raise TimeoutError('fixture attachment timeout')
+            return SilentSideband()
+        adapter.private_reflection_connect = attach
+        peer = poc_server.LiveMediaPeer(adapter_factory=lambda: adapter, wait_started=False,
+                                        backend_model='gpt-6-luna', private_proxy_enabled=True, live_greeting=False)
+        try:
+            self.assertTrue(entered.wait(2))
+            peer.gate()
+            peer.finalizer.join(1.2)
+            self.assertTrue(peer.finalizer.is_alive(), 'bounded attach was abandoned before the close drain')
+            release.set()
+            peer.finalizer.join(3)
+            self.assertFalse(peer.finalizer.is_alive())
+            self.assertEqual(sent.count('session.close'), 1)
+            self.assertTrue(adapter.finalized)
+            self.assertEqual(adapter.startup_diagnostic.snapshot()['failure'], None)
+            self.assertIsNone(peer.error)
+        finally:
+            release.set()
+            peer.close()
+
     def test_sideband_attach_failure_keeps_only_safe_startup_classification(self):
         import poc_server
         secret = 'fixture-secret-in-provider-error'

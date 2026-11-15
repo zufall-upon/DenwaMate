@@ -438,7 +438,8 @@ REJECTION_RESULTS = {"error:revision": "revision", "error:evidence": "evidence_r
 
 STARTUP_STAGES = ("connect_attempt", "ws_established", "session_start_sent", "session_started")
 STARTUP_FAILURES = frozenset(("timeout", "dns", "tls", "connection_refused", "http_rejected",
-                              "session_rejected", "thread_start", "sideband_unavailable", "unknown"))
+                              "session_rejected", "thread_start", "sideband_unavailable",
+                              "primary_start_timeout", "sideband_start_timeout", "unknown"))
 
 
 def observed_responses_reached(status, limit):

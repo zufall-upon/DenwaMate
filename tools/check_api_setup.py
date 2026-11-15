@@ -1276,11 +1276,21 @@ if __name__ == "__main__":
                 send = transport.send
                 def capture(message):
                     live_commands.append(json.loads(message))
+                    if json.loads(message)['type'] == 'session.start':
+                        # Each stage is within its own bound, but their sum is
+                        # greater than the old combined two-second wait.
+                        timer = threading.Timer(1.15, lambda: send(message))
+                        timer.daemon = True
+                        timer.start()
+                        return
                     return send(message)
                 transport.send = capture
                 adapter = app.OpenAILiveAdapter(transport)
                 def attach(session_id):
                     sideband_calls.append(session_id)
+                    self.assertEqual(len(transport.inputs), 0)
+                    threading.Event().wait(1.25)  # Under the actual 1.5s attach bound.
+                    self.assertEqual(len(transport.inputs), 0)
                     return SilentSideband()
                 adapter.private_reflection_connect = attach
                 return adapter
