@@ -39,6 +39,8 @@ try {
         if ($global:Calls.Count -ne 1) { throw }
     }
     if ($global:Calls.Count -ne 1) { throw 'Failure launched an action' }
+    # The expected failed lookup leaves LASTEXITCODE set for the CI shell.
+    $global:LASTEXITCODE = 0
     Write-Host 'Windows PowerShell bridges: simulated WSL command only; real WSL2 is not tested.'
 } finally {
     Remove-Item -LiteralPath $destination -Recurse -Force -ErrorAction SilentlyContinue
