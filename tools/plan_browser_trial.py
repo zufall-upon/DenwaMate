@@ -23,10 +23,10 @@ def _capture_observation(plan, budget):
         return
     # Capturing a still-confirmed observation does not validate or register a
     # plan. The public submit entrypoint below is unconditionally unavailable.
+    # A rejected plan does not invalidate a separately reconciled observation.
     if (not isinstance(budget, dict) or budget.get('ledger_status') != 'ready' or
             budget.get('pending_attempts') != 0 or
-            budget.get('reason') not in ('plan_unconfirmed', 'within_plan', 'insufficient') or
-            (budget.get('plan_registration') or {}).get('status') == 'unconfirmed'):
+            budget.get('reason') not in ('plan_unconfirmed', 'within_plan', 'insufficient')):
         raise ValueError('current provider observation unavailable or unconfirmed')
     try:
         current = {key: budget['reconciliation'][key] for key in api_budget.OBSERVATION_FIELDS}

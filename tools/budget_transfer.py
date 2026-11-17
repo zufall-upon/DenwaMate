@@ -97,12 +97,12 @@ def build_transfer(ledger):
                 any(isinstance(item.get('plan'), dict) and 'successor' in item['plan'] for item in observations)):
             raise ValueError('successor history requires the source ledger')
         converted = [_observation(item) for item in observations]
-        portable = {'version': 6 if data['version'] == 6 else 5, 'attempts': copy.deepcopy(data['attempts']),
+        portable = {'version': data['version'] if data['version'] in (6, 7) else 5, 'attempts': copy.deepcopy(data['attempts']),
                     'times': copy.deepcopy(data.get('times', {})),
                     'reconciliation': converted[-1], 'developer_plan': None,
                     'reconciliation_history': converted[:-1],
                     'consumed_risk_plans': copy.deepcopy(data.get('consumed_risk_plans', []))}
-        if data['version'] == 6:
+        if data['version'] in (6, 7):
             portable['private_journals'] = copy.deepcopy(data['private_journals'])
         api_budget._validate(portable)
         metadata = [{'coverage_evidence_sha256': _digest(item['coverage_evidence']),
@@ -118,7 +118,7 @@ def _validate_transfer(item):
         raise ValueError('invalid transfer format')
     data = item['ledger']
     api_budget._validate(data)
-    if (data['version'] not in (5, 6) or data['developer_plan'] is not None or data['reconciliation'] is None or
+    if (data['version'] not in (5, 6, 7) or data['developer_plan'] is not None or data['reconciliation'] is None or
             any(record['status'] != 'finished' for record in data['attempts'])):
         raise ValueError('invalid transfer state')
     observations = [*data['reconciliation_history'], data['reconciliation']]

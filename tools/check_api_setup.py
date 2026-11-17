@@ -4671,6 +4671,8 @@ if __name__ == "__main__":
         def test_external_browser_user_private_choice_is_captured(self):
             """A later selection does not change the admitted per-call capability."""
             from datetime import datetime, timezone
+            import budget_transfer
+            import copy
             for selected in (False, True):
                 with self.subTest(private_proxy=selected):
                     ledger = api_budget.BudgetLedger(self.root / ('normal-private' if selected else 'normal-default'))
@@ -4680,9 +4682,25 @@ if __name__ == "__main__":
                         observed.append((args.incoming_private_proxy, capability is not None,
                                          hooks.get('browser_user_operation')))
                         if capability is not None:
-                            capability.reserve()
-                        return {'reason': 'test-stop', 'finalization': 'not-started',
-                                'connection_attempts': 0, 'usage_seconds': None, 'backend_usage': []}
+                            normal = hooks.get('browser_user_operation') is True
+                            # The normal public caller must survive the old four
+                            # leases; the legacy caller must still stop at four.
+                            calls = 6 if normal else 4
+                            for index in range(calls):
+                                lease = capability.reserve()
+                                self.assertFalse(hooks['stop_event'].is_set())
+                                if index < calls - 1:
+                                    capability.settle(lease, {'response_id': f'fixture-{normal}-{index}',
+                                        'usage': {'input_tokens': 20, 'output_tokens': 3, 'total_tokens': 23,
+                                                  'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0}}})
+                            if not normal:
+                                with self.assertRaises(ValueError):
+                                    capability.reserve()
+                                self.assertTrue(hooks['stop_event'].is_set())
+                        return {'reason': 'test-stop',
+                                'finalization': 'closed' if capability is not None else 'not-started',
+                                'connection_attempts': 1 if capability is not None else 0,
+                                'usage_seconds': 1 if capability is not None else None, 'backend_usage': []}
                     port = app.lab.reserve_port(socket.SOCK_STREAM)
                     origin = f'http://127.0.0.1:{port}'
                     with patch('api_budget._now', return_value=datetime(2026, 11, 18, tzinfo=timezone.utc)), \
@@ -4702,6 +4720,23 @@ if __name__ == "__main__":
                                     elapsed=0, usage=0, source='external-pcm', external_audio_consent=True,
                                     managed_audio=False, browser_audio=True, budget_mode='browser-user-operation',
                                     external_cost_confirmed=True, private_proxy=selected)
+                                before = None
+                                if selected:
+                                    # A real v6 fixture journal and spent marker
+                                    # must survive the normal-mode upgrade intact.
+                                    with patch('api_budget._now', return_value=datetime(2026, 11, 15, tzinfo=timezone.utc)):
+                                        old = request('prepare', settings={**values, 'elapsed': 300, 'usage': 420,
+                                            'budget_mode': api_budget.EXTERNAL_SELF_CONFIRMATION})
+                                        self.assertTrue(old['ok'])
+                                        self.assertTrue(request('start', nonce=old['preparation_nonce'])['ok'])
+                                        server.setup.thread.join(5)
+                                        self.assertFalse(server.setup.thread.is_alive())
+                                        self.assertEqual(server.setup.result['reason'], 'test-stop')
+                                        self.assertTrue(server.setup.result['budget_recorded'])
+                                        before = json.loads((ledger.directory / 'ledger.json').read_text())
+                                        self.assertEqual(before['version'], 6)
+                                        self.assertEqual(next(iter(before['private_journals'].values()))['max_calls'], 4)
+                                        self.assertTrue(request('reset')['ok'])
                                 prepared = request('prepare', settings=values)
                                 self.assertTrue(prepared['ok'])
                                 values['private_proxy'] = not selected
@@ -4711,21 +4746,53 @@ if __name__ == "__main__":
                                 self.assertIsNone(args.max_usage_seconds)
                                 args.budget_mode = api_budget.EXTERNAL_SELF_CONFIRMATION
                                 self.assertFalse(request('start', nonce=prepared['preparation_nonce'])['ok'])
-                                self.assertEqual(observed, [])
+                                self.assertEqual(observed, [(True, True, None)] if selected else [])
                                 args.budget_mode = api_budget.BROWSER_USER_OPERATION
                                 self.assertTrue(request('start', nonce=prepared['preparation_nonce'])['ok'])
                                 server.setup.thread.join(5)
                                 self.assertFalse(server.setup.thread.is_alive())
-                                self.assertEqual(observed, [(selected, selected, True)])
+                                expected = ([(True, True, None)] if selected else []) + [(selected, selected, True)]
+                                self.assertEqual(observed, expected)
+                                self.assertEqual(server.setup.result['reason'], 'test-stop')
                                 self.assertTrue(server.setup.result['budget_recorded'])
                                 data = json.loads((ledger.directory / 'ledger.json').read_text())
                                 journals = data.get('private_journals', {})
                                 self.assertEqual(bool(journals), selected)
                                 if selected:
-                                    journal = next(iter(journals.values()))
+                                    self.assertEqual(data['version'], 7)
+                                    self.assertEqual(data['attempts'][:-1], before['attempts'])
+                                    for ident, old_journal in before['private_journals'].items():
+                                        self.assertEqual(journals[ident], old_journal)
+                                    self.assertEqual((ledger.directory / 'external-self-confirmation-v1').read_bytes(), b'reserved-v1')
+                                    journal = journals[data['attempts'][-1]['id']]
+                                    self.assertEqual(journal['mode'], api_budget.BROWSER_USER_OPERATION)
+                                    self.assertIsNone(journal['max_calls'])
                                     self.assertTrue(journal['sealed'])
-                                    self.assertEqual(len(journal['attempts']), 1)
-                                    self.assertFalse(journal['attempts'][0]['settled'])
+                                    self.assertEqual(len(journal['attempts']), 6)
+                                    self.assertEqual([entry['settled'] for entry in journal['attempts']], [True] * 5 + [False])
+                                    view = ledger.snapshot()['attempt_observations'][-1]
+                                    self.assertEqual(view['private_responses_attempts'], 6)
+                                    self.assertTrue(view['private_responses_unconfirmed'])
+                                    self.assertTrue(view['response_records_partial'])
+                                    for change in ({'mode': 'unknown'}, {'max_calls': 4}):
+                                        invalid = copy.deepcopy(data)
+                                        invalid['private_journals'][data['attempts'][-1]['id']].update(change)
+                                        with self.assertRaises(ValueError):
+                                            api_budget._validate(invalid)
+                                    invalid = copy.deepcopy(data)
+                                    invalid['version'] = 6
+                                    with self.assertRaises(ValueError):
+                                        api_budget._validate(invalid)
+                                    stamp = '2026-11-18T00:00:01Z'
+                                    with patch('api_budget._now', return_value=datetime(2026, 11, 18, 0, 0, 1, tzinfo=timezone.utc)):
+                                        ledger.reconcile(self.aggregate_fixture(ledger, period_end=stamp, observed_at=stamp))
+                                    transfer = self.root / 'normal-observations.json'
+                                    digest, count = budget_transfer.export_transfer(ledger, transfer)
+                                    imported = api_budget.BudgetLedger(self.root / 'normal-import')
+                                    self.assertEqual(budget_transfer.import_transfer(imported, transfer, digest), count)
+                                    reread = json.loads((imported.directory / 'ledger.json').read_text())
+                                    self.assertEqual(reread['version'], 7)
+                                    self.assertEqual(reread['private_journals'], journals)
                         finally:
                             server.shutdown()
                             thread.join(3)

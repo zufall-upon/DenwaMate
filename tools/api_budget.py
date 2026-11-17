@@ -446,7 +446,7 @@ def _successor_parent(plan, data):
     successor = plan.get('successor')
     parent = _prior_risk_plan(data)
     current = data.get('reconciliation')
-    if (data.get('version') != 6 or not records or not parent or
+    if (data.get('version') not in (6, 7) or not records or not parent or
             not isinstance(successor, dict) or successor.get('parent_revision') != parent['revision'] or
             successor.get('prior_attempt_id') != ids[-1] or plan['record_ids'] != ids or
             not (_risk_plan_identities(parent) & set(data.get('consumed_risk_plans', []))) or
@@ -949,7 +949,7 @@ def _validate(data):
     elif data['version'] == 5 and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan',
                                                 'reconciliation_history', 'consumed_risk_plans'}:
         pass
-    elif data['version'] == 6 and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan',
+    elif data['version'] in (6, 7) and set(data) == {'version', 'attempts', 'times', 'reconciliation', 'developer_plan',
                                                 'reconciliation_history', 'consumed_risk_plans', 'private_journals'}:
         pass
     else:
@@ -986,7 +986,7 @@ def _validate(data):
                     not isinstance(item['id_hash'], str) or not re.fullmatch(r'[0-9a-f]{64}', item['id_hash']) or
                     any(item[name] is not None and _count(item[name]) is None for name in TOKEN_FIELDS)):
                 raise ValueError('invalid budget ledger')
-    if data['version'] in (2, 3, 4, 5, 6):
+    if data['version'] in (2, 3, 4, 5, 6, 7):
         times = data['times']
         if not isinstance(times, dict) or set(times) - seen:
             raise ValueError('invalid attempt timestamps')
@@ -1001,31 +1001,40 @@ def _validate(data):
                 raise ValueError('invalid attempt timestamps')
         if data['reconciliation'] is not None:
             _validate_reconciliation(data['reconciliation'], records)
-        if data['version'] in (3, 4, 5, 6) and data['developer_plan'] is not None:
+        if data['version'] in (3, 4, 5, 6, 7) and data['developer_plan'] is not None:
             _developer_plan(data['developer_plan'])
-        if data['version'] in (4, 5, 6):
+        if data['version'] in (4, 5, 6, 7):
             history = data['reconciliation_history']
             if not isinstance(history, list) or len(history) > MAX_RECORDS:
                 raise ValueError('invalid reconciliation history')
             for item in history:
                 _validate_reconciliation(item, records)
-        if data['version'] in (5, 6):
+        if data['version'] in (5, 6, 7):
             consumed = data['consumed_risk_plans']
             if (not isinstance(consumed, list) or len(consumed) > MAX_RECORDS or
                     any(not isinstance(ident, str) or not re.fullmatch(r'[0-9a-f]{64}', ident) for ident in consumed) or
                     len(set(consumed)) != len(consumed)):
                 raise ValueError('invalid consumed risk plans')
-        if data['version'] == 6:
+        if data['version'] in (6, 7):
             journals = data['private_journals']
             if not isinstance(journals, dict) or set(journals) - seen:
                 raise ValueError('invalid private Responses journals')
             for ident, journal in journals.items():
                 record = next(record for record in records if record['id'] == ident)
-                if (not isinstance(journal, dict) or set(journal) != {'max_calls', 'input_bytes', 'input_tokens', 'output_tokens', 'sealed', 'attempts'} or
-                        type(journal['max_calls']) is not int or not 1 <= journal['max_calls'] <= 64 or
+                # v7 adds only explicitly tagged normal journals. Existing
+                # v6 trial journals retain their exact bounded representation.
+                normal = (data['version'] == 7 and isinstance(journal, dict) and
+                          journal.get('mode') == BROWSER_USER_OPERATION)
+                fields = {'max_calls', 'input_bytes', 'input_tokens', 'output_tokens', 'sealed', 'attempts'}
+                if normal:
+                    fields.add('mode')
+                if (not isinstance(journal, dict) or set(journal) != fields or
+                        (journal['max_calls'] is not None if normal else
+                         type(journal['max_calls']) is not int or not 1 <= journal['max_calls'] <= 64) or
                         any(type(journal[k]) is not int or not 1 <= journal[k] <= 1000000
                             for k in ('input_bytes', 'input_tokens', 'output_tokens')) or type(journal['sealed']) is not bool or
-                        not isinstance(journal['attempts'], list) or len(journal['attempts']) > journal['max_calls'] or
+                        not isinstance(journal['attempts'], list) or
+                        (not normal and len(journal['attempts']) > journal['max_calls']) or
                         (record['status'] == 'finished' and not journal['sealed'])):
                     raise ValueError('invalid private Responses journal')
                 leases = set()
@@ -1305,7 +1314,9 @@ class BudgetLedger:
         return self._locked(True, add)
 
     def _begin_locked(self, directory, data, active, model, backend_model, risk_identity=None, private_proxy=False,
-                      boundary_identity=None, *, external=False):
+                      boundary_identity=None, *, external=False, private_mode=None):
+        if private_mode is not None and (private_mode != BROWSER_USER_OPERATION or not external or not private_proxy):
+            raise ValueError('invalid private Responses mode')
         records = data['attempts']
         if ((not external and self._reconciliation_dirty(directory)) or active is not None or len(records) >= MAX_RECORDS or
                 any(record['status'] == 'pending' for record in records)):
@@ -1321,17 +1332,23 @@ class BudgetLedger:
             additions = list(dict.fromkeys(ident for ident in (risk_identity, boundary_identity) if ident is not None))
             if any(ident in consumed for ident in additions) or len(consumed) + len(additions) > MAX_RECORDS:
                 raise ValueError('historical risk plan already consumed')
-            data.update(version=6 if data['version'] == 6 else 5, developer_plan=data.get('developer_plan'),
+            data.update(version=data['version'] if data['version'] in (6, 7) else 5, developer_plan=data.get('developer_plan'),
                         reconciliation_history=data.get('reconciliation_history', []),
                         consumed_risk_plans=[*consumed, *additions])
         if private_proxy:
-            if data['version'] != 6:
+            if data['version'] not in (6, 7):
                 data.update(version=6, developer_plan=data.get('developer_plan'),
                             reconciliation_history=data.get('reconciliation_history', []),
                             consumed_risk_plans=data.get('consumed_risk_plans', []), private_journals={})
             data['private_journals'][ident] = {'max_calls': PRIVATE_RESPONSE_CALLS, 'input_bytes': PRIVATE_RESPONSE_INPUT_BYTES,
                                                'input_tokens': PRIVATE_RESPONSE_INPUT_TOKENS, 'output_tokens': OUTPUT_TOKENS,
                                                'sealed': False, 'attempts': []}
+            if private_mode == BROWSER_USER_OPERATION:
+                # Ordinary user opt-in is not an additional experimental grant.
+                # Keep pre-request persistence and all per-request safety bounds,
+                # but do not import the old trial's four-call allowance.
+                data['version'] = 7
+                data['private_journals'][ident].update(mode=private_mode, max_calls=None)
         self._write(directory, data)
         self._mark_active(directory, ident)
         return ident
@@ -1421,7 +1438,8 @@ class BudgetLedger:
                 raise ValueError('browser user operation unavailable')
             ident = self._begin_locked(directory, data, active, args.model, args.backend_model,
                                        private_proxy=getattr(args, 'incoming_private_proxy', False),
-                                       external=True)
+                                       external=True,
+                                       private_mode=BROWSER_USER_OPERATION if args.incoming_private_proxy else None)
             # A normal user call has no experiment response-count quota.
             return ident, None
         return self._locked(True, add, external=True)
@@ -1601,7 +1619,7 @@ class BudgetLedger:
                 raise ValueError('plan contradicts observed usage')
             if 'unconfirmed_bounds' in item and _unconfirmed_reserves(item, data['attempts'], data['times'], now, data.get('private_journals')) is None:
                 raise ValueError('unconfirmed attempt bounds do not apply')
-            data.update(version=data['version'] if data['version'] in (4, 5, 6) else 3, developer_plan=item)
+            data.update(version=data['version'] if data['version'] in (4, 5, 6, 7) else 3, developer_plan=item)
             self._write(directory, data)
             self._clear_plan_dirty(directory)
         return self._locked(True, save)
@@ -1676,7 +1694,7 @@ class BudgetLedger:
                         observed < _utc(old['observed_at']) or Decimal(str(item['amount'])) < Decimal(str(old['amount']))):
                 raise ValueError('scope or cumulative amount regressed')
             # Copy through JSON: the caller cannot mutate the durable evidence after validation.
-            if data['version'] not in (4, 5, 6):
+            if data['version'] not in (4, 5, 6, 7):
                 data.update(version=4, developer_plan=data.get('developer_plan'), reconciliation_history=[])
             if old is not None and old != item:
                 data['reconciliation_history'].append(old)
@@ -1699,7 +1717,8 @@ class BudgetLedger:
             journal = data.get('private_journals', {}).get(ident)
             if (active != ident or not journal or journal['sealed'] or
                     not any(r['id'] == ident and r['status'] == 'pending' for r in data['attempts']) or
-                    len(journal['attempts']) >= journal['max_calls'] or _runtime_fingerprint() != _LOADED_FINGERPRINT):
+                    (journal['max_calls'] is not None and len(journal['attempts']) >= journal['max_calls']) or
+                    _runtime_fingerprint() != _LOADED_FINGERPRINT):
                 raise ValueError('private Responses admission unavailable')
             token = secrets.token_hex(16)
             journal['attempts'].append({'id': token, 'settled': False, 'usage': None})
