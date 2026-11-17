@@ -1126,6 +1126,12 @@ function setupRender(status, ok = true) {
     setupBudget = status.phase === "idle" && !personalBrowserCapability && status.browser_user_budget ?
       status.browser_user_budget : status.budget;
   const oldTrial = setupBudget?.mode === "external-self-confirmation";
+  $("beginner-call-conditions").textContent =
+    "gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。" +
+    (oldTrial ? "この単回試験は接続後の会話300秒・usage420秒で停止を要求します。" :
+      setupBudget?.mode === "browser-user-operation" ? "通常利用では試験用の時間・応答回数上限を設けません。" :
+      "時間条件は設定を確認してください。") +
+    "接続は今回の明示操作ごとに1回で、自動再接続しません。";
   $("beginner-cost-text").textContent = oldTrial ?
     "音声会話と受付を含む費用を理解し、過去（他チャット分を含む）・不明／未確定・未反映・今回見込みを含め、不明分を0とせず累積30 USD以内をアプリ外で確認しました" :
     "音声会話と受付処理に料金が生じることを理解し、今回の接続に同意します";

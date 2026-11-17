@@ -3997,6 +3997,369 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.test_phone_free_combined_start_delay_keeps_admission()
         self.test_live_incoming_delayed_start_rejects_stale_captured_input()
 
+    def test_normal_browser_public_finish_rearm(self):
+        """The normal Firefox entry reaches the real runner, with loopback peers only."""
+        from check_browser import Driver
+        from check_foolproof_ui import save_capture_exclusive
+        from private_store import PrivateKeyStore
+        from reception_history import ReceptionHistory
+        from urllib.request import urlopen
+        from websockets.sync.client import connect
+        import api_budget
+        import api_setup
+        import media_diagnostics as md
+
+        runs = lab.PRIVATE / "runs"
+        wires, captures, consoles = [], [], []
+        owner_starts, prepared_settings = [], []
+        old_start = api_setup.TrialSetup.start
+        old_prepare = api_setup.TrialSetup.prepare
+
+        def record_prepare(setup, owner, settings):
+            prepared_settings.append(dict(settings))
+            return old_prepare(setup, owner, settings)
+
+        def record_start(setup, owner, **options):
+            with setup.lock:
+                args = setup.prepared[0]
+                owner_starts.append((owner, options.get("nonce"), args.budget_mode,
+                    args.model, args.voice, args.backend_model, args.max_elapsed,
+                    args.max_usage_seconds, args.incoming_conversation_timed,
+                    args.incoming_private_proxy, args.incoming_caller_source))
+            return old_start(setup, owner, **options)
+
+        def observe(_stage, console):
+            if console not in consoles:
+                consoles.append(console)
+
+        def connector(**options):
+            # The authorized connector is replaced at its final boundary. A
+            # missed patch cannot contact a provider: this assertion precedes
+            # the only connection, which is to the owned loopback server.
+            self.assertEqual(options["api_key"], "synthetic-key")
+            self.assertTrue(options["allow_network"])
+            wire = app.LoopbackLiveServer("prompt")
+            index = len(wires)
+            wires.append(wire)
+            commands = []
+            captures.append(commands)
+            original_send = wire.engine.send
+
+            def send(message):
+                event = json.loads(message)
+                commands.append(event)
+                if index == 0 and event["type"] == "session.close":
+                    # Delayed observation of the *same external PCM fault*
+                    # as LocalCaller.detach_external, after finish was asked
+                    # and the intentional session.close has begun.
+                    console = consoles[0]
+                    caller = console.local_caller
+                    with caller.external_lock:
+                        caller.first_external_fault = {
+                            **md.fault("external-pcm", "external-disconnected"),
+                            "external_queue": caller.external_queue_snapshot()}
+                        caller.external_failed = True
+                original_send(message)
+
+            wire.engine.send = send
+            adapter = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{wire.port}/v1/live/sessions")
+            adapter.transport = BoundedWebSocketTransport(adapter.transport)
+            return adapter
+
+        with tempfile.TemporaryDirectory(prefix="normal-public-", dir=runs) as temp:
+            root = Path(temp)
+            for name in ("profiles", "tmp", "cache", "config", "data", "workspace"):
+                (root / name).mkdir(mode=0o700)
+            store = PrivateKeyStore(root / "keys")
+            history = ReceptionHistory(root / "history")
+            store.save("synthetic-key")
+            driver = Driver(lab.reserve_port(socket.SOCK_STREAM))
+            env = {**os.environ, "MOZ_HEADLESS": "1", "TMPDIR": str(root / "tmp"),
+                   "XDG_CACHE_HOME": str(root / "cache"), "XDG_CONFIG_HOME": str(root / "config"),
+                   "XDG_DATA_HOME": str(root / "data")}
+            port = lab.reserve_port(socket.SOCK_STREAM)
+            mock = app.Console(root / "workspace")
+            process = None
+            try:
+                with (root / "webdriver.log").open("w") as log, \
+                        patch.object(live_trial.OpenAILiveAdapter, "connect_authorized", side_effect=connector), \
+                        patch.object(api_setup.TrialSetup, "start", record_start), \
+                        patch.object(api_setup.TrialSetup, "prepare", record_prepare), \
+                        app.run_server(mock, port, setup_observer=observe, setup_key_store=store,
+                                       setup_history_store=history) as server:
+                    server.setup.budget_ledger = api_budget.BudgetLedger(root / "budget")
+                    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    server_thread.start()
+                    process = subprocess.Popen(
+                        ["/snap/firefox/current/usr/lib/firefox/geckodriver", "--port", str(driver.url.rsplit(":", 1)[1]),
+                         "--profile-root", str(root / "profiles"), "--log", "warn"],
+                        stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+                    def ready():
+                        try: return driver.request("/status")["ready"]
+                        except OSError: return False
+                    lab.wait_for(ready, 10, "geckodriver did not start")
+                    caps = driver.request("/session", {"capabilities": {"alwaysMatch": {
+                        "browserName": "firefox", "webSocketUrl": True,
+                        "moz:firefoxOptions": {"binary": "/snap/firefox/current/usr/lib/firefox/firefox",
+                            "args": ["-headless"], "prefs": {"browser.startup.homepage": "about:blank",
+                            "browser.newtabpage.enabled": False, "datareporting.policy.dataSubmissionEnabled": False,
+                            "toolkit.telemetry.enabled": False, "network.captive-portal-service.enabled": False,
+                            "media.navigator.streams.fake": True, "media.navigator.permission.disabled": True,
+                            "media.volume_scale": "0.0"}}}}})
+                    driver.session, driver.bidi_url = caps["sessionId"], caps["capabilities"]["webSocketUrl"]
+                    driver.viewport(1360, 1100)
+                    driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
+                    lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "normal UI unavailable")
+                    # Reuse the public browser fixture's oscillator-backed
+                    # MediaStream; never call the physical getUserMedia.
+                    self.assertEqual(driver.js("""
+                        document.documentElement.dataset.fixtureMicRequests='0';
+                        window.testOscContext=new AudioContext();
+                        window.testOsc=testOscContext.createOscillator();
+                        window.testGain=testOscContext.createGain(); testGain.gain.value=0;
+                        testOsc.connect(testGain); testOsc.start();
+                        navigator.mediaDevices.getUserMedia=async () => {
+                          document.documentElement.dataset.fixtureMicRequests =
+                            String(Number(document.documentElement.dataset.fixtureMicRequests) + 1);
+                          const destination=testOscContext.createMediaStreamDestination();
+                          testGain.connect(destination); return destination.stream;
+                        };
+                        return 'ok';
+                    """), "ok")
+                    lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-start').disabled"),
+                                 8, "normal start unavailable")
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (0, 0))
+
+                    def start_call(number):
+                        try:
+                            lab.wait_for(lambda: not driver.js("const b=document.querySelector('#beginner-start');return b.hidden || b.disabled"),
+                                         10, "normal start not available in the rendered UI")
+                        except AssertionError as error:
+                            detail = driver.js("""const b=document.querySelector('#beginner-start');
+                              return {state:document.querySelector('#journey-state').textContent,
+                                      next:document.querySelector('#journey-next').textContent,
+                                      hidden:b.hidden,disabled:b.disabled,
+                                      problem:document.querySelector('#beginner-problem').hidden};""")
+                            raise AssertionError(f"{error}: {detail}; phase={server.setup.snapshot()['phase']}") from None
+                        driver.click("#beginner-start")
+                        self.assertIn("通常利用では試験用の時間・応答回数上限を設けません", driver.text("#beginner-call-conditions"))
+                        self.assertNotIn("300秒", driver.text("#beginner-call-conditions"))
+                        driver.click("#beginner-terms")
+                        driver.click("#beginner-cost")
+                        driver.click("#beginner-confirm-start")
+                        lab.wait_for(lambda: len(consoles) >= number, 15, "normal receiver not created")
+                        console = consoles[number-1]
+                        lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-mic').hidden"),
+                                     10, "synthetic caller action unavailable")
+                        self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (number - 1, number - 1))
+                        driver.click("#beginner-mic")
+                        lab.wait_for(lambda: console.local_caller.external_ready.is_set(), 10, "synthetic caller not ready")
+                        lab.wait_for(lambda: len(wires) == number and console.call is not None, 20, "normal call not admitted")
+                        lab.wait_for(lambda: console.call["ai"].input_sent > 3, 8, "synthetic caller PCM missing")
+                        self.assertEqual(driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)"), number)
+                        self.assertEqual(owner_starts[-1][2:], ("browser-user-operation", "gpt-live-1",
+                            "harema", "gpt-6-luna", None, None, False, False, "external-pcm"))
+                        return console
+
+                    def reception(number, name, purpose):
+                        wire, commands, console = wires[number-1], captures[number-1], consoles[number-1]
+                        wire.engine.stop.set()
+                        if wire.engine.thread: wire.engine.thread.join(timeout=1)
+                        def emit(event): wire.engine.emit(event)
+                        def response(event):
+                            emit({"type": "response.event", "delegation_id": "fictional", "event": event})
+                        emit({"type": "session.delegation.created", "delegation": {"id": "fictional", "target": "responses"}})
+                        response({"type": "response.created", "response": {"id": "fictional-response"}})
+                        for field, value, statement in (("name", name, name + "です"),
+                                                         ("purpose", purpose, purpose + "です")):
+                            emit({"type": "session.input_transcript.delta", "delta": statement, "start_ms": 1, "end_ms": 2})
+                            args = {"field": field, "operation": "set", "value": value, "revision": 0,
+                                    "evidence": statement, "question": "", "context_version": None}
+                            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                                "call_id": field, "name": "record_reception_update",
+                                "arguments": json.dumps(args, ensure_ascii=False)}})
+                            def output():
+                                return next((json.loads(item["item"]["output"]) for item in commands
+                                             if item.get("item", {}).get("call_id") == field), None)
+                            lab.wait_for(lambda: output() is not None, 6, "reception tool result missing")
+                            self.assertEqual(output()["status"], "applied")
+                        response({"type": "response.completed", "response": {"id": "fictional-response", "output": []}})
+                        snapshot = console.read_reception(console.call["control_port"])
+                        self.assertEqual(snapshot["fields"]["name"]["state"], "pending")
+                        self.assertEqual(snapshot["fields"]["name"]["value"], name)
+                        self.assertEqual(snapshot["fields"]["purpose"]["value"], purpose)
+                        self.assertEqual(snapshot["fields"]["callback"]["state"], "missing")
+
+                    def remote_end(console):
+                        manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
+                        try:
+                            self.assertEqual(manager.action("Hangup", Channel=console.endpoint["uniqueid"])["Response"], "Success")
+                        finally:
+                            manager.close()
+
+                    first = start_call(1)
+                    reception(1, "架空の若月", "会議の相談")
+                    first_binding = dict(first.status()["binding"])
+                    first_nonce = owner_starts[0][1]
+                    remote_end(first)
+                    lab.wait_for(lambda: "次の受付を待っています" in driver.text("#journey-state"),
+                                 30, "normal first call did not rearm in the real UI")
+                    self.assertEqual(server.setup.snapshot()["result"]["reason"], "channel-ended")
+                    self.assertEqual(first.summary["end_reason"], "channel-ended")
+                    self.assertEqual(first.history_save, "saved")
+                    self.assertFalse(first.media_fault_precedes_finish())
+                    self.assertTrue(first.local_caller.external_failed)
+                    self.assertGreater(first.local_caller.first_external_fault["monotonic_ns"],
+                                       first.finish_request["monotonic_ns"])
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (1, 1))
+                    self.assertFalse(driver.js("return document.querySelector('#beginner-start').hidden"))
+                    self.assertFalse(driver.js("return document.querySelector('#beginner-results').hidden"))
+                    self.assertNotIn("synthetic-key", driver.js("return document.body.innerText"))
+                    with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
+                        records = json.load(reply)["records"]
+                    saved = next(item for item in records if item["call_record_id"] == first_binding["call_record_id"])
+                    self.assertEqual((saved["end_status"], saved["fields"]["name"]["state"],
+                                      saved["fields"]["purpose"]["value"]), ("ended", "pending", "会議の相談"))
+                    with urlopen(f"http://127.0.0.1:{port}/reception-transcript/{first_binding['call_record_id']}", timeout=3) as reply:
+                        archived = json.load(reply)
+                    self.assertEqual(archived["status"], "saved")
+                    self.assertIn("架空の若月です", [part["text"] for part in archived["fragments"]])
+                    if os.environ.get("DENWAMATE_TRANSIENT_CAPTURES") == "1":
+                        capture_dir = lab.PRIVATE / "captures"
+                        capture_dir.mkdir(mode=0o700, exist_ok=True)
+                        path = capture_dir / ("normal-public-next-waiting-" + uuid.uuid4().hex + ".png")
+                        driver.js("scrollTo(0,0);return true")
+                        save_capture_exclusive(path, base64.b64decode(driver.call("/screenshot")))
+                        print("FICTIONAL_NORMAL_NEXT_WAITING_CAPTURE=" + str(path), flush=True)
+
+                    second = start_call(2)
+                    second_binding = dict(second.status()["binding"])
+                    self.assertNotEqual(first_binding["call_record_id"], second_binding["call_record_id"])
+                    self.assertNotEqual(first_binding["connection_generation"], second_binding["connection_generation"])
+                    self.assertNotEqual(first_nonce, owner_starts[1][1])
+                    with connect(f"ws://127.0.0.1:{port}/control", origin=f"http://127.0.0.1:{port}", proxy=None) as ws:
+                        for old in (first_binding, {**second_binding, "connection_generation": first_binding["connection_generation"]},
+                                    {**second_binding, "owner": "human"}):
+                            ws.send(json.dumps({"action": "hangup", **old}))
+                            while True:
+                                reply = json.loads(ws.recv(timeout=3))
+                                if reply["type"] == "result": break
+                            self.assertFalse(reply["ok"])
+                    with connect(f"ws://127.0.0.1:{port}/setup", origin=f"http://127.0.0.1:{port}", proxy=None) as ws:
+                        token = json.loads(ws.recv(timeout=3))["token"]
+                        ws.send(json.dumps({"action": "prepare", "token": token, "settings": prepared_settings[0]}))
+                        self.assertFalse(json.loads(ws.recv(timeout=3))["ok"])
+                        ws.send(json.dumps({"action": "cancel", "token": token, "nonce": owner_starts[1][1]}))
+                        self.assertFalse(json.loads(ws.recv(timeout=3))["ok"])
+                        ws.send(json.dumps({"action": "clear-transcript", "token": token, "binding": first_binding}))
+                        self.assertFalse(json.loads(ws.recv(timeout=3))["ok"])
+                    # Exercise the old nonce on the actual owning socket too.
+                    old_cancel = ("try { setupSocket.send(JSON.stringify({action:'cancel',token:setupToken,nonce:" +
+                                  json.dumps(first_nonce) + "})); document.documentElement.dataset.oldCancel='sent'; } " +
+                                  "catch (error) { document.documentElement.dataset.oldCancel=error.name; }")
+                    self.assertEqual(driver.js("const s=document.createElement('script');s.textContent=" +
+                        json.dumps(old_cancel) + ";document.head.append(s);s.remove();" +
+                        "return document.documentElement.dataset.oldCancel"), "sent")
+                    lab.wait_for(lambda: "中止を確認できませんでした" in driver.text("#journey-next"),
+                                 5, "old owner nonce was not rejected")
+                    self.assertFalse(server.setup.stop_event.is_set())
+                    self.assertIs(second.call["ai"], second.resources["ai"])
+                    wires[0].engine.emit({"type": "session.input_transcript.delta",
+                                          "delta": "古い架空イベント", "start_ms": 1, "end_ms": 2})
+                    reception(2, "架空の水野", "資料の相談")
+                    self.assertNotIn("古い架空イベント",
+                                     [part["text"] for part in second.status()["transcript"]["fragments"]])
+                    remote_end(second)
+                    lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 30, "second call did not rearm")
+                    self.assertEqual(second.summary["end_reason"], "channel-ended")
+                    self.assertEqual(second.history_save, "saved")
+                    with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
+                        records = json.load(reply)["records"]
+                    second_saved = next(item for item in records if item["call_record_id"] == second_binding["call_record_id"])
+                    self.assertEqual((second_saved["end_status"], second_saved["fields"]["name"]["value"],
+                                      second_saved["fields"]["purpose"]["value"]), ("ended", "架空の水野", "資料の相談"))
+                    with urlopen(f"http://127.0.0.1:{port}/reception-transcript/{second_binding['call_record_id']}", timeout=3) as reply:
+                        second_archive = json.load(reply)
+                    self.assertEqual(second_archive["status"], "saved")
+                    second_texts = [part["text"] for part in second_archive["fragments"]]
+                    self.assertIn("架空の水野です", second_texts)
+                    self.assertNotIn("架空の若月です", second_texts)
+                    self.assertNotIn("古い架空イベント", second_texts)
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (2, 2))
+                    lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-acknowledge').disabled"),
+                                 8, "old-nonce warning cannot yet be acknowledged")
+                    driver.click("#beginner-acknowledge")
+
+                    # The real external-caller disconnect precedes finish, and
+                    # a real failing history write must remain visible.
+                    third = start_call(3)
+                    with patch.object(history, "save", side_effect=OSError("fixture storage failure")):
+                        third.local_caller.detach_external()
+                        lab.wait_for(lambda: server.setup.snapshot()["phase"] == "finished", 30, "fault did not finish")
+                    failed = server.setup.snapshot()
+                    self.assertEqual(failed["result"]["reason"], "media-fault")
+                    self.assertEqual(third.history_save, "failed")
+                    self.assertEqual(third.summary["end_reason"], "media-fault")
+                    self.assertTrue(third.media_fault_precedes_finish())
+                    self.assertEqual(len(wires), 3)
+                    lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-results').hidden") and
+                                 not driver.js("return document.querySelector('#beginner-reset').hidden"),
+                                 8, "failed result not displayed")
+                    self.assertNotIn("次の受付を待っています", driver.text("#journey-state"))
+                    driver.click("#beginner-results")
+                    self.assertFalse(driver.js("return document.querySelector('#result-unsaved-review').hidden"))
+                    self.assertTrue(driver.js("return document.querySelector('#beginner-reset').disabled"))
+                    driver.click("#result-unsaved-ack")
+                    lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-reset').disabled"),
+                                 8, "failed result review not acknowledged")
+                    driver.click("#beginner-reset")
+                    lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 8, "failed result reset unavailable")
+
+                    # A cleanup exception occurs after stopping our fixture PBX,
+                    # so the test leaks no process but cannot claim recovery.
+                    fourth = start_call(4)
+                    original_terminate = trial.IncomingConsole.terminate
+                    def uncertain_terminate(process):
+                        original_terminate(process)
+                        if process is fourth.resources.get("asterisk"):
+                            raise subprocess.TimeoutExpired("fixture PBX cleanup observation", 3)
+                    with patch.object(fourth, "terminate", side_effect=uncertain_terminate):
+                        remote_end(fourth)
+                        lab.wait_for(lambda: server.setup.snapshot()["phase"] == "finished", 30, "uncertain cleanup not finished")
+                    uncertain = server.setup.snapshot()
+                    self.assertEqual(uncertain["result"]["reason"], "error")
+                    self.assertNotEqual(uncertain["result"].get("owned_pbx_stopped"), True)
+                    self.assertEqual(fourth.resources["asterisk"].poll() is not None, True)
+                    self.assertEqual(len(wires), 4)
+                    with connect(f"ws://127.0.0.1:{port}/setup", origin=f"http://127.0.0.1:{port}", proxy=None) as ws:
+                        token = json.loads(ws.recv(timeout=3))["token"]
+                        ws.send(json.dumps({"action": "reset", "token": token}))
+                        self.assertFalse(json.loads(ws.recv(timeout=3))["ok"])
+                        ws.send(json.dumps({"action": "prepare", "token": token, "settings": prepared_settings[0]}))
+                        self.assertFalse(json.loads(ws.recv(timeout=3))["ok"])
+                    self.assertEqual(server.setup.snapshot()["phase"], "finished")
+                    lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-results').hidden"),
+                                 8, "unconfirmed cleanup not rendered")
+                    self.assertNotIn("次の受付を待っています", driver.text("#journey-state"))
+                    self.assertTrue(driver.js("return document.querySelector('#beginner-start').hidden"))
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (4, 4))
+                    driver.js("testOsc.stop();testOscContext.close();return true")
+                    server.shutdown()
+                    server_thread.join(timeout=5)
+            finally:
+                if driver.session:
+                    if driver.bidi: driver.bidi.close()
+                    try: driver.call("", method="DELETE")
+                    except OSError: pass
+                if process is not None and process.poll() is None:
+                    os.killpg(process.pid, signal.SIGTERM)
+                    try: process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=3)
+                for wire in wires:
+                    wire.close()
+                store.close()
+
     def test_public_transcript_firefox_fixture(self):
         self.browser_reception_cases(live=True, via_ui=True)
 

@@ -117,6 +117,8 @@ const setup = Socket.instances.find(socket => socket.url.endsWith("/setup"));
 assert(setup);
 setup.receive({type: "ready", token: "fixture", phase: "idle", key_state: "not_saved",
   test_backend: false, budget: {mode: "external-self-confirmation", allowed: true, reason: "external_confirmation"}});
+assert.match($("beginner-call-conditions").textContent, /会話300秒・usage420秒/);
+assert.doesNotMatch($("beginner-call-conditions").textContent, /上限を設けません/);
 assert.match($("beginner-cost-text").textContent, /他チャット分を含む.*不明分を0とせず累積30 USD以内/);
 assert.match($("api-cost-text").textContent, /過去の費用.*累積30 USD以内/);
 assert.equal($("api-mode").value, "mock");
@@ -959,6 +961,8 @@ let normalCapture;
   setupPage.receive({type:"ready",token:"normal-fixture",phase:"idle",key_state:"saved",test_backend:false,
     budget:{mode:"external-self-confirmation",allowed:false,reason:"price_expired"},browser_user_budget:normal});
   controlPage.onopen(); controlPage.receive(idleStatus);
+  assert.match(el("beginner-call-conditions").textContent, /通常利用では試験用の時間・応答回数上限を設けません/);
+  assert.doesNotMatch(el("beginner-call-conditions").textContent, /300秒|420秒/);
   assert.match(el("beginner-expiry").textContent, /有料.*アプリ外.*金額上限を保証しません/);
   assert.doesNotMatch(el("beginner-expiry").textContent, /期限|2026/);
   assert.doesNotMatch(el("beginner-cost-text").textContent, /30 USD|確認しました/);
@@ -985,6 +989,7 @@ let normalCapture;
   assert.equal(microphoneRequests, 0);
   normalCapture = {prepare, start};
   setupPage.receive({type:"setup",action:"start",ok:true,phase:"running",run_nonce:"normal-nonce",budget:normal});
+  assert.match(el("beginner-call-conditions").textContent, /通常利用では試験用の時間・応答回数上限を設けません/);
   controlPage.receive({...callStatus,state:"ended",history_save:"saved",transcript_save:"saved",
     summary:{channel_observation:{ended:true},end_reason:"reception-complete",
       identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});

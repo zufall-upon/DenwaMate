@@ -45,7 +45,7 @@
         <h2 id="beginner-confirm-title">始める前の確認</h2>
         <p>相手役のマイク音声をOpenAIのLiveへ送り会話します。受付内容をまとめるため、会話は管理されたResponses処理にも送られます。ブラウザのマイク許可は次の別操作で求められます。</p>
         <p>この開始では非公開指示と追加の観測用接続を使いません。非公開指示は詳細設定で別途明示的に選ぶ機能です。AIが私的な事情を話さないことや相手の聴取は実APIでは未検証です。</p>
-        <p>gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。会話は最大5分、接続は今回1回で自動再接続しません。</p>
+        <p id="beginner-call-conditions">gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。接続は今回の明示操作ごとに1回で、自動再接続しません。時間条件は設定を確認してください。</p>
         <label class="setup-check"><input id="beginner-terms" type="checkbox"> 今回の利用条件と相手役の音声を上記の処理に利用することを確認し、同意します</label>
         <label class="setup-check"><input id="beginner-cost" type="checkbox"> <span id="beginner-cost-text">音声会話と受付処理に料金が生じることを理解し、今回の接続に同意します</span></label>
         <p class="small">アプリは金額の検算や超過検出をしません。</p>
