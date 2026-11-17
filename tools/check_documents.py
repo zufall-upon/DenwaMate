@@ -210,7 +210,7 @@ allowed = EXPECTED | {
     "fixtures/greeting.wav", "src/main.rs",
     "tools/check_documents.py", "tools/check_poc.py", "tools/setup_poc.sh",
     "tools/voice_ai.py", "tools/private_audio.py", "tools/live_transport.py", "tools/trial_media.py", "tools/poc_server.py", "tools/check_voice_contract.py",
-    "tools/check_console.py", "tools/check_browser.py", "tools/check_trial_media.py",
+    "tools/check_console.py", "tools/check_browser.py", "tools/check_trial_media.py", "tools/check_budgetless_ui.cjs",
     "tools/check_foolproof_ui.py", "tools/check_pipewire_routes.py", "tools/desktop_dots.py", "tools/desktop_dots_trial.py", "tools/dots_nonbilling_probe.py", "tools/dots_output_diagnose.py",
     "tools/dots_isolated_launcher.py", "tools/media_diagnostics.py",
     "tools/make_windows_bundle.py", "tools/start_wsl_poc.sh", "tools/budget_transfer.py", "tools/plan_browser_trial.py", "tools/private_browser_short_trial.py",

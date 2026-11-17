@@ -7,21 +7,85 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
-<body>
-  <header><div class="brand"><span class="mark" aria-hidden="true">D</span><div><strong>DenwaMate</strong><span class="subtitle">電話番の、つながる実験。</span></div></div><span id="mode-tag" class="tag">LOCAL PoC · 非課金</span></header>
+<body data-view="reception" data-call-active="false" data-work-active="false">
+  <header><div class="brand"><span class="mark" aria-hidden="true">D</span><div><strong>DenwaMate</strong><span class="subtitle">電話番の、つながる実験。</span></div></div><span id="mode-tag" class="tag">画面に接続しています</span></header>
+  <nav class="workspace-nav" aria-label="画面の切り替え">
+    <button id="nav-reception" type="button" aria-current="page">受付</button>
+    <button id="nav-history" type="button">受付履歴</button>
+    <button id="nav-settings" type="button">設定</button>
+  </nav>
+  <div id="activity-banner" class="activity-banner" role="status" hidden>
+    <div><strong id="activity-state">接続状態を確認中</strong><span id="activity-detail">現在の状態を確認してください。</span></div>
+    <div class="buttons"><button id="activity-return" type="button">受付に戻る</button><button id="beginner-stop" class="danger" type="button" hidden>接続を中止する</button></div>
+  </div>
   <main>
     <section id="journey" class="panel journey" aria-labelledby="journey-title">
-      <p class="eyebrow">AI電話番を使い始める</p><h1 id="journey-title">まずは、料金のかからないお試しから。</h1>
-      <div class="next-state" role="status" aria-live="polite"><strong id="journey-state">画面に接続しています</strong><p id="journey-next">接続が終わるまでお待ちください。実際の電話受付は始まりません。</p></div>
-      <div class="buttons"><button id="start" class="primary" aria-describedby="try-reason" disabled>非課金で試す</button><a id="journey-link" class="text-link" href="#call-panel">通話と受付結果を見る</a></div><p id="try-reason" class="small">接続状況を確認中です。</p>
-      <nav id="goal-nav" class="goal-grid" aria-label="使い始めるための4つの目的">
-        <a id="goal-phone" href="#phone-setup"><strong>1. 電話をつなぐ</strong><span>接続の準備状況を見る</span></a>
-        <a id="goal-ai" href="#api-panel"><strong>2. AIを設定する</strong><span>キーの入力・保存と試験設定</span></a>
-        <a id="goal-try" href="#journey"><strong>3. 試す</strong><span>電話・キーなしで模擬体験</span></a>
-        <a id="goal-reception" href="#reception-setup"><strong>4. 受付を始める</strong><span>今できない理由と次の準備</span></a>
-      </nav>
+      <p class="eyebrow">自分が相手役になって一件試す</p><h1 id="journey-title">AI受付を試す</h1>
+      <div id="beginner-intro">
+      <p>自分が相手役としてマイクから用件を話し、AIが応対します。この試験では電話回線を使いません。会話では必要に応じて、試験用の折り返し先も確認します。終了後は受付結果とAI区間の会話文字の保存状態を確認できます。非公開の文字指示は詳細設定で別途許可する機能です。この開始では使いません。</p>
+      <div id="beginner-expiry" class="notice">音声や受付処理は有料です。料金はアプリ外で管理してください。アプリは金額上限を保証しません。</div>
+      <p class="small">実電話の常用受付はまだ準備中です。電話の設定と実機での着信・聴取は確認されていません。</p>
+      </div>
+      <div class="next-state" role="status" aria-live="polite"><strong id="journey-state">画面に接続しています</strong><p id="journey-next">接続が終わるまでお待ちください。</p></div>
+      <p id="beginner-key" class="small">キーの保存状態を確認中です。</p>
+      <button id="beginner-key-settings" type="button" hidden>キーの設定を開く</button>
+      <div class="buttons beginner-actions">
+        <button id="beginner-start" class="primary" aria-describedby="beginner-start-explanation" disabled>AI受付を始める前の確認へ</button>
+        <button id="beginner-mic" hidden>相手役のマイクを接続する</button>
+        <button id="beginner-results" hidden>受付結果を見る</button>
+        <button id="start" aria-describedby="try-reason" disabled>非課金の模擬体験</button>
+      </div>
+      <p id="try-reason" class="small">接続状況を確認中です。</p>
+      <p id="beginner-start-explanation">「AI受付を始める前の確認へ」では確認画面を開くだけで、接続や音声送信は始まりません。音声会話と受付内容をまとめる処理は有料です。非公開の文字指示や音声審査を使う場合も料金が生じます。</p>
+      <div id="beginner-problem" class="notice" hidden>
+        <p>直前の操作や保存の状態を確認してください。保持中の内容は控えられます。新しい試験は自動では始まりません。</p>
+        <button id="beginner-acknowledge" type="button">内容を確認して開始画面へ戻る</button>
+      </div>
+      <section id="beginner-confirm" class="beginner-confirm" aria-labelledby="beginner-confirm-title" hidden>
+        <h2 id="beginner-confirm-title">始める前の確認</h2>
+        <p>相手役のマイク音声をOpenAIのLiveへ送り会話します。受付内容をまとめるため、会話は管理されたResponses処理にも送られます。ブラウザのマイク許可は次の別操作で求められます。</p>
+        <p>この開始では非公開指示と追加の観測用接続を使いません。非公開指示は詳細設定で別途明示的に選ぶ機能です。AIが私的な事情を話さないことや相手の聴取は実APIでは未検証です。</p>
+        <p>gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。会話は最大5分、接続は今回1回で自動再接続しません。</p>
+        <label class="setup-check"><input id="beginner-terms" type="checkbox"> 今回の利用条件と相手役の音声を上記の処理に利用することを確認し、同意します</label>
+        <label class="setup-check"><input id="beginner-cost" type="checkbox"> <span id="beginner-cost-text">音声会話と受付処理に料金が生じることを理解し、今回の接続に同意します</span></label>
+        <p class="small">アプリは金額の検算や超過検出をしません。</p>
+        <div class="buttons"><button id="beginner-confirm-start" class="primary" disabled>同意して会話を始める</button><button id="beginner-back">戻る</button></div>
+        <p id="beginner-confirm-reason" class="small"></p>
+      </section>
+      <section id="private-proxy" class="private-proxy" hidden aria-labelledby="private-proxy-title">
+        <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開指示</h3><span class="pill">会話文字とは別</span></div>
+        <p class="small">短い意思をAIに伝える試作です。実APIの利用には、追加費用と観測用接続を含む本人の外部確認と明示許可が必要です。実APIでは指示がクラウドへ届きます。取消後の復帰、AIが私的事情を話さないことや、相手が聞いたことは実APIでは未検証です。</p>
+        <label for="private-proxy-input">AIに伝えること</label>
+        <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
+        <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
+        <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
+        <p class="small">保留や取消は、この通話の未送出の待機音声を止めます。送信済みの処理の取消は確認できず、送出済みの音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
+      </section>
+      <section id="beginner-result" class="beginner-result" aria-labelledby="beginner-result-title" hidden>
+        <h2 id="beginner-result-title">受付結果</h2>
+        <p id="beginner-result-state"></p>
+        <dl class="fields"><div><dt>氏名</dt><dd id="beginner-name">未取得</dd></div><div><dt>用件</dt><dd id="beginner-purpose">未取得</dd></div><div><dt>折り返し先</dt><dd id="beginner-callback">未取得</dd></div></dl>
+        <p id="beginner-save"></p><p id="beginner-transcript"></p>
+        <label id="result-unsaved-review" class="setup-check" hidden><input id="result-unsaved-ack" type="checkbox"> 保存が未完了または未確認の内容を確認し、必要な内容を控えました</label>
+        <button id="beginner-history">受付履歴を開く</button>
+        <button id="beginner-reset" hidden>結果を確認して戻る</button>
+      </section>
     </section>
-    <section id="dots-try" class="panel setup-panel" aria-labelledby="dots-title">
+    <details id="other-features" class="workspace-content" open><summary>画面の内容</summary>
+      <div id="settings-intro" class="panel">
+        <p class="eyebrow">準備と確認</p><h1>設定</h1>
+        <p>まずAI利用キーを設定します。電話を使う場合は電話・機器の準備も必要です。設定の保存だけでは通信や接続は始まりません。</p>
+        <p>Dotsなどの試験は必要な場合だけ使えます。設定したことと、機器への接続や実際に聞こえたことは別です。</p>
+        <a id="journey-link" class="text-link" href="#call-panel">通話と停止操作へ</a>
+      </div>
+      <nav id="goal-nav" class="goal-grid" aria-label="設定の区分">
+        <a id="goal-ai" href="#api-panel"><strong>AIの設定</strong><span>利用キー・モデル・今回の試験条件</span></a>
+        <a id="goal-phone" href="#phone-setup"><strong>電話・機器</strong><span>電話の準備と未確認の項目</span></a>
+        <a id="goal-try" href="#dots-try"><strong>Dots接続試験</strong><span>必要な場合だけ使う音声の準備</span></a>
+        <a id="goal-reception" href="#technical-info"><strong>テストと診断</strong><span>接続の内訳と試験結果</span></a>
+      </nav>
+    <details id="dots-try" class="panel setup-panel" aria-labelledby="dots-title">
+      <summary><strong>テストと診断：Dots接続試験</strong><span class="small">必要な場合だけ開きます</span></summary>
       <h2 id="dots-title">Dotsと会話して試す</h2>
       <p>まず専用の音声経路だけを準備します。APIキー・料金照合は不要で、準備だけでは発信や実AI接続は始まりません。</p>
       <p id="dots-state" role="status" aria-live="polite">音声経路は未準備です。</p>
@@ -45,48 +109,21 @@
       <p class="small">反響、遅れの蓄積、同じ挨拶の繰り返しがあれば、試験を停止してDotsの通話も終了してください。</p>
       <button id="dots-ai" disabled>4. 実AIの設定へ（開始は別操作）</button>
       <details><summary>音声経路の技術情報</summary><p id="dots-devices">専用デバイスは未準備。</p><p>専用の入力sinkと別の返答sink、そのmonitorを仮想マイクに使います。call binding後に既存adapterを起動します。無音frameはDotsとの接続や聴取の証拠ではありません。</p></details>
-    </section>
+    </details>
     <aside id="mode-notice" class="notice"><strong>実電話・実AIの受付ではありません。</strong> トーンまたは日本語の固定合成発話を流す実験です。文字は別に投入する架空データで、音声認識・意味理解の結果ではありません。</aside>
-    <details id="phone-setup" class="panel setup-panel"><summary><strong>電話をつなぐ</strong><span class="small">実際の番号はまだ接続されていません</span></summary><p>設定前に試せるのはパソコン内の模擬通話です。固定HGWの単回試験はAI設定で対象内線と費用を確認しますが、Windows・HGWでの成立は未検証です。携帯Bluetoothはまだ接続できません。</p><p>Dotsを相手役にする試験は、専用の音声入力・返答出力と手動の通話開始が必要です。準備しただけで「接続済み」とは表示しません。</p><a class="text-link" href="#journey">電話をつながず、まず非課金で試す</a></details>
+    <details id="phone-setup" class="panel setup-panel"><summary><strong>電話をつなぐ</strong><span class="small">実際の番号はまだ接続されていません</span></summary><p>設定前に試せるのはパソコン内の模擬通話です。固定HGWの単回試験は対象内線を確認しますが、Windows・HGWでの成立は未検証です。携帯Bluetoothはまだ接続できません。</p><p>Dotsを相手役にする試験は、専用の音声入力・返答出力と手動の通話開始が必要です。準備しただけで「接続済み」とは表示しません。</p><a class="text-link" href="#journey">電話をつながず、まず非課金で試す</a></details>
     <details class="panel setup-panel" id="api-panel"><summary><strong>AIを設定する</strong> <span class="small">実AIを試す場合だけ必要です</span></summary>
-      <p>このローカル画面で今回の条件を設定します。確認だけでは通信せず、明示した開始で1回だけ試します。</p>
-      <label for="api-mode">試験モード</label><select id="api-mode"><option value="mock">模擬（非課金）</option><option value="live">実API試験を設定</option></select>
-      <div id="api-fields" hidden>
-        <p class="notice">LiveとResponsesを合わせ、全過去・未確定・未反映・新規分を含む累積35米ドル以内。追加35米ドルではありません。費用の照合と試行計画が不足すると有料開始を停止します。経過時間・usageによる停止は厳密な金額上限ではありません。</p>
+      <p>実AIを試すときの利用キーを、このPCに保存・変更できます。入力や保存だけではAIとの通信は始まりません。</p>
+      <p class="small">このLinux PoCではキーをアプリ私有ファイルに平文保存します。暗号化ではなく、同一ユーザーの他プロセス等からは守れません。キーは再表示せず、保存要求後に入力欄から消します。完全な消去は保証できません。</p>
         <label>AI利用キー（APIキー） <input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label>
         <div class="buttons"><button id="api-save-key" disabled>入力したキーを保存</button><button id="api-delete-key" disabled>保存キーを削除</button></div>
-        <label class="setup-check"><input id="api-use-saved" type="checkbox" disabled> 保存済みキーを今回使用（入力欄は空のまま）</label>
         <p id="api-key-state" class="small" role="status">保存状態を確認中</p>
-        <p id="api-budget" class="small" role="status">予算状態を確認中</p>
-        <details id="budget-panel" class="api-technical"><summary>API利用額を照合する</summary>
-          <p>1. <a href="https://platform.openai.com/usage" target="_blank" rel="noopener noreferrer">公式Usage画面を開く</a>（ログインはご本人）。公式CSVを自分で見る方法も使えます。キーはここへ入力しません。</p>
-          <p>2. 同じ組織・projectのLiveとResponsesについて、過去5回と下の追加試行が含まれる期間と金額を確認して転記します。確認できない時は進めず、開発側に相談してください。転記は提供元による検証ではありません。</p>
-          <p class="small">終了結果を残したまま観測を保存できます。観測の保存と次回の開始判定は別で、反映遅れや終了不明があれば引当の根拠も必要です。</p>
-          <div class="setup-grid">
-            <label>確認元 <select id="budget-source"><option value="dashboard">公式Usage画面</option><option value="csv-view">確認済みの公式CSV</option></select></label>
-            <label>組織（名称またはID） <input id="budget-org" maxlength="80" autocomplete="off"></label>
-            <label>project（名称またはID） <input id="budget-project" maxlength="80" autocomplete="off"></label>
-            <label>対象開始（UTC） <input id="budget-start" type="datetime-local" step="1"></label>
-            <label>対象終了（UTC） <input id="budget-end" type="datetime-local" step="1"></label>
-            <label>取得時刻（UTC） <input id="budget-observed" type="datetime-local" step="1"></label>
-            <label>対象期間の公式表示額（米ドル） <input id="budget-amount" type="number" min="0" step="any"></label>
-          </div>
-          <p class="small">過去5回の個別日時は台帳にありません。記録にある範囲は2026-11-10 00:00:00 UTCから2026-11-11 16:39:38 UTCまでです。この範囲を含めるだけでは包含の証明になりません。公式画面などで5回が対象に含まれたことも確認できた場合だけ進んでください。</p>
-          <p class="small">追加試行（記録された境界のみ）：</p><div id="budget-records">追加記録を確認中</div>
-          <div class="setup-grid"><label>包含を確認した根拠（公式画面の項目・対象の確認方法、20文字以上） <input id="budget-coverage-evidence" maxlength="300" autocomplete="off" placeholder="確認できた内容を記入"></label></div>
-          <label class="setup-check"><input id="budget-account-confirmed" type="checkbox"> 同じ組織・projectのLiveとResponsesを確認し、他の範囲と混同していません</label>
-          <label class="setup-check"><input id="budget-history-included" type="checkbox"> 過去5回と上の追加試行をすべて対象期間・集計範囲に含めて確認しました（遅れた費用の反映完了とは別です）</label>
-          <div class="buttons"><button id="budget-save" disabled>3. 照合する（実APIは開始しません）</button></div>
-          <p id="budget-message" class="small" role="status">入力だけでは実APIを開始しません。</p>
-          <details class="api-technical"><summary>開発側の計画と参考計算</summary>
-            <p id="budget-plan">開発側の計画を確認中です。</p>
-            <p class="small">根拠と適用条件を確認済みの既存計画だけを再利用します。計画がない・古い・観測に合わない場合は、金額が足りないのとは別に開始を停止します。開発側に計画と現在の公式料金条件の確認を依頼してください。利用者にtoken数や回数の推測は求めません。</p>
-            <p class="small">通常条件はgpt-live-1 / harema・Responses gpt-6-luna、接続後の会話300秒・累積usage420秒。別途選ぶ短い技術試験は開始から120秒で、最後の20秒を終了処理に確保します。いずれもResponses単回出力1024 tokenは総委譲回数や請求の上限ではありません。見込み、反映遅れの引当、余裕は実費でも厳密な請求上限でもありません。</p>
-          </details>
-        </details>
+      <label for="api-mode">詳しい試験設定を表示</label><select id="api-mode"><option value="mock">表示しない（模擬）</option><option value="live">実API試験の条件を表示</option></select>
+      <div id="api-fields" hidden>
+        <label class="setup-check"><input id="api-use-saved" type="checkbox" disabled> 保存済みキーを今回使用（入力欄は空のまま）</label>
         <details id="api-technical" class="api-technical"><summary>モデル・音声・接続方法（詳細設定）</summary>
         <label>着信の相手 <select id="api-source"><option value="passive">従来のローカル着信待ち</option><option value="phone-free">電話なしの日本語音声試験（固定録音）</option><option value="browser-pcm">このブラウザの発信者マイク（実番号なし）</option><option value="external-pcm">外部PCMの発信者（専用二経路・要別途許可）</option><option value="pjsip">固定HGWのPJSIP内線（単回・未検証）</option></select></label>
-        <p class="small">電話なしは私有Local channelに架空の日本語録音を一回、等速で送ります。外線・電話機・マイクは使いません。固定入力では相手に応じた会話や人の聴取を証明できません。</p>
+        <p class="small">「電話なしの日本語音声試験（固定録音）」を選んだ場合は、私有Local channelに架空の日本語録音を一回、等速で送ります。この固定録音では外線・電話機・マイクは使いません。固定入力では相手に応じた会話や人の聴取を証明できません。ブラウザの発信者マイクを選んだ場合、マイクの取得は選択とは別の明示操作です。</p>
         <label class="setup-check"><input id="api-external-consent" type="checkbox" disabled> 今回の発信者用マイク・返答出力、または指定の外部PCM音声の利用を確認した（取得は別の明示操作）</label>
         <div id="sip-fields" hidden>
           <p class="small">既存契約内の許可されたHGW内線を本人が入力します。UDP/IPv4・ulaw・contact 100のみで、Windows/WSL2・HGWでの接続は未検証。登録すると他の内線へ影響する可能性があるため、対象を確認してください。パスワードはチャットへ送らず、設定確認後は再表示しません。</p>
@@ -106,28 +143,34 @@
             <label>RTP先頭port（任意・偶数） <input id="sip-rtp-port" type="number" min="2" max="65514" step="2"></label>
           </div>
           <label class="setup-check"><input id="sip-consent" type="checkbox"> この対象内線への単回登録・着信試験を許可する</label>
-          <p id="sip-plan-state" class="small" role="status">この内線設定に一致する費用計画が別途必要です。</p>
+          <p id="sip-plan-state" class="small" role="status">この内線設定の開始条件は別途確認されます。</p>
         </div>
         <div class="setup-grid">
           <label>Live model <input id="api-model" autocomplete="off" value="gpt-live-1"></label>
           <label>Live voice <input id="api-voice" autocomplete="off" value="harema"></label>
           <label>受付backend <select id="api-backend"><option value="">選択してください</option><option value="client">追加backendなし（構造化受付なし）</option><option value="responses" selected>Responses（別途課金）</option></select></label>
           <label>Responses model <input id="api-backend-model" autocomplete="off" value="gpt-6-luna"></label>
-          <label>経過時間の停止（秒） <input id="api-elapsed" type="number" min="0.1" max="420" step="any" value="300"></label>
-          <label>累積usageの停止（秒） <input id="api-usage" type="number" min="0.1" max="420" step="any" value="420"></label>
+          <label>経過時間の停止（秒） <input id="api-elapsed" type="number" min="0" max="420" step="any" value="300"></label>
+          <label>累積usageの停止（秒） <input id="api-usage" type="number" min="0" max="420" step="any" value="420"></label>
         </div>
         </details>
-        <p class="small">Dotsまたは固定HGWの単回条件：gpt-live-1 / harema と Responses gpt-6-luna。接続後300秒の会話と累積usage420秒で停止を要求し、自動で繰り返し接続しません。別条件の試験では経過時間は従来どおり準備開始からです。</p>
-        <label class="setup-check"><input id="api-spec" type="checkbox"> この試験条件と、全過去・未確定・未反映・新規分を含む累積35米ドルの範囲を確認しました</label>
+        <p class="small">通常のブラウザ通話は本人の終了操作まで継続し、試験用の時間・応答回数上限を使いません（時間欄の0）。接続障害や相手の終話で終了する場合があり、自動再接続はしません。別途許可されたDotsまたは固定HGWの単回試験条件：gpt-live-1 / harema と Responses gpt-6-luna。接続後300秒の会話と累積usage420秒で停止を要求し、自動で繰り返し接続しません。別条件の試験では経過時間は従来どおり準備開始からです。</p>
+        <div id="api-external-confirmation" hidden>
+          <p class="small">ブラウザー発信の費用は本人がアプリ外で管理します。アプリは金額超過を検出せず、費用の検算もしません。</p>
+          <label class="setup-check"><input id="api-external-cost-confirmed" type="checkbox"> <span id="api-cost-text">音声会話と受付処理に料金が生じることを理解し、今回の接続に同意します</span></label>
+        </div>
+        <label class="setup-check"><input id="api-spec" type="checkbox"> この試験のモデル・音声と接続条件を確認しました</label>
         <label class="setup-check"><input id="api-live-consent" type="checkbox"> Liveの課金利用を今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-backend-consent" type="checkbox" disabled> Responsesの別途課金利用も今回1回だけ許可する</label>
         <label class="setup-check"><input id="api-private-proxy" type="checkbox" disabled> 私的な文字指示のための追加Responses利用も今回許可する</label>
-        <label class="setup-check"><input id="api-technical-short" type="checkbox"> 短い同一通話の技術試験を選ぶ（開始から120秒・最後の20秒は終了処理）</label>
-        <p class="small">短い試験はブラウザ発信者と私的指示を選び、対応する開発側計画と費用再照合が必要です。開始から100秒で媒体停止を要求し、120秒で接続を中断します。終了・回収が間に合わなければ未確認として扱います。通常の5分設定とは別です。</p>
-        <p class="small">私的指示の判断と取消後の音声審査は合計最大4回、1回の送信データは65,536バイト以内、出力は最大1,024 token。同じLiveセッションへの観測用接続を1本追加し、計画上は追加接続の仮の余裕として1米ドルを計上します。これは公式料金や上限の保証ではありません。入力は1回65,536 tokenとして別途見積もりますが、提供元の入力tokenや請求額の上限保証ではありません。受付用の許可や古い費用計画だけでは有効にならず、追加分を含む新しい計画と費用照合が必要です。実APIでの復帰は未検証です。</p>
+        <label class="setup-check"><input id="api-technical-short" type="checkbox" aria-describedby="api-technical-unavailable"> 短い同一通話の技術試験を選ぶ（開始から120秒・最後の20秒は終了処理）</label>
+        <label class="setup-check"><input id="api-managed-stop" type="checkbox" aria-describedby="api-technical-unavailable"> この短い試験ではmanaged Responsesの固有ID作成を10件観測したら停止要求する（課金件数の上限ではありません）</label>
+        <p id="api-technical-unavailable" class="small" hidden>通常のブラウザ通話では試験用の短時間設定・観測回数停止を使いません。旧単回試験の時間・使用済み条件は別に保持されます。</p>
+        <p class="small">短い技術試験は通常の5分設定とは別です。終了・回収が間に合わなければ未確認として扱います。</p>
+        <p class="small">私的指示の判断と取消後の音声審査は合計最大4回、1回の送信データは65,536バイト以内、出力は最大1,024 token。同じLiveセッションへの観測用接続を1本追加します。追加費用も含めた確認と明示許可が必要です。実APIでの復帰は未検証です。</p>
         <p id="api-capability" class="small"></p>
         <div class="buttons"><button id="api-check" disabled>設定を確認（通信なし）</button><button id="api-start" class="primary" disabled>今回1回だけ実API試験を開始</button><button id="api-start-test" disabled hidden>非課金のローカル試験を開始</button><button id="api-cancel" disabled>取消・試験停止</button><button id="api-reset" disabled>終了結果を確認して戻る</button></div>
-        <p id="api-check-reason" class="small"></p><a id="api-details-link" href="#api-technical">モデル・音声などの詳細設定を開く</a><p id="api-start-reason" class="small" role="status"></p>
+        <p id="api-check-reason" class="small"></p><a id="api-details-link" href="#api-technical">モデル・音声などの詳細設定を開く</a><p id="api-start-reason" class="small" role="status"></p><p id="api-reset-reason" class="small" role="status"></p>
         <p class="small">保存はこのLinux PoCのアプリ私有ファイルへの平文保存です。暗号化ではなく、同一ユーザーの他プロセス等からは守れません。Windows製品ではOSの資格情報保護を別途設計します。キーは画面へ返さず、送信後に入力欄から消します。完全な消去は保証できません。設定確認は認証や接続成功を意味しません。</p>
       </div>
       <p id="api-status" role="status" aria-live="polite">模擬モード。実APIには接続していません。</p>
@@ -146,19 +189,10 @@
           <ol id="conversation-list" class="conversation-list" aria-label="会話文字の到着順"></ol>
           <p id="conversation-empty" class="small">表示できる会話文字はまだありません。</p>
           <p id="conversation-meta" class="small" role="status"></p>
-          <details class="conversation-details"><summary>文字の見方・保持と消去</summary><p class="small">時刻はセッションからの近似値で、断片は到着順です。この窓と受付根拠の保持分は消去できますが、別にローカル保存した会話全文は消去されません。受付項目は消えず、以後の新しい断片は表示されます。</p></details>
+          <details class="conversation-details"><summary>文字の見方・保持と消去</summary><p class="small">時刻はセッションからの近似値で、断片は到着順です。この窓と受付根拠の保持分は消去できますが、別にローカル保存したAI区間の会話文字は消去されません。受付項目は消えず、以後の新しい断片は表示されます。</p></details>
         </section>
         <section class="panel reception-panel"><div class="panel-heading"><h2>預かった用件<br><small id="reception-kind">（架空テキスト投入）</small></h2></div><p id="reception-note" class="small">音声認識・実AIの結果ではありません。確認待ち・訂正・辞退の状態を試します。有人区間の録音・文字起こしはしません。</p><dl class="fields"><div><dt>氏名</dt><dd id="field-name">未取得</dd></div><div><dt>用件</dt><dd id="field-purpose">未取得</dd></div><div><dt>折り返し先</dt><dd id="field-callback">未取得</dd></div></dl><div class="buttons"><button id="example" disabled>架空の受付例を投入</button><button id="correction" disabled>氏名の訂正を試す</button></div><p class="small">着信の受付状態と、AI区間で受信した会話文字をローカルサーバーへ別々に保存します。音声は保存しません。</p></section>
         </div>
-        <section id="private-proxy" class="private-proxy" hidden aria-labelledby="private-proxy-title">
-          <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開指示</h3><span class="pill">会話文字とは別</span></div>
-          <p class="small">短い意思をAIに伝える試作です。実APIの利用には、追加費用と観測用接続を含む計画と本人の明示許可が必要です。実APIでは指示がクラウドへ届きます。取消後の復帰、AIが私的事情を話さないことや、相手が聞いたことは実APIでは未検証です。</p>
-          <label for="private-proxy-input">AIに伝えること</label>
-          <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
-          <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
-          <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
-          <p class="small">保留や取消は、この通話の未送出の待機音声を止めます。送信済みの処理の取消は確認できず、送出済みの音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
-        </section>
         <ol class="steps" aria-label="通話の流れ"><li data-step="greeting">応答・挨拶</li><li id="step-ai" data-step="mock-ai">模擬AI応対</li><li data-step="preparing">交代準備</li><li id="step-human" data-step="human">模擬人間応対</li><li data-step="ended">終話</li></ol>
         <label class="scenario-label" for="scenario">お試しの音声（着信前に選択）</label><select id="scenario"><option value="tone">トーン · 媒体の経路診断</option><option value="speech">日本語合成発話 · 一貫シナリオ</option></select><p id="scenario-hint" class="small">発信者530 Hz / 模擬AI660 Hz / 合成人側900 Hz</p>
         <div id="listen-box" class="audio-box" hidden><h3>電話なし試験の返答を再生</h3><p class="small">マイクを使わない再生専用です。途中からの音声のみで、聴取できたことは別途確認が必要です。人への交代とは別です。</p><button id="listen">返答を再生（マイクなし）</button><button id="listen-stop" disabled>再生を停止</button><span id="listen-status" role="status">未再生</span></div>
@@ -172,8 +206,12 @@
       </section>
     </div>
     <section id="result" class="panel timeline-panel" hidden><h2>この試験の終了結果</h2><p id="result-summary"></p><p class="small">次の試験開始までメモリ内で保持。音声認識・意味理解・人の聴取品質を証明する結果ではありません。</p></section>
-    <details id="reception-history" class="panel setup-panel"><summary><strong>保存した用件</strong><span class="small">ローカルサーバーとこのブラウザの記録</span></summary>
-      <p class="small">着信受付と受信した会話文字は画面が閉じていても、このPCのローカルサーバーに別々に保存します。古いブラウザ内の記録も残し、由来を分けて表示します。暗号化や別端末との同期はありません。表示窓の消去では保存済みの会話文字や用件は消えません。保存・読出しに失敗した場合は終了結果を控えてください。</p>
+    <div id="history-intro" class="panel">
+      <p class="eyebrow">保存した受付</p><h1>受付履歴</h1>
+      <p>用件を選ぶと、確認した内容・会話文字・人の対応状況を見られます。保存状態と実際の聴取は別です。</p>
+    </div>
+    <details id="reception-history" class="panel setup-panel" open><summary><strong>保存した用件</strong><span class="small">ローカルサーバーとこのブラウザの記録</span></summary>
+      <p class="small">着信受付とAI区間で受信した会話文字は画面が閉じていても、このPCのローカルサーバーに別々に保存します。有人交代後の会話は記録されません。古いブラウザ内の記録も残し、由来を分けて表示します。暗号化や別端末との同期はありません。表示窓の消去では保存済みの会話文字や用件は消えません。保存・読出しに失敗した場合は終了結果を控えてください。</p>
       <p class="small">対応状況は人が用件を管理するための印です。受付項目の確認、通話の終了、AIの受付成功や折り返しの実施を示すものではありません。サーバー保存分だけ変更できます。</p>
       <button id="history-refresh" type="button">最新の履歴を読み込む</button>
       <p id="history-name-note" class="small">氏名は音声認識の表記です。漢字の指定がない場合、漢字は確認されていません。</p><p id="history-status" class="small" role="status">保存状態を確認中です。</p><p id="history-action-status" class="small" role="status"></p><ol id="history-list"></ol>
@@ -187,7 +225,8 @@
     </section>
     <section class="panel timeline-panel"><div class="panel-heading"><h2>この実験の時系列</h2><span class="small">最大60件 · 生音声は保存しません</span></div><ol id="timeline" class="timeline" aria-live="polite"></ol></section>
     </details>
-    <footer><strong>未検証：</strong>固定HGW・携帯Bluetooth・既存番号・実AIの受付品質と費用・実ヘッドセット品質・Windows/WSL2・配布パッケージ。両電話経路の初版要件は維持しています。<br>AudioSocketとブラウザ橋渡しは交換可能なPoC方式で、最終製品方式や公開許可ではありません。</footer>
+    </details>
+    <footer><strong>今回確認済み：</strong>このWindows/WSL環境でのローカル画面起動。<strong>未確認：</strong>実AIによる受付成功と費用、本人のマイク・ヘッドセットでの音声入出力と聴取、固定HGW・携帯Bluetooth・既存番号を使う実電話、配布パッケージ。両電話経路の初版要件は維持しています。<br>AudioSocketとブラウザ橋渡しは交換可能なPoC方式で、最終製品方式や公開許可ではありません。</footer>
   </main>
 </body>
 </html>

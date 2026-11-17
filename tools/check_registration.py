@@ -135,7 +135,7 @@ def exercise(binary, root, wrong=False):
         processes.append(bridge)
         lab.check(bridge.stdout.readline().strip() == "READY", "registration bridge did not start")
         with log_path.open("w", encoding="utf-8") as log:
-            ast = subprocess.Popen([str(lab.ASTERISK), "-f", "-C", str(run / "etc/asterisk.conf")], stdout=log, stderr=subprocess.STDOUT, env=lab.ENV)
+            ast = lab.start_asterisk(run, log)
             processes.append(ast)
             lab.wait_for(lambda: "Asterisk Ready." in log_path.read_text(errors="replace") or ast.poll() is not None, 15, "registration Asterisk startup")
             lab.check(ast.poll() is None, "registration Asterisk exited")

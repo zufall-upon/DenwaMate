@@ -176,6 +176,8 @@ def exercise_dots(output):
     with fixture() as (_console, server, driver):
         fake = AudioFixture()
         server.setup.audio = fake
+        driver.click("#nav-settings")
+        driver.click("#dots-try > summary")
         lab.wait_for(lambda: not driver.js("return document.querySelector('#dots-prepare').disabled"), 5, "audio setup unavailable")
         driver.click("#dots-prepare")
         lab.wait_for(lambda: "完了できません" in driver.text("#dots-state"), 5, "preparation failure not explained")
@@ -237,6 +239,8 @@ def exercise_dots(output):
         driver.call("/refresh", {})
         lab.wait_for(lambda: fake.phase == "idle" and fake.releases == 3, 5, "reload restarted or retained preparation")
         lab.check(server.setup.thread is None, "reload restarted runner")
+        driver.click("#nav-settings")
+        driver.click("#dots-try > summary")
         # After a port owner restart the validated, already-armed setup has no
         # browser grant. The new page must explicitly claim it without starting AI.
         fake.phase, fake.armed = "prepared", True
@@ -269,6 +273,8 @@ def exercise_pipewire_dots(original_sink):
     writer = None
     try:
         with fixture(setup_connector=connector) as (_console, server, driver):
+            driver.click("#nav-settings")
+            driver.click("#dots-try > summary")
             def fixture_arm(audio):
                 # The real shared PC default/mute is deliberately untouched in
                 # this synthetic test. Input and output below are owned devices.
@@ -384,10 +390,12 @@ threading.Event().wait()
 def exercise(output):
     with fixture() as (console, server, driver):
         driver.viewport(1360, 1000)
+        driver.click("#nav-settings")
         for selector, target in (("#goal-phone", "phone-setup"), ("#goal-ai", "api-panel"),
-                                 ("#goal-reception", "reception-setup")):
+                                 ("#goal-try", "dots-try"), ("#goal-reception", "technical-info")):
             driver.click(selector)
             lab.check(driver.js(f"return document.getElementById('{target}').open"), "goal did not open its explanation")
+        driver.js("document.querySelector('#reception-setup').open=true;return true")
         lab.check(driver.js("return document.querySelector('#begin-reception').disabled"), "unimplemented real reception is actionable")
         lab.check("常用の受付は開始できません" in driver.text("#reception-start-reason"), "real reception limitation missing")
         driver.click("#goal-ai")
@@ -412,16 +420,19 @@ def exercise(output):
         lab.check(server.setup.thread is None, "configuration started the runner")
         driver.click("#api-cancel")
         lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 4, "prepared settings not cancelled")
-        for target in ("phone-setup", "api-panel", "reception-setup"):
+        for target in ("phone-setup", "api-panel", "reception-setup", "dots-try", "technical-info"):
             if driver.js(f"return document.getElementById('{target}').open"):
                 driver.click(f"#{target}>summary")
-        driver.click("#goal-try")
+        driver.js("const e=document.querySelector('#api-mode');e.value='mock';e.dispatchEvent(new Event('change'));return true")
+        driver.click("#nav-reception")
         for width, name in ((1360, "desktop"), (390, "narrow"), (320, "320")):
             driver.viewport(width, 1000)
             driver.js("scrollTo(0,0);return true")
             lab.check(driver.js("return document.documentElement.scrollWidth<=innerWidth"), "initial view overflows")
-            lab.check(driver.js("const r=document.querySelector('#start').getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&!document.querySelector('#start').disabled"), "first nonbilling action is not in the initial viewport")
-            lab.check("実際の電話" in driver.text("#journey-state"), "idle was presented as ready real reception")
+            lab.check(driver.js("const r=document.querySelector('#beginner-start').getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&!document.querySelector('#beginner-start').disabled"), "beginner action is not in the initial viewport")
+            lab.check("2026年11月16日23時59分59秒" in driver.text("#beginner-expiry") and
+                      "日本時間" in driver.text("#beginner-expiry"), "fixed price deadline missing")
+            lab.check(driver.js("return document.body.dataset.view==='reception' && !document.querySelector('#api-panel').checkVisibility()"), "settings dominate initial view")
             lab.check(driver.js("return !document.querySelector('#technical-info').open"), "technical details dominate initial view")
             lab.check("synthetic-foolproof-key" not in driver.js("return document.body.innerText"), "fixture key exposed")
             save_capture_exclusive(output / f"after-first-{name}.png", base64.b64decode(driver.call("/screenshot")))
@@ -433,9 +444,11 @@ def exercise(output):
         lab.check(sum(event["kind"] == "着信" for event in console.events) == before + 1, "double click started two calls")
         lab.check(driver.js("return document.querySelector('#start').disabled"), "second start still enabled")
         lab.check("二重" in driver.text("#try-reason"), "double-start reason missing")
+        driver.click("#nav-settings")
         driver.click("#api-panel>summary")
         lab.check(driver.js("return document.querySelector('#api-panel').open"), "active setup/cancellation route is inaccessible")
         driver.click("#api-panel>summary")
+        driver.click("#nav-reception")
         driver.click("#handoff")
         lab.wait_for(lambda: "準備失敗" in driver.text("#handoff-status"), 5, "unprepared handoff not rejected")
         lab.check(driver.js("return document.querySelector('#handoff-status').checkVisibility()"), "handoff failure is hidden in technical details")

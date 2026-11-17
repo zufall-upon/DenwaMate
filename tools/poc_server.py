@@ -11,6 +11,7 @@ import argparse
 import base64
 import copy
 from collections import deque
+import hashlib
 import json
 from pathlib import Path
 import queue
@@ -330,9 +331,15 @@ class LiveMediaPeer:
     # receiver join can overlap retirement of the primary receiver.
     SIDEBAND_RETIRE_WAIT_SECONDS = 5.0
     FINALIZER_JOIN_SECONDS = 14.0
+    DIALOGUE_OBSERVATION_WAIT_SECONDS = 5.0
     def __init__(self, fixture=None, transport_mode="memory", transport_factory=None, wait_started=True,
                  adapter_factory=None, model="gpt-live-1", voice="marin", backend_model=None, sock=None,
-                 live_greeting=None, transcript_archive=None, private_proxy_enabled=False):
+                 live_greeting=None, transcript_archive=None, private_proxy_enabled=False,
+                 synthetic_dialogue_observation=False):
+        if type(synthetic_dialogue_observation) is not bool:
+            raise ValueError("invalid synthetic dialogue observation")
+        if synthetic_dialogue_observation and wait_started:
+            raise ValueError("synthetic dialogue observation requires deferred startup")
         self.server = None
         self.transport = None
         self.ai = None
@@ -405,6 +412,13 @@ class LiveMediaPeer:
         # Local receive/send order, not a provider utterance ID or proof that
         # the remote caller heard the audio. Old entries are simply unavailable.
         self.output_timeline = deque(maxlen=8192)
+        # Opted in only by the in-process synthetic caller. Hashes are bounded,
+        # never persisted, and do not claim human hearing or ASR recognition.
+        self.dialogue_output_anchors = synthetic_dialogue_observation
+        self.dialogue_anchors = deque(maxlen=8192)
+        # Only the in-process synthetic dialogue may defer its receiver until
+        # the bound reception and output observers have been installed.
+        self._dialogue_receive_ready = threading.Event() if synthetic_dialogue_observation else None
         self.delivery_health = None
         self.input_speech_epoch = 0
         self.last_input_speech = 0.0
@@ -467,6 +481,13 @@ class LiveMediaPeer:
             self.output_tracking = True
             self.ai.transcript_observer = self._observe_transcript
 
+    def release_dialogue_observation(self):
+        if self._dialogue_receive_ready is not None:
+            with self.lock:
+                if not self.output_tracking:
+                    raise ValueError("synthetic dialogue observation unavailable")
+                self._dialogue_receive_ready.set()
+
     def _observe_transcript(self, event):
         with self.lock:
             if self.output_tracking and not event.received_after_gate:
@@ -484,7 +505,22 @@ class LiveMediaPeer:
             sequence = self.output_sequence + 1
             self.sock.sendto(b"DMO1" + struct.pack("!Q", sequence) + data, address)
             self.output_sequence = sequence
+            anchor = None
+            if self.dialogue_output_anchors and voiced:
+                sent_at = time.monotonic()
+                # One complete voiced 32-sample anchor; callers match this
+                # digest against actual received PCM, including frame joins.
+                flags = [abs(value) >= 1200 for (value,) in struct.iter_unpack("<h", data)]
+                count = sum(flags[:32])
+                for start in range(len(flags) - 31):
+                    if count >= 8:
+                        anchor = hashlib.sha256(data[start * 2:start * 2 + 64]).digest()
+                        break
+                    if start + 32 < len(flags):
+                        count += flags[start + 32] - flags[start]
             self.output_timeline.append(("audio", sequence, self._delivery_health(), voiced))
+            if anchor is not None:
+                self.dialogue_anchors.append((sequence, sent_at, anchor))
         else:
             self.sock.sendto(data, address)
         self.output_to_bridge_bytes += len(data)
@@ -500,7 +536,8 @@ class LiveMediaPeer:
             self.first_voiced_output = True
         for offset in range(0, len(audio), 4096):
             with self.lock:
-                if not (self.active and self.address):
+                stopped = self.ai._managed_response_stop
+                if not (self.active and self.address and not (stopped and stopped.stop_event.is_set())):
                     if self.active and not self.address:
                         if self.live_greeting:
                             remaining = audio[offset:]
@@ -522,7 +559,8 @@ class LiveMediaPeer:
             raise
         self.ai.startup_diagnostic.sideband_end()
         relay = ReflectedRelay(connection, self._deliver_output,
-                               lambda: self.gate('reflected Live route unavailable', fault_code='live-receive'))
+                               lambda: self.gate('reflected Live route unavailable', fault_code='live-receive'),
+                               observe_managed=self.ai.observe_managed_response)
         with self.lock:
             accepted = self.active and self.reflection is None
             if accepted:
@@ -540,6 +578,11 @@ class LiveMediaPeer:
                     "live_input_voiced_frames": self.live_input_voiced_frames,
                     "live_input_last_voiced": self.live_input_last_voiced,
                     "delivery": self._delivery_health()}
+
+    def dialogue_audio_observation(self):
+        """In-process, bounded PCM anchors paired with the existing timeline."""
+        with self.lock:
+            return {"timeline": list(self.output_timeline), "anchors": list(self.dialogue_anchors)}
 
     @staticmethod
     def text_output_context(text, events):
@@ -744,6 +787,17 @@ class LiveMediaPeer:
 
     def receive(self):
         self.initialized.wait()
+        if self._dialogue_receive_ready is not None:
+            deadline = time.monotonic() + self.DIALOGUE_OBSERVATION_WAIT_SECONDS
+            while not self._dialogue_receive_ready.wait(max(0, min(.05, deadline - time.monotonic()))):
+                if self.receive_stopped.is_set():
+                    return
+                if time.monotonic() >= deadline:
+                    self.ai.startup_diagnostic.fail(code="timeout")
+                    self.gate("synthetic dialogue observation timeout", fault_code="startup-input-timeout")
+                    return
+            if self.receive_stopped.is_set():
+                return
         while not self.receive_stopped.is_set():
             try:
                 event = self.ai.receive(0.05)
@@ -1013,8 +1067,7 @@ class Console:
             lab.config(directory, sip_port, rtp_port, audio_port)
             log_path = directory / "asterisk.log"
             log = log_path.open("w", encoding="utf-8")
-            asterisk = subprocess.Popen([str(lab.ASTERISK), "-f", "-C", str(directory / "etc/asterisk.conf")],
-                                        stdout=log, stderr=subprocess.STDOUT, env=lab.ENV)
+            asterisk = lab.start_asterisk(directory, log)
             processes.append(asterisk)
             lab.wait_for(lambda: self.cancel.is_set() or "Asterisk Ready." in log_path.read_text(errors="replace") or asterisk.poll() is not None, 15, "Asterisk startup timed out")
             if self.cancel.is_set():
@@ -1215,7 +1268,8 @@ class Console:
                         self.action_lock.release()
                     return
                 continue
-            if time.monotonic() - call["since"] > call.get("time_limit", 120):
+            time_limit = call.get("time_limit", 120)
+            if time_limit is not None and time.monotonic() - call["since"] > time_limit:
                 if self.action_lock.acquire(blocking=False):
                     try:
                         if self.call is call:
@@ -1490,7 +1544,11 @@ class Console:
         self.human.close()
 
 
-def run_server(console, port, *, setup_connector=None, setup_observer=None, setup_key_store=None, setup_history_store=None):
+def run_server(console, port, *, setup_connector=None, setup_observer=None, setup_key_store=None, setup_history_store=None,
+               personal_browser_capability=None):
+    if personal_browser_capability is not None and (port == 8765 or not isinstance(personal_browser_capability, str) or
+            re.fullmatch(r'[A-Za-z0-9_-]{43}', personal_browser_capability) is None):
+        raise ValueError("personal browser requires a separate, capability-bound server")
     if not console.public_mock_only:
         raise ValueError("a trial media engine cannot be exposed through the mock WebUI")
     from api_setup import ConsoleSwitch, TrialSetup
@@ -1499,7 +1557,8 @@ def run_server(console, port, *, setup_connector=None, setup_observer=None, setu
     history_store = setup_history_store if setup_history_store is not None else ReceptionHistory()
     audio = ExternalAudio(lab.PRIVATE / "runs" / f"dots-audio-{port}.json")
     setup = TrialSetup(console, connector=setup_connector, observer=setup_observer, key_store=setup_key_store,
-                       audio=audio, port=port, history_store=history_store)
+                       audio=audio, port=port, history_store=history_store,
+                       personal_browser_capability=personal_browser_capability)
     server = _serve_console(ConsoleSwitch(setup), port, setup=setup, history_store=history_store)
     # The listener must be bound before touching a port-specific prior journal.
     audio.recover()
@@ -1610,8 +1669,14 @@ def _serve_console(console, port, setup=None, history_store=None):
             body = (WEB / name).read_bytes()
         else:
             return Response(404, "Not Found", Headers(), b"Not Found")
-        return Response(200, "OK", Headers({"Content-Type": mime, "Content-Length": str(len(body)), "Cache-Control": "no-store",
-                                            "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"}), body)
+        headers = Headers({"Content-Type": mime, "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                           "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"})
+        if parsed.path == "/" and setup and setup.personal_browser_capability is not None:
+            # Public instance identity, not a grant. The launcher checks this
+            # through Windows before handing the private fragment to Edge.
+            headers["X-DenwaMate-Personal-Instance"] = hashlib.sha256(
+                setup.personal_browser_capability.encode("ascii")).hexdigest()
+        return Response(200, "OK", headers, body)
 
     def handler(ws):
         path = urlsplit(ws.request.path).path
@@ -1635,7 +1700,7 @@ def _serve_console(console, port, setup=None, history_store=None):
         elif path == "/setup" and setup is not None:
             import secrets
             token = secrets.token_urlsafe(32)
-            ws.send(json.dumps({"type": "ready", "token": token, **setup.snapshot()}))
+            ws.send(json.dumps({"type": "ready", "token": token, **setup.snapshot(owner=token)}))
             try:
                 while not console.closed:
                     try:
@@ -1646,23 +1711,31 @@ def _serve_console(console, port, setup=None, history_store=None):
                         if not isinstance(command, dict) or not secrets.compare_digest(str(command.get("token", "")), token):
                             raise ValueError("invalid token")
                         action = command.get("action")
+                        if setup.synthetic_authorization is not None:
+                            if action not in {"prepare", "start", "start-test", "cancel", "status"}:
+                                raise ValueError("operation unavailable in synthetic trial")
+                            owner = setup.synthetic_authorization.owner
+                            if action in {"start", "start-test", "cancel"} and owner is not None and token != owner:
+                                raise ValueError("synthetic setup owner required")
                         candidates = None
                         if action in {"audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"}:
                             candidates = setup.audio_action(token, action, command.get("settings"))
+                        elif action == "claim-personal-browser":
+                            setup.claim_personal_browser(token, command.get("capability"))
                         elif action == "prepare":
                             setup.prepare(token, command.get("settings"))
                         elif action == "save-key":
                             setup.save_key(command.get("settings"))
                         elif action == "delete-key":
                             setup.delete_key()
-                        elif action == "reconcile-budget":
-                            setup.reconcile_budget(command.get("settings"))
-                        elif action == "register-budget-plan":
-                            setup.register_budget_plan(command.get("settings"))
+                        elif action in {"reconcile-budget", "register-budget-plan"}:
+                            # Keep historical records intact; the public workflow
+                            # no longer accepts or calculates financial data.
+                            raise ValueError("financial reconciliation is external")
                         elif action == "start":
-                            setup.start(token)
+                            setup.start(token, nonce=command.get("nonce"))
                         elif action == "start-test":
-                            setup.start(token, nonbilling=True)
+                            setup.start(token, nonbilling=True, nonce=command.get("nonce"))
                         elif action == "cancel":
                             setup.cancel(token)
                         elif action == "reset":
@@ -1672,18 +1745,20 @@ def _serve_console(console, port, setup=None, history_store=None):
                         elif action != "status":
                             raise ValueError("invalid action")
                         ws.send(json.dumps({"type": "setup", "action": action, "ok": True,
-                                            **({"candidates": candidates} if candidates is not None else {}), **setup.snapshot()}))
+                                            **({"candidates": candidates} if candidates is not None else {}), **setup.snapshot(owner=token)}))
                     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError, RuntimeError):
                         name = command.get("action") if isinstance(command, dict) else None
-                        if name not in ("prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
+                        if name not in ("claim-personal-browser", "prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
                             name = None
-                        ws.send(json.dumps({"type": "setup", "action": name, "ok": False, **setup.snapshot()}))
+                        ws.send(json.dumps({"type": "setup", "action": name, "ok": False, **setup.snapshot(owner=token)}))
                     finally:
                         # In particular do not retain a submitted key in the loop.
                         command = None
             finally:
                 setup.disconnected(token)
         elif path == "/trial-audio" and setup is not None:
+            if setup.synthetic_authorization is not None:
+                raise ValueError("synthetic trial does not permit other media")
             hello = json.loads(ws.recv(timeout=3))
             with setup.lock:
                 target = setup.current
@@ -1709,7 +1784,20 @@ def _serve_console(console, port, setup=None, history_store=None):
                         hello.get("type") != "external-pcm" or
                         (hello.get("clock") == "browser-v1") != setup.browser_audio):
                     raise ValueError("external caller unavailable")
-                caller.attach_external(hello)
+                synthetic = setup.synthetic_authorization
+                if setup.personal_browser_active:
+                    import secrets
+                    capability = hello.get("personal_browser_capability")
+                    if (hello.get("clock") != "browser-v1" or not isinstance(capability, str) or
+                            re.fullmatch(r'[A-Za-z0-9_-]{43}', capability) is None or
+                            setup.personal_browser_capability is None or
+                            not secrets.compare_digest(capability, setup.personal_browser_capability)):
+                        raise ValueError("personal browser caller unavailable")
+                if synthetic is None:
+                    caller.attach_external(hello)
+                else:
+                    with target.lock:
+                        synthetic.attach(setup, target, caller, hello)
             try:
                 ready = {"type": "ready", "rate": 8000, "frame_samples": 160}
                 # A Windows browser and WSL do not share a monotonic clock.
@@ -1721,6 +1809,9 @@ def _serve_console(console, port, setup=None, history_store=None):
                 last_input, admitted, next_output = time.monotonic(), False, time.monotonic()
                 input_seen = output_ready = False
                 while not console.closed and not caller.stop.is_set() and not caller.external_gated:
+                    if synthetic is not None:
+                        with setup.lock, target.lock:
+                            synthetic.current(setup, target, caller, hello)
                     if not target.browser_binding_current(hello):
                         break
                     now = time.monotonic()
@@ -1736,7 +1827,12 @@ def _serve_console(console, port, setup=None, history_store=None):
                             output_ready = True
                         else:
                             try:
-                                fresh = caller.external_receive(message)
+                                if synthetic is None:
+                                    fresh = caller.external_receive(message)
+                                else:
+                                    with setup.lock, target.lock:
+                                        synthetic.check_frame(setup, target, caller, hello, message)
+                                        fresh = caller.external_receive(message)
                             except ValueError:
                                 # Stop can gate the caller after recv but before
                                 # this frame acquires its lock. Discard the frame
@@ -1789,6 +1885,8 @@ def _serve_console(console, port, setup=None, history_store=None):
                 try:
                     if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and not trusted(ws, ws.request):
                         break
+                    if setup and setup.synthetic_authorization is not None and setup.phase in {"starting", "running", "stopping"}:
+                        raise ValueError("synthetic trial accepts no control input")
                     if setup:
                         console.action(command, browser=True, trusted_browser=trusted(ws, ws.request))
                     else:
@@ -1798,6 +1896,8 @@ def _serve_console(console, port, setup=None, history_store=None):
                     detail = "操作を拒否しました。通話の状態と接続を確認してください。" if getattr(console, "live_mode", False) else str(error)
                     ws.send(json.dumps({"type": "result", "ok": False, "error": detail}, ensure_ascii=False))
         elif path == "/audio":
+            if setup and setup.synthetic_authorization is not None:
+                raise ValueError("synthetic trial does not permit other media")
             if setup and setup.snapshot()["phase"] == "finished":
                 return
             peer = console.human
@@ -1880,20 +1980,32 @@ def main():
                         help="non-billing Live mock: actual loopback websocket (default) or in-process memory")
     parser.add_argument("--adopt-prepared-desktop", action="store_true",
                         help="arm a verified, unused port-owned preparation before a manual Dots start")
+    parser.add_argument("--personal-browser-grant", action="store_true",
+                        help="isolated, capability-bound one-time personal browser grant")
     args = parser.parse_args()
+    if args.personal_browser_grant and (args.port == 8765 or args.adopt_prepared_desktop):
+        parser.error("personal browser grant requires a separate browser-only server")
+    if args.personal_browser_grant:
+        import secrets
+        personal_browser_capability = secrets.token_urlsafe(32)
+    else:
+        personal_browser_capability = None
     for path in (lab.PRIVATE / "runs", lab.PRIVATE / "logs"):
         path.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="console-", dir=lab.PRIVATE / "runs") as temp:
         console = Console(Path(temp), mock_transport=args.mock_transport)
         try:
-            with run_server(console, args.port) as server:
+            with run_server(console, args.port, personal_browser_capability=personal_browser_capability) as server:
                 if args.adopt_prepared_desktop:
                     if server.setup.audio.phase != "prepared" or server.setup.phase != "idle":
                         raise RuntimeError("verified prepared audio required")
                     server.setup.audio.arm_desktop()
                 for signum in (signal.SIGINT, signal.SIGTERM):
                     signal.signal(signum, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
-                print(f"DenwaMate local PoC http://127.0.0.1:{args.port} / Ctrl-C to stop", flush=True)
+                if personal_browser_capability is not None:
+                    print(f"Personal browser URL: http://127.0.0.1:{args.port}/#personal-browser={personal_browser_capability}", flush=True)
+                else:
+                    print(f"DenwaMate local PoC http://127.0.0.1:{args.port} / Ctrl-C to stop", flush=True)
                 server.serve_forever()
         finally:
             console.close()

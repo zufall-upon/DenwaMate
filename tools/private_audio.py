@@ -211,8 +211,9 @@ class ReflectedRelay:
     RECOVERY_SECONDS = 18.0
     CANDIDATE_SECONDS = 3.0
 
-    def __init__(self, connection, forward, fault):
+    def __init__(self, connection, forward, fault, observe_managed=None):
         self.connection, self.forward, self.fault = connection, forward, fault
+        self.observe_managed = observe_managed
         self.lock = threading.RLock()
         self.collector = ReflectedCandidates()
         self.recovery = None
@@ -387,14 +388,20 @@ class ReflectedRelay:
                     raw = self.connection.recv(timeout=0.05)
                 except TimeoutError:
                     raw = None
+                event = None
+                if raw is not None:
+                    event = json.loads(raw)
+                    if not isinstance(event, dict):
+                        raise ValueError('invalid sideband event')
+                    # Observe created IDs outside the relay lock; do not
+                    # dispatch tool events or usage a second time.
+                    if self.observe_managed is not None and event.get('type') == 'response.event':
+                        self.observe_managed(event)
                 with self.lock:
                     if self.stopped.is_set():
                         break
                     now = time.monotonic()
-                    if raw is not None:
-                        event = json.loads(raw)
-                        if not isinstance(event, dict):
-                            raise ValueError('invalid sideband event')
+                    if event is not None:
                         kind = event.get('type')
                         if kind in ('session.output_audio.delta', 'session.output_transcript.delta'):
                             try:

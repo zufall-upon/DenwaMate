@@ -1,38 +1,37 @@
 #!/usr/bin/env python3
-"""Submit a developer-reviewed budget plan for the local browser-caller route.
-
-The input contains assumptions and evidence, never API keys or SIP passwords.
-This operation neither reconciles the user's provider observation nor starts a call.
-"""
+"""Legacy plan submission is unavailable in external self-confirmation mode."""
 import argparse
-import copy
 from datetime import timedelta
-import json
 from pathlib import Path
-
-from websockets.sync.client import connect
 
 import api_budget
 
+REFUSAL = ('Legacy budget plan registration and reconciliation are unavailable. '
+           'Check the cumulative 30 USD externally, including past, unknown, '
+           'unreflected and estimated costs; use explicit self-confirmation in '
+           'the browser. The app does not calculate or verify your costs. '
+           'An expired price deadline still prevents a paid start.')
+
 
 def _capture_observation(plan, budget):
-    """Bind unchanged stress assumptions to the saved public observation.
+    """Bind unchanged stress assumptions to the reconciled observation.
 
-    Do not read a private ledger, refresh evidence timestamps, or reconcile as
-    part of registration. The same observation must be re-submitted through
-    the public reconciliation action after registration; its actual observer
-    and the evidence for its scope must not be misrepresented.
+    Do not read a private ledger or refresh evidence timestamps. The existing
+    exact-match contract remains in force after registration.
     """
     if 'historical_risk' not in plan:
         return
+    # Capturing a still-confirmed observation does not validate or register a
+    # plan. The public submit entrypoint below is unconditionally unavailable.
     if (not isinstance(budget, dict) or budget.get('ledger_status') != 'ready' or
             budget.get('pending_attempts') != 0 or
-            budget.get('reason') not in ('plan_unconfirmed', 'within_plan', 'insufficient')):
-        raise ValueError('save a current provider observation in the UI first')
+            budget.get('reason') not in ('plan_unconfirmed', 'within_plan', 'insufficient') or
+            (budget.get('plan_registration') or {}).get('status') == 'unconfirmed'):
+        raise ValueError('current provider observation unavailable or unconfirmed')
     try:
         current = {key: budget['reconciliation'][key] for key in api_budget.OBSERVATION_FIELDS}
     except (KeyError, TypeError):
-        raise ValueError('save a current provider observation in the UI first') from None
+        raise ValueError('current provider observation unavailable or unconfirmed') from None
     original = plan['historical_risk']['observation']
     api_budget._scope(current)
     now = api_budget._now()
@@ -49,26 +48,9 @@ def _capture_observation(plan, budget):
     plan['historical_risk']['observation'] = current
 
 
-def submit(port, plan, *, private_proxy=False, technical_short=False, successor=False):
-    if not isinstance(plan, dict) or 'conditions' in plan:
-        raise ValueError('developer plan must omit conditions')
-    captured = copy.deepcopy(plan)
-    captured['conditions'] = api_budget.developer_plan_conditions('browser', private_proxy=private_proxy, technical_short=technical_short)
-    origin = f'http://127.0.0.1:{port}'
-    with connect(f'ws://127.0.0.1:{port}/setup', origin=origin, proxy=None, open_timeout=3, close_timeout=1) as ws:
-        ready = json.loads(ws.recv(timeout=5))
-        if ready.get('type') != 'ready' or not isinstance(ready.get('token'), str):
-            raise ValueError('setup connection unavailable')
-        _capture_observation(captured, ready.get('budget'))
-        if successor:
-            offer = (ready.get('budget') or {}).get('successor_context')
-            if 'successor' in captured or not isinstance(offer, dict):
-                raise ValueError('successor evidence unavailable')
-            captured['successor'] = copy.deepcopy(offer)
-        ws.send(json.dumps({'action': 'register-budget-plan', 'token': ready['token'], 'settings': captured}))
-        result = json.loads(ws.recv(timeout=5))
-        if result.get('action') != 'register-budget-plan' or result.get('ok') is not True:
-            raise ValueError('plan rejected')
+def submit(port, plan, observation=None, *, private_proxy=False, technical_short=False, successor=False, managed_response_stop=False):
+    # Do not connect, read observations or mutate a plan under this contract.
+    raise ValueError(REFUSAL)
 
 
 def main():
@@ -78,20 +60,13 @@ def main():
     parser.add_argument('--private-proxy', action='store_true', help='include the additional bounded private Responses assumption')
     parser.add_argument('--technical-short', action='store_true', help='select the separate startup-inclusive 120-second private browser trial')
     parser.add_argument('--successor', action='store_true', help='request the validated one-time successor at the current boundary')
+    parser.add_argument('--managed-response-stop', action='store_true', help='capture the reviewed unique-created observation stop for the short trial')
+    parser.add_argument('--observation', type=Path, help='existing external aggregate observation JSON; never an API key')
     args = parser.parse_args()
     if not 1 <= args.port <= 65535:
         parser.error('invalid port')
-    try:
-        if args.plan.stat().st_size > 1_000_000:
-            raise ValueError('plan too large')
-        with args.plan.open(encoding='utf-8') as source:
-            plan = json.load(source)
-        submit(args.port, plan, private_proxy=args.private_proxy, technical_short=args.technical_short,
-               successor=args.successor)
-    except Exception:
-        print('Plan not registered. Save a current provider observation in the UI; verify reviewed assumptions, scope, prices and server state.')
-        raise SystemExit(1) from None
-    print('Plan registered for this source and browser route. Re-submit the same saved observation through public reconciliation; admission is still required.')
+    print(REFUSAL)
+    raise SystemExit(1)
 
 
 if __name__ == '__main__':

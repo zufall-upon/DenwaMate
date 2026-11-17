@@ -2,6 +2,7 @@
 import queue
 import math
 from collections import deque
+from contextlib import nullcontext
 import socket
 import struct
 import threading
@@ -40,6 +41,7 @@ class LocalCaller:
         self.external_attached = False
         self.external_used = False
         self.external_gated = False
+        self.synthetic_guard = None
         self.external_failed = False
         self.first_external_fault = None
         self.last_external_input = None
@@ -178,28 +180,30 @@ class LocalCaller:
                 # real incoming callers retain the common bounded capture rule.
                 if time.monotonic() >= next_frame and identified and self.console.state in {
                         "greeting", "mock-ai", "preparing", "human", "handoff-failed"}:
-                    if self.source == "external-pcm":
-                        frame = self._take_external(self.external_input, "input")
-                        pcm = frame[1] if frame else bytes(320)
-                    elif identified and self.console.state == "mock-ai" and position < len(clip):
-                        pcm = struct.pack("<160h", *clip[position:position + 160])
-                        position += 160
-                        stamp = time.monotonic()
-                        if self.first_speech_at is None:
-                            self.first_speech_at = stamp
-                        self.last_speech_at = stamp
-                        self.sent_frames += 1
-                        self.speech_complete = position == len(clip)
-                    else:
-                        pcm = bytes(320)
-                    # recv may have used a shorter deadline-specific timeout;
-                    # retain the original send timeout for the next frame.
-                    connection.settimeout(0.004)
-                    connection.sendall(b"\x10\x01\x40" + pcm)
-                    if self.source == "external-pcm" and frame:
-                        with self.external_lock:
-                            self.external_counts["input_forwarded"] += 1
-                            self.last_external_input = time.monotonic()
+                    guard = self.synthetic_guard() if self.synthetic_guard is not None else nullcontext()
+                    with guard:
+                        if self.source == "external-pcm":
+                            frame = self._take_external(self.external_input, "input")
+                            pcm = frame[1] if frame else bytes(320)
+                        elif identified and self.console.state == "mock-ai" and position < len(clip):
+                            pcm = struct.pack("<160h", *clip[position:position + 160])
+                            position += 160
+                            stamp = time.monotonic()
+                            if self.first_speech_at is None:
+                                self.first_speech_at = stamp
+                            self.last_speech_at = stamp
+                            self.sent_frames += 1
+                            self.speech_complete = position == len(clip)
+                        else:
+                            pcm = bytes(320)
+                        # recv may have used a shorter deadline-specific timeout;
+                        # retain the original send timeout for the next frame.
+                        connection.settimeout(0.004)
+                        connection.sendall(b"\x10\x01\x40" + pcm)
+                        if self.source == "external-pcm" and frame:
+                            with self.external_lock:
+                                self.external_counts["input_forwarded"] += 1
+                                self.last_external_input = time.monotonic()
                     next_frame = max(next_frame + 0.02, time.monotonic() + 0.019)
                 # Do not let a fixed recv timeout repeatedly overshoot the
                 # next 20 ms send deadline. Even a small overshoot on every

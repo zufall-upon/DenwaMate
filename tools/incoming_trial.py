@@ -171,6 +171,7 @@ class IncomingConsole(app.Console):
                  model="gpt-live-1", voice="marin", sip_profile=None, backend_model=None,
                   human_factory=None, connector_kind=None, local_caller=False, caller_source="phone-free",
                   fixed_test_greeting=False, history_store=None, conversation_seconds=None,
+                  unlimited_conversation=False,
                   reception_audit=False, private_proxy_admitted=False):
         if technology not in INCOMING_CONTEXTS or not math.isfinite(wait_seconds) or wait_seconds <= 0:
             raise ValueError("explicit supported technology and finite wait required")
@@ -180,6 +181,9 @@ class IncomingConsole(app.Console):
         self.local_caller_enabled = local_caller
         self.caller_source = caller_source
         self.local_caller = None
+        # An in-process synthetic caller may arm this one console before its
+        # external-pcm handshake. It is not a public setup or UI setting.
+        self._synthetic_dialogue_observation = False
         self.managed_audio_failed = False
         self.media_faults = []
         self.media_diagnostic_lock = threading.Lock()
@@ -214,6 +218,7 @@ class IncomingConsole(app.Console):
         self.reception_snapshot = None
         self.reception_audit_enabled = reception_audit is True
         self.reception_confirmations = {}
+        self.reception_provenance = {}
         self.reception_snapshot_kind = 'unavailable'
         self.history_store = history_store if history_store is not None else ReceptionHistory()
         self.history_save = 'not-attempted'
@@ -239,6 +244,7 @@ class IncomingConsole(app.Console):
         self.event_lock = threading.RLock()
         self.started_once = False
         self.conversation_seconds = conversation_seconds
+        self.unlimited_conversation = unlimited_conversation
         self.conversation_started_at = None
         self.conversation_ended_at = None
         self.pbx_stopped = False
@@ -290,7 +296,8 @@ class IncomingConsole(app.Console):
         available = bool(call and peer and peer.ai.delegation_mode == "responses" and
                          getattr(peer.ai, "private_proxy_enabled", False) and
                          callable(getattr(peer.ai, "_private_response_create", None)) and self.reception_identity)
-        result = {"available": available, "revision": None, "state": "unavailable", "held": True, "uncertain": False,
+        result = {"available": available, "selected": bool(getattr(self, "_private_proxy_enabled", False)),
+                  "revision": None, "state": "unavailable", "held": True, "uncertain": False,
                   "media_sent": False,
                   "reflected_audio_after_dispatch": False,
                   "recovery_capable": bool(available and getattr(peer, 'reflection_selected', False) and
@@ -432,9 +439,11 @@ class IncomingConsole(app.Console):
                 return app.LiveMediaPeer(adapter_factory=self.adapter_factory, wait_started=False, model=self.model, voice=self.voice,
                                          backend_model=self.backend_model, sock=sock, live_greeting=self.live_greeting,
                                          transcript_archive=archive,
-                                         private_proxy_enabled=self._private_proxy_enabled)
+                                         private_proxy_enabled=self._private_proxy_enabled,
+                                         synthetic_dialogue_observation=self._synthetic_dialogue_observation)
             return app.LiveMediaPeer("prompt" if scenario == "speech" else None, transport_mode=mode,
-                                     wait_started=False, backend_model=self.backend_model, transcript_archive=archive)
+                                     wait_started=False, backend_model=self.backend_model, transcript_archive=archive,
+                                     synthetic_dialogue_observation=self._synthetic_dialogue_observation)
         except BaseException:
             archive.finish(False, 0)
             raise
@@ -448,6 +457,7 @@ class IncomingConsole(app.Console):
         status["history_save"] = self.history_save
         archive = getattr(self, 'transcript_archive', None)
         status["transcript_save"] = archive.status if archive else 'not-attempted'
+        status["transcript_coverage"] = archive.coverage_snapshot() if archive else None
         status["reception_closing"] = self.reception_closing
         status["no_response"] = dict(self.no_response)
         status["local_caller"] = self.local_caller_enabled
@@ -500,6 +510,7 @@ class IncomingConsole(app.Console):
             if self.reception_snapshot is not None:
                 status["fields"] = dict(self.reception_snapshot["labels"])
                 status["field_revisions"] = dict(self.reception_snapshot["revisions"])
+                status["candidate_provenance"] = self.candidate_provenance(self.reception_snapshot)
         return status
 
     def clear_transcript(self, binding):
@@ -531,6 +542,10 @@ class IncomingConsole(app.Console):
                     if cleared != "reception:cleared":
                         raise ValueError("reception evidence clear failed")
                 adapter.clear_transcripts()
+                caller_evidence = getattr(self, "_reception_caller_evidence", None)
+                if caller_evidence is not None:
+                    caller_evidence.clear()
+                    self._reception_caller_omitted_through = 0
                 adapter.reception_audit.clear()
                 adapter.reception_diagnostics.clear()
                 if self.summary is not None:
@@ -544,6 +559,23 @@ class IncomingConsole(app.Console):
     @staticmethod
     def read_reception(port):
         return IncomingConsole.parse_reception(lab.send_control(port, "RSNAPSHOT"))
+
+    def candidate_provenance(self, snapshot):
+        """Only project metadata still bound to this call, segment and Rust value."""
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get('fields'), dict):
+            return {}
+        identity = getattr(self, 'reception_identity', None)
+        segment = identity.split()[-1] if isinstance(identity, str) and identity else None
+        result = {}
+        for field, item in getattr(self, 'reception_provenance', {}).items():
+            current = snapshot['fields'].get(field)
+            if (current and current['state'] in {'pending', 'confirmed'} and
+                    item['call_record_id'] == self.call_record_id and
+                    item['connection_generation'] == self.generation and item['ai_segment_id'] == segment and
+                    item['revision'] == current['revision'] and item['_value'] == current['value']):
+                result[field] = {key: item[key] for key in
+                    ('origin', 'quote_alignment', 'revision', 'connection_generation', 'ai_segment_id')}
+        return result
 
     def reception_ready(self, port):
         try:
@@ -569,6 +601,10 @@ class IncomingConsole(app.Console):
         segment = ai.ai.ai_segment_id
         identity = f"{self.call_record_id} {self.generation} {segment}"
         self.reception_identity = identity
+        # Mirror only caller fragments that Rust actually retained. Assistant
+        # deltas must not evict them merely because the display window is full.
+        self._reception_caller_evidence = deque(maxlen=100)
+        self._reception_caller_omitted_through = 0
         # Capture the call's mode here, rather than a later mutable setting.
         retain_diagnostics = self.reception_audit_enabled
         before_by_tool = {}
@@ -732,11 +768,20 @@ class IncomingConsole(app.Console):
             if not isinstance(text, str): raise ValueError("invalid caller fragment")
             with self.lock:
                 # A clear may have won between adapter insertion and callback.
-                if not any(part["arrival_sequence"] == seq for part in ai.ai.transcript_snapshot()):
+                part = next((part for part in ai.ai.transcript_snapshot()
+                             if part["arrival_sequence"] == seq and part["speaker"] == "caller" and
+                             not part["received_after_gate"] and part["text"] == text), None)
+                if part is None:
                     return
                 reply = lab.send_control(control_port, f"RFRAG {identity} {seq} {text.encode().hex() or '-'}")
                 if reply not in {"fragment:retained", "error:frozen"}:
                     raise ValueError("caller fragment not retained: " + reply)
+                if reply == "fragment:retained":
+                    if len(self._reception_caller_evidence) == self._reception_caller_evidence.maxlen:
+                        self._reception_caller_omitted_through = (
+                            self._reception_caller_evidence[0]["arrival_sequence"])
+                    self._reception_caller_evidence.append({key: part[key] for key in
+                        ("arrival_sequence", "speaker", "text", "start_ms", "end_ms")})
         def propose(delegation, tool, args):
             quote = args["evidence"]
             semantic = args.get('_semantic') is True
@@ -747,26 +792,45 @@ class IncomingConsole(app.Console):
             with self.lock:
                 snapshot = self.read_reception(control_port)
                 self.reception_snapshot = snapshot
+                prior_provenance = self.candidate_provenance(snapshot)
+                needs_candidate_target = bool(semantic and args['operation'] == 'confirm' and
+                    prior_provenance.get(args['field'], {}).get('quote_alignment') == 'unverified')
                 if retain_diagnostics and tool not in before_by_tool and len(before_by_tool) < 512:
                     before_by_tool[tool] = state_only(snapshot)
                 scope = lab.send_control(control_port, f"RSCOPE {identity} {args['field']}")
                 revision, boundary_seq, boundary_offset = (int(n) for n in scope.split(":"))
                 transcript = ai.ai.transcript_snapshot()
+                caller_snapshot = list(self._reception_caller_evidence)
+                # Return the same retained caller material that may support
+                # an update, alongside the recent assistant display window.
+                # Only Rust-retained caller fragments are eligible. Times are
+                # the original event times, never reconstructed for old text.
+                context_by_sequence = {
+                    part['arrival_sequence']: {key: part[key] for key in
+                        ('arrival_sequence', 'speaker', 'text', 'start_ms', 'end_ms')}
+                    for part in transcript
+                    if part['speaker'] == 'assistant' and not part['received_after_gate']}
+                context_by_sequence.update({part['arrival_sequence']: part for part in caller_snapshot})
+                context_parts, size = [], 0
+                for seq in sorted(context_by_sequence, reverse=True):
+                    part = context_by_sequence[seq]
+                    if size + len(part['text']) > 8192: break
+                    context_parts.append(part)
+                    size += len(part['text'])
+                context_parts.reverse()
+                returned_caller = {part['arrival_sequence'] for part in context_parts if part['speaker'] == 'caller'}
                 def application_context(current):
                     version, latest, frozen = (int(n) for n in lab.send_control(control_port, f"RCONTEXT {identity}").split(':'))
                     # Bounded text actually returned by this app, not a claim
                     # about managed Responses' otherwise unobserved input.
-                    parts, size = [], 0
-                    for part in reversed(transcript):
-                        if part['received_after_gate']: continue
-                        if size + len(part['text']) > 8192: break
-                        parts.append({key: part[key] for key in ('arrival_sequence', 'speaker', 'text', 'start_ms', 'end_ms')})
-                        size += len(part['text'])
-                    parts.reverse()
-                    return {'version': version, 'caller_sequence': latest, 'frozen': bool(frozen),
+                    result = {'version': version, 'caller_sequence': latest, 'frozen': bool(frozen),
                             'call_record_id': self.call_record_id, 'ai_segment_id': segment,
-                            'fields': copy.deepcopy(current['fields']), 'transcript': parts,
+                            'fields': copy.deepcopy(current['fields']), 'transcript': copy.deepcopy(context_parts),
                             'retained_window_only': True, 'backend_input_visibility': 'unknown'}
+                    provenance = self.candidate_provenance(current)
+                    if provenance:
+                        result['candidate_provenance'] = provenance
+                    return result
                 context = {"revision": revision, "fields": snapshot["labels"], "candidates": []}
                 if semantic:
                     context['context'] = application_context(snapshot)
@@ -808,34 +872,109 @@ class IncomingConsole(app.Console):
                         groups.append(group); group = []
                     group.append((seq, offset, text[offset:]))
                 if group: groups.append(group)
-                matches = []
-                for group in groups:
-                    view = "".join(text for _, _, text in group)
-                    start = 0
-                    while True:
-                        at = view.find(quote, start)
-                        if at < 0: break
-                        spans, position = [], 0
-                        for seq, offset, text in group:
-                            left, right = max(at, position), min(at + len(quote), position + len(text))
-                            if left < right:
-                                spans.append((seq, offset + left - position, offset + right - position))
-                            position += len(text)
-                        matches.append(spans)
-                        if len(matches) >= 2: break
-                        start = at + 1
-                    if len(matches) >= 2: break
+                def find_matches(search_groups):
+                    found = []
+                    for group in search_groups:
+                        view = "".join(text for _, _, text in group)
+                        start = 0
+                        while True:
+                            at = view.find(quote, start)
+                            if at < 0: break
+                            spans, position = [], 0
+                            for seq, offset, text in group:
+                                left, right = max(at, position), min(at + len(quote), position + len(text))
+                                if left < right:
+                                    spans.append((seq, offset + left - position, offset + right - position))
+                                position += len(text)
+                            found.append(spans)
+                            if len(found) >= 2: return found
+                            start = at + 1
+                    return found
+                matches = find_matches(groups)
+                if len(matches) < 2 and args["operation"] in {"set", "append"}:
+                    # Candidate updates can also use the longer caller-only
+                    # window. Check it even when the display window matched:
+                    # a second occurrence must remain ambiguous. Confirm,
+                    # refuse and review retain their recent conversation scope.
+                    # Join only contiguous caller deltas, never across an
+                    # omitted assistant turn.
+                    retained_groups, retained_group = [], []
+                    for part in caller_snapshot:
+                        seq, text = part["arrival_sequence"], part["text"]
+                        if seq < boundary_seq:
+                            continue
+                        offset = boundary_offset if seq == boundary_seq else 0
+                        if offset >= len(text):
+                            continue
+                        if retained_group and seq != retained_group[-1][0] + 1:
+                            retained_groups.append(retained_group)
+                            retained_group = []
+                        retained_group.append((seq, offset, text[offset:]))
+                    if retained_group:
+                        retained_groups.append(retained_group)
+                    for retained_match in find_matches(retained_groups):
+                        if retained_match not in matches:
+                            matches.append(retained_match)
+                            if len(matches) >= 2:
+                                break
+                # A current context does not establish which question a
+                # repeated quote answers. Keep all matches and reject
+                # ambiguity rather than attributing an unrelated latest reply.
                 context["candidates"] = [[{"sequence": seq, "start": start, "end": end}
                                           for seq, start, end in spans] for spans in matches]
-                if not matches:
-                    return {"status": "pending", "reason": "caller evidence not yet retained", **context}
-                if len(matches) != 1:
+                if len(matches) > 1:
                     return {"status": "rejected", "reason": "caller evidence ambiguous", **context}
+                omitted = bool(args["operation"] in {"set", "append"} and
+                               self._reception_caller_omitted_through and
+                               self._reception_caller_omitted_through >= boundary_seq)
+                outside = bool(semantic and matches and
+                               any(seq not in returned_caller for seq, _, _ in matches[0]))
+                unverified = bool(semantic and args["operation"] in {"set", "append"} and
+                                  (not matches or omitted or outside))
+                if unverified:
+                    # An assistant-only quote is known not to be caller proof.
+                    # It is not a safe basis even for this candidate fallback.
+                    assistant_text = ''.join(part['text'] for part in transcript
+                                             if part['speaker'] == 'assistant' and not part['received_after_gate'])
+                    audio_observed = False
+                    if not context['context']['caller_sequence']:
+                        observe_audio = getattr(ai, 'completion_observation', None)
+                        if callable(observe_audio):
+                            try:
+                                observation = observe_audio()
+                                audio_observed = (observation.get('active') is True and
+                                    type(observation.get('live_input_voiced_frames')) is int and
+                                    observation['live_input_voiced_frames'] > 0)
+                            except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                                pass
+                    if (not matches and quote in assistant_text) or not (context['context']['caller_sequence'] or audio_observed):
+                        return {"status": "pending", "reason": "caller evidence not yet retained", **context}
+                    old_caller = ''.join(part['text'] if part['arrival_sequence'] < boundary_seq else
+                        part['text'][:boundary_offset] if part['arrival_sequence'] == boundary_seq else ''
+                        for part in caller_snapshot)
+                    if not matches and boundary_seq and quote in old_caller:
+                        return {"status": "rejected", "result": "error:evidence-order", **context}
+                    before = snapshot['fields'][args['field']]
+                    if before['state'] != 'missing' or revision > 0 or boundary_seq > 0:
+                        delivered = (self.call_record_id, segment, context['context']['version'])
+                        if args.get('context_version') != context['context']['version'] or ai.ai._reception_context_delivered != delivered:
+                            return {"status": "rejected", "result": "error:context",
+                                    "reason": "current reception context required", "retry_required": True, **context}
+                        changed = args['operation'] == 'append' or args['value'] != before['value']
+                        if (changed or before['state'] in {'confirmed', 'refused'}) and context['context']['caller_sequence'] <= boundary_seq:
+                            return {"status": "rejected", "result": "error:evidence-order", **context}
+                    context["candidates"] = []
+                elif not matches:
+                    return {"status": "pending", "reason": "caller evidence not yet retained", **context}
+                elif omitted or outside:
+                    context["candidates"] = []
+                    return {"status": "pending", "reason": "caller material not yet available", **context}
                 if not semantic and args.get("_deadline") is not None and time.monotonic() >= args["_deadline"]:
                     return {"status": "rejected", "result": "error:evidence", "reason": "caller evidence timeout", **context}
-                spans = matches[0]
+                spans = [] if unverified else matches[0]
                 confirmation = None
                 closed_refusal = False
+                observed_question = ""
                 question = args.get("question", "")
                 if semantic:
                     if args['operation'] == 'confirm':
@@ -850,10 +989,13 @@ class IncomingConsole(app.Console):
                             preceding.append(part)
                         preceding.reverse()
                         raw_question = ''.join(part['text'] for part in preceding)
+                        if needs_candidate_target and (not raw_question or len(raw_question) > 2048):
+                            return {"status": "rejected", "result": "error:confirmation-evidence", **context}
                         question_spans = [{'sequence': part['arrival_sequence'], 'start': 0,
                                            'end': len(part['text'])} for part in preceding if part['text']]
                         if raw_question and len(raw_question) <= 2048:
                             question = raw_question
+                            observed_question = raw_question
                         else:
                             # This remains the model's interpretation when the
                             # raw question is outside the retained window.
@@ -932,13 +1074,19 @@ class IncomingConsole(app.Console):
                 # Recheck at dispatch as well as after waiting for the console.
                 if semantic and material_expired():
                     return {"status": "pending", "reason": "caller material not yet available", **context}
-                encoded_spans = ",".join(f"{seq}:{start}:{end}" for seq, start, end in spans)
+                encoded_spans = "-" if unverified else ",".join(f"{seq}:{start}:{end}" for seq, start, end in spans)
                 verb = "RAPPLYL" if semantic else "RAPPLYQ" if confirmation else "RAPPLYC" if closed_refusal else "RAPPLYS"
+                encoded_quote = "-" if unverified else hx(quote)
+                version = context['context']['version'] if unverified else args.get('context_version')
+                audio_marker = unverified and not context['context']['caller_sequence'] and audio_observed
                 command = (f"{verb} {identity} {hx(delegation)} {hx(tool)} {args['field']} {args['operation']} "
-                            f"{revision} {encoded_spans} {hx(quote)} {hx(args['value'])}" +
-                             (f" {args.get('context_version') if args.get('context_version') is not None else '-'}" if semantic else "") +
+                            f"{revision} {encoded_spans} {encoded_quote} {hx(args['value'])}" +
+                             (f" {version if version is not None else '-'}" if semantic else "") +
+                            (" audio" if audio_marker else "") +
+                            (f" {hx(observed_question)}" if observed_question else "") +
                             (f" {hx(confirmation_id)}" if confirmation and not semantic else ""))
-                ai.ai._observe("evidence_matched")
+                if not unverified:
+                    ai.ai._observe("evidence_matched")
                 try:
                     reply = lab.send_control(control_port, command)
                     # EOF returns an empty string rather than an exception.
@@ -955,6 +1103,18 @@ class IncomingConsole(app.Console):
                 snapshot = self.read_reception(control_port)
                 self.reception_snapshot = snapshot
                 if reply.startswith('applied:'):
+                    if semantic and args['operation'] in {'set', 'append'}:
+                        field = args['field']
+                        alignment = 'unverified' if unverified else 'matched'
+                        if args['operation'] == 'append' and prior_provenance.get(field, {}).get('quote_alignment') != 'matched':
+                            alignment = 'unverified'
+                        if not hasattr(self, 'reception_provenance'):
+                            self.reception_provenance = {}
+                        self.reception_provenance[field] = {
+                            'origin': 'ai', 'quote_alignment': alignment,
+                            'revision': snapshot['fields'][field]['revision'],
+                            'connection_generation': self.generation, 'ai_segment_id': segment,
+                            'call_record_id': self.call_record_id, '_value': snapshot['fields'][field]['value']}
                     self.reception_confirmations = {
                         field: evidence for field, evidence in self.reception_confirmations.items()
                         if snapshot['fields'][field]['state'] == 'confirmed' and
@@ -971,7 +1131,7 @@ class IncomingConsole(app.Console):
                 # turn has superseded the evidence for the callback.
                 # An unknown readiness response must never imply completion.
                 complete = self.reception_ready(control_port)
-                if reply.startswith('applied:') and (complete or self.reception_saved_live):
+                if reply.startswith('applied:') and (complete or self.reception_saved_live or unverified):
                     # The persisted snapshot is explicitly still in a call;
                     # finalization later replaces it under the same identity.
                     record = {'call_record_id': self.call_record_id,
@@ -980,6 +1140,9 @@ class IncomingConsole(app.Console):
                                          'injected-test' if self.connector_kind == 'injected-test' else 'authorized-live-request'),
                                'end_reason': ReceptionHistory.ACTIVE_REASON, 'end_status': 'unconfirmed',
                                'snapshot': 'last-observed', 'fields': snapshot['fields']}
+                    provenance = self.candidate_provenance(snapshot)
+                    if provenance:
+                        record['candidate_provenance'] = provenance
                     if self.reception_confirmations:
                         record['confirmations'] = copy.deepcopy(self.reception_confirmations)
                     # A failed write can be unconfirmed after replacement. Any
@@ -993,13 +1156,14 @@ class IncomingConsole(app.Console):
                         self.history_save = 'failed'
                 history_save = self.history_save
                 returned_context = application_context(snapshot) if semantic else None
-            seq, start, _ = spans[0]
-            end = spans[-1][2]
-            ai.ai.reception_audit.append({"call_record_id": self.call_record_id, "connection_generation": int(identity.split()[1]),
-                "ai_segment_id": segment, "delegation_id": delegation, "tool_call_id": tool, "field": args["field"],
-                "operation": args["operation"], "value": args["value"], "revision": args["revision"],
-                "caller_sequence": seq, "start": start, "end": end, "spans": context["candidates"][0],
-                "evidence": quote, "rust_result": reply, "confirmation": confirmation})
+            if not unverified:
+                seq, start, _ = spans[0]
+                end = spans[-1][2]
+                ai.ai.reception_audit.append({"call_record_id": self.call_record_id, "connection_generation": int(identity.split()[1]),
+                    "ai_segment_id": segment, "delegation_id": delegation, "tool_call_id": tool, "field": args["field"],
+                    "operation": args["operation"], "value": args["value"], "revision": args["revision"],
+                    "caller_sequence": seq, "start": start, "end": end, "spans": context["candidates"][0],
+                    "evidence": quote, "rust_result": reply, "confirmation": confirmation})
             result = {"status": "applied" if reply.startswith("applied:") else "rejected",
                       "result": reply, "revision": snapshot["revisions"][args["field"]],
                       "fields": snapshot["labels"], "candidates": context["candidates"],
@@ -1008,6 +1172,8 @@ class IncomingConsole(app.Console):
             if semantic:
                 result['context'] = returned_context
                 result['review_required'] = not (semantic_review and reply.startswith('applied:'))
+                if args['field'] in self.candidate_provenance(snapshot):
+                    result['candidate_provenance'] = self.candidate_provenance(snapshot)[args['field']]
             if reply == "error:purpose-context":
                 result["reason"] = "既存の用件を残すため追加条件はappend、明示された訂正はその根拠を含めてsetしてください。"
             elif (not semantic and reply == "error:evidence" and args["field"] in {"name", "purpose"} and
@@ -1100,6 +1266,9 @@ class IncomingConsole(app.Console):
                 self.proxy_busy = recovering
                 return {"status": "accepted", "state": "recovery-review" if recovering else "speech-requested"}
         ai.ai.private_proxy_proposal = proxy_proposal
+        release = getattr(ai, "release_dialogue_observation", None)
+        if callable(release):
+            release()
 
     def request_reception_finish(self, peer):
         """Only a delivered successful receipt may request an announcement."""
@@ -1417,6 +1586,9 @@ class IncomingConsole(app.Console):
                              'injected-test' if self.connector_kind == 'injected-test' else 'authorized-live-request'),
                   'end_reason': reason, 'end_status': end_status, 'snapshot': self.reception_snapshot_kind,
                   'fields': self.reception_snapshot['fields'] if self.reception_snapshot is not None else None}
+        provenance = self.candidate_provenance(self.reception_snapshot)
+        if provenance:
+            record['candidate_provenance'] = provenance
         if diagnostic is not None:
             record['media_diagnostic'] = copy.deepcopy(diagnostic)
         if record['fields'] is not None:
@@ -1434,7 +1606,11 @@ class IncomingConsole(app.Console):
         if archive is not None:
             peer = call['ai']
             stopped = not peer.receiver.is_alive() and (peer.finalizer is None or not peer.finalizer.is_alive())
-            archive.finish(stopped, peer.ai.transcript_count)
+            same_call = (archive.call_record_id == call['call_record_id'] and
+                         archive.generation == self.transcript_generation and
+                         getattr(peer.ai, 'transcript_archive', None) is archive)
+            observation = summary.get('delegation_observation') if same_call else None
+            archive.finish(stopped, peer.ai.transcript_count, observation)
 
     def reception(self, scenario):
         raise ValueError("incoming受付は模擬backend提案のみ。手動SETは使えません")
@@ -1452,7 +1628,17 @@ class IncomingConsole(app.Console):
         call["endpoint"]["owner"] = owner
 
     def control(self, call, command):
-        return lab.send_control(call["control_port"], command + " " + call["endpoint"]["audio_uuid"])
+        archive = getattr(self, 'transcript_archive', None)
+        handoff = (command == 'HANDOFF' and archive is not None and
+                   call.get('call_record_id') == archive.call_record_id)
+        if handoff:
+            # An unacknowledged switch may still have taken effect; retain the
+            # conservative boundary even if the control request fails.
+            archive.handoff_started()
+        result = lab.send_control(call["control_port"], command + " " + call["endpoint"]["audio_uuid"])
+        if handoff and result == 'route:human':
+            archive.handoff_confirmed()
+        return result
 
     def resource_control(self, command):
         return lab.send_control(self.resources["control_port"], command + " " + self.endpoint["audio_uuid"])
@@ -1558,8 +1744,7 @@ permit=127.0.0.1/255.255.255.255
             self.configure(directory, audio_port, manager_port, sip_profile)
             log_path = directory / "asterisk.log"
             log = log_path.open("w")
-            pbx = subprocess.Popen([str(lab.ASTERISK), "-f", "-C", str(directory / "etc/asterisk.conf")],
-                                   stdout=log, stderr=subprocess.STDOUT, env=lab.ENV)
+            pbx = lab.start_asterisk(directory, log)
             processes.append(pbx)
             self.resources.update(asterisk=pbx, log=log)
             lab.wait_for(lambda: self.cancel.is_set() or pbx.poll() is not None or
@@ -1658,6 +1843,8 @@ permit=127.0.0.1/255.255.255.255
                 # The incoming runner controls the exact media deadline. This
                 # independent watchdog must not preempt that deadline.
                 self.call["time_limit"] = self.conversation_seconds + 5
+            elif self.unlimited_conversation:
+                self.call["time_limit"] = None
             self.transcript_admitted = True
             self.state = "greeting"
             self.event("着信受入", f"実Asterisk {endpoint['technology']} channelと音声UUIDを照合。HFP/携帯網は未確認。")
@@ -1871,8 +2058,12 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
         browser_server_factory=None, connector_kind=None, local_caller=False, startup_diagnostic=None,
         caller_source="phone-free", fixed_test_greeting=False, history_store=None,
         conversation_seconds=None, on_connected=None, reception_audit=False, private_proxy_admitted=False,
-        cleanup_deadline=None):
-    if not all(math.isfinite(x) and x > 0 for x in (args.wait_seconds, args.max_elapsed)):
+        cleanup_deadline=None, unlimited_conversation=False):
+    if (not math.isfinite(args.wait_seconds) or args.wait_seconds <= 0 or
+            (unlimited_conversation and (args.max_elapsed is not None or conversation_seconds is not None or
+                                         max_usage_seconds is not None or media_deadline is None)) or
+            (not unlimited_conversation and
+             (type(args.max_elapsed) not in (int, float) or not math.isfinite(args.max_elapsed) or args.max_elapsed <= 0))):
         raise ValueError("finite positive bounds required")
     if not args.accept:
         return {"mode": "dry-run", "network_connections": 0, "pbx_started": False}
@@ -1910,6 +2101,7 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                                   human_factory=human_factory, connector_kind=connector_kind, local_caller=local_caller,
                                   caller_source=caller_source, fixed_test_greeting=fixed_test_greeting,
                                   history_store=history_store, conversation_seconds=conversation_seconds,
+                                  unlimited_conversation=unlimited_conversation,
                                   reception_audit=reception_audit, private_proxy_admitted=private_proxy_admitted)
         try:
             host = browser_server_factory or app.run_incoming_server
@@ -1940,18 +2132,19 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                 if startup_diagnostic is not None:
                     startup_diagnostic().fail(code="thread_start")
                 result["reason"] = "incoming-fault"
-            limit = min(began + args.max_elapsed, media_deadline) if media_deadline is not None else began + args.max_elapsed
+            limit = (media_deadline if unlimited_conversation else
+                     min(began + args.max_elapsed, media_deadline) if media_deadline is not None else began + args.max_elapsed)
             connected_reported = False
             while thread_started:
                 connected_at = console.conversation_started_at
-                if conversation_seconds is not None and connected_at is not None:
-                    limit = connected_at + conversation_seconds
+                if connected_at is not None and (conversation_seconds is not None or unlimited_conversation):
+                    limit = None if unlimited_conversation else connected_at + conversation_seconds
                     if not connected_reported:
                         connected_reported = True
                         if on_connected:
                             on_connected(connected_at)
-                if time.monotonic() >= limit:
-                    result["reason"] = "incoming-timeout" if conversation_seconds is not None and connected_at is None else "elapsed-limit"
+                if limit is not None and time.monotonic() >= limit:
+                    result["reason"] = "incoming-timeout" if (conversation_seconds is not None or unlimited_conversation) and connected_at is None else "elapsed-limit"
                     break
                 if console.ready.is_set() and not readiness_reported:
                     readiness_reported = True
@@ -2047,7 +2240,7 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                 result["mobile_module_prepared"] = console.mobile_module_prepared
                 result["rejected_events"] = console.rejected_events
                 result["elapsed_seconds"] = round(time.monotonic() - began, 3)
-                if conversation_seconds is not None:
+                if conversation_seconds is not None or unlimited_conversation:
                     start_at = console.conversation_started_at
                     end_at = console.conversation_ended_at
                     result["conversation_seconds"] = (round(max(0, end_at - start_at), 3)
@@ -2055,14 +2248,24 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
     return result
 
 
-def run_authorized(args, key, connector, *, observer=None, stop_event=None, connector_kind="authorized-live-request", history_store=None, private_budget=None):
+def run_authorized(args, key, connector, *, observer=None, stop_event=None, connector_kind="authorized-live-request", history_store=None, private_budget=None, managed_stop=None, personal_browser_grant=False, browser_user_operation=False):
     """Only called after live_trial validates all explicit Live conditions.
 
     The standalone receiver CLI remains mock-only. Injected local tests use the
     same existing public Live runner; a boolean isn't actual user permission.
     """
+    if (type(personal_browser_grant) is not bool or
+            getattr(args, 'personal_browser_grant', False) is not personal_browser_grant):
+        raise ValueError("personal browser runner mismatch")
+    captured_mode = getattr(args, 'budget_mode', None)
+    if (type(browser_user_operation) is not bool or
+            browser_user_operation is not (captured_mode == api_budget.BROWSER_USER_OPERATION)):
+        raise ValueError("browser user runner mismatch")
     if getattr(args, "incoming_fixed_test_greeting", False) and connector_kind != "injected-test":
         raise ValueError("fixed diagnostic greeting requires an injected test connector")
+    if browser_user_operation and not api_budget.browser_user_settings_approved(args):
+        raise ValueError('normal browser settings unavailable')
+    unlimited = browser_user_operation
     short = getattr(args, 'incoming_technical_short', False) is True
     entered = time.monotonic()
     started = getattr(args, 'incoming_started_at', entered) if short else entered
@@ -2073,10 +2276,11 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
     if short and conversation_timed:
         raise ValueError('incompatible incoming timing modes')
     startup_grace, close_grace = api_budget.STARTUP_GRACE_SECONDS, api_budget.CLOSE_GRACE_SECONDS
-    deadline = started + args.max_elapsed + startup_grace + close_grace if conversation_timed else started + args.max_elapsed
+    deadline = (None if unlimited else started + args.max_elapsed + startup_grace + close_grace
+                if conversation_timed else started + args.max_elapsed)
     # Reserve time for gating, session.close, channel end and owned cleanup.
     # This is headroom, not a real-time scheduler or a guarantee of completion.
-    media_deadline = (started + startup_grace if conversation_timed else
+    media_deadline = (started + startup_grace if conversation_timed or unlimited else
                       deadline - close_grace if short else deadline - min(10, args.max_elapsed / 4))
     stop_event = stop_event if stop_event is not None else threading.Event()
     box, adapters, watchdogs = [key], [], []
@@ -2101,6 +2305,10 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                 if obj is not None:
                     try: getattr(obj, method)()
                     except Exception: pass  # Teardown records unconfirmed separately.
+    if managed_stop is not None:
+        if not short or managed_stop.stop_event is not stop_event:
+            raise ValueError('managed observation stop differs from runner')
+        managed_stop.on_stop = stop_short_media
     def observe_short(stage, console):
         console_box[0] = console
         if stop_event.is_set():
@@ -2108,10 +2316,12 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         if observer:
             observer(stage, console)
     def connected(at):
-        if not conversation_timed or not watchdogs:
+        if not (conversation_timed or unlimited) or not watchdogs:
             return
         old = watchdogs.pop()
         old.cancel()
+        if unlimited:
+            return
         timer = threading.Timer(max(0, at + args.max_elapsed + close_grace - time.monotonic()), abort)
         timer.daemon = True
         timer.start()
@@ -2120,6 +2330,17 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         nonlocal attempts, diagnostic, failed_diagnostic
         if attempts or stop_event.is_set() or time.monotonic() >= media_deadline:
             raise RuntimeError("single incoming Live connection unavailable")
+        if (getattr(args, 'budget_mode', None) != captured_mode or
+                (browser_user_operation and
+                 (not api_budget.browser_user_settings_approved(args) or
+                  api_budget._runtime_fingerprint() != api_budget._LOADED_FINGERPRINT)) or
+                (personal_browser_grant and
+                 (getattr(args, 'personal_browser_grant', None) is not True or
+                  getattr(args, 'budget_mode', None) != api_budget.EXTERNAL_SELF_CONFIRMATION)) or
+                (getattr(args, 'budget_mode', None) == api_budget.EXTERNAL_SELF_CONFIRMATION and
+                (api_budget.external_price_status() != 'valid' or not api_budget.external_settings_approved(args) or
+                 api_budget._runtime_fingerprint() != api_budget._LOADED_FINGERPRINT))):
+            raise RuntimeError("external price or settings unavailable")
         attempts += 1
         diagnostic.mark("connect_attempt")
         try:
@@ -2127,9 +2348,10 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             adapter = connector(api_key=api_key, allow_network=True,
                                 open_timeout=min(5, max(0.001, media_deadline - time.monotonic())))
             adapters.append(adapter)
+            adapter.managed_response_stop = managed_stop
             if private_budget is not None:
                 adapter.private_response_create = voice_ai.PrivateResponsesTransport(
-                    api_key, reserve=private_budget.reserve, settle=private_budget.settle)
+                    api_key, reserve=private_budget.reserve, settle=private_budget.settle, managed_stop=managed_stop)
                 if not callable(adapter.private_reflection_connect) and connector_kind != 'injected-test':
                     sideband_key = [api_key]
                     def connect_reflection(session_id):
@@ -2169,7 +2391,8 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             adapter.enable_short_output_capture()
         if not short:
             try:
-                timer = threading.Timer(max(0, deadline - time.monotonic()), abort)
+                watchdog_deadline = media_deadline + close_grace if unlimited else deadline
+                timer = threading.Timer(max(0, watchdog_deadline - time.monotonic()), abort)
                 timer.daemon = True
                 timer.start()
             except Exception:
@@ -2190,7 +2413,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             if time.monotonic() >= media_deadline:
                 stop_short_media()
         options = SimpleNamespace(accept=True, technology=args.incoming_technology,
-                                  wait_seconds=min(args.incoming_wait, args.max_elapsed),
+                                  wait_seconds=args.incoming_wait if unlimited else min(args.incoming_wait, args.max_elapsed),
                                   max_elapsed=args.max_elapsed, mobile_profile=args.incoming_profile,
                                   sip_profile=args.incoming_sip_profile,
                                   browser_port=getattr(args, "incoming_browser_port", None))
@@ -2203,9 +2426,11 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                        caller_source=getattr(args, "incoming_caller_source", "phone-free"),
                        fixed_test_greeting=getattr(args, "incoming_fixed_test_greeting", False), history_store=history_store,
                        conversation_seconds=args.max_elapsed if conversation_timed else None,
-                       on_connected=connected if conversation_timed else None,
+                       on_connected=connected if conversation_timed or unlimited else None,
+                       unlimited_conversation=unlimited,
                        reception_audit=getattr(args, "incoming_reception_audit", False) is True,
-                       private_proxy_admitted=private_budget is not None,
+                       private_proxy_admitted=(private_budget is not None or
+                           (connector_kind == 'injected-test' and managed_stop is not None)),
                        cleanup_deadline=deadline if short else None)
         if short:
             # Some owned cleanup APIs can block independently of their nominal
@@ -2255,7 +2480,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                         stop_event.set(); abort()
                         result.update(reason='cleanup-unconfirmed', cleanup_running=True)
                 else:
-                    try: adapter.close(timeout=max(0, deadline - time.monotonic()))
+                    try: adapter.close(timeout=close_grace if unlimited else max(0, deadline - time.monotonic()))
                     except Exception: abort()
             result["usage_seconds"] = adapter.usage_seconds
             result["backend_usage"] = list(adapter.backend_usage)
@@ -2280,7 +2505,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         result.update(mode="live", media_mode="incoming", connection_attempts=attempts,
                        monetary_cap_guaranteed=False, real_ai_quality="not-evaluated",
                        call_end_reason=result.get("end_reason"), elapsed_seconds=round(elapsed, 3),
-                       elapsed_limit_exceeded=bool(result.get('cleanup_running')) or elapsed > (args.max_elapsed + startup_grace + close_grace if conversation_timed else args.max_elapsed),
+                       elapsed_limit_exceeded=bool(result.get('cleanup_running')) or (not unlimited and elapsed > (args.max_elapsed + startup_grace + close_grace if conversation_timed else args.max_elapsed)),
                        startup_diagnostic=failed_diagnostic or diagnostic.snapshot())
     return result
 

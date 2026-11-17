@@ -18,8 +18,8 @@ import uuid
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
-PRIVATE = Path(os.environ.get("DENWAMATE_PRIVATE", "/home/user/_temp/DenwaMate"))
-RUNTIME = Path(os.environ.get("DENWAMATE_RUNTIME", PRIVATE / ".sortie-env/runtime"))
+PRIVATE = Path(os.environ.get("DENWAMATE_PRIVATE", "/home/user/_temp/DenwaMate")).absolute()
+RUNTIME = Path(os.environ.get("DENWAMATE_RUNTIME", PRIVATE / ".sortie-env/runtime")).absolute()
 RUSTC = RUNTIME / "usr/lib/rust-1.93/bin/rustc"
 ASTERISK = RUNTIME / "usr/sbin/asterisk"
 MODULES = RUNTIME / "usr/lib/x86_64-linux-gnu/asterisk/modules"
@@ -190,6 +190,7 @@ def audiosocket_dialplan(audio_port, call_id, context="poc", extension="100"):
 
 
 def config(run, sip_port, rtp_port, audio_port):
+    run = Path(run).absolute()
     for directory in ("etc", "var", "db", "run", "log", "spool", "cache", "data"):
         (run / directory).mkdir()
     shutil.copytree(RUNTIME / "usr/share/asterisk/documentation", run / "data/documentation")
@@ -202,7 +203,7 @@ astkeydir => {run}/var
 astdatadir => {run}/data
 astagidir => {run}/data
 astspooldir => {run}/spool
-astrundir => {run}/run
+astrundir => run
 astlogdir => {run}/log
 astcachedir => {run}/cache
 astsbindir => {RUNTIME}/usr/sbin
@@ -236,6 +237,13 @@ match=127.0.0.1/32
 """)
     (run / "etc/rtp.conf").write_text(f"[general]\nrtpstart={rtp_port}\nrtpend={rtp_port+20}\n")
     (run / "etc/extensions.conf").write_text(audiosocket_dialplan(audio_port, "19d48151-af44-4cc7-8dc2-da92dbcc4c91"))
+
+
+def start_asterisk(run, log):
+    # Keep the Unix control socket name bounded even when the private root is
+    # long. The relative astrundir belongs to this one private PBX workspace.
+    return subprocess.Popen([str(ASTERISK), "-f", "-C", str(Path(run).absolute() / "etc/asterisk.conf")],
+                            stdout=log, stderr=subprocess.STDOUT, env=ENV, cwd=run)
 
 
 def sip_message(method, sip_port, local_port, call_id, branch, to, cseq, body=""):
@@ -345,8 +353,7 @@ def integration(binary, run):
         processes.append(bridge)
         check(bridge.stdout.readline().strip() == "READY", "Rust bridge did not start")
         with LOG.open("w", encoding="utf-8") as log:
-            asterisk = subprocess.Popen([str(ASTERISK), "-f", "-C", str(run / "etc/asterisk.conf")],
-                                       stdout=log, stderr=subprocess.STDOUT, env=ENV)
+            asterisk = start_asterisk(run, log)
             processes.append(asterisk)
             wait_for(lambda: "Asterisk Ready." in LOG.read_text(errors="replace") or asterisk.poll() is not None,
                      15, "Asterisk startup timed out")

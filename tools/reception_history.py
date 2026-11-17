@@ -2,6 +2,7 @@
 import fcntl
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 import queue
 import secrets
@@ -15,6 +16,39 @@ import media_diagnostics
 
 class HistoryConflict(ValueError):
     """The displayed handling revision is no longer current."""
+
+
+_RECEPTION_COUNTS = ("pending_created", "proposal_rejected", "proposal_applied")
+_RECEPTION_REJECTIONS = ("revision", "evidence_missing", "evidence_ambiguous", "evidence_rejected",
+    "confirmation_evidence", "retired", "invalid_arguments", "unknown_function", "capacity",
+    "ambiguous_delegation", "not_connected", "other")
+_PENDING_REASONS = ("evidence_wait", "caller_settling", "audio_wait", "other")
+_RECEPTION_COUNT_LIMIT = 65535
+
+
+def compact_reception_observation(value):
+    """Only bounded, payload-free local counts are eligible for persistence."""
+    if not isinstance(value, dict) or value.get("availability") != "observed":
+        return None
+    counts, rejections, saturated = value.get("counts"), value.get("rejections"), value.get("saturated")
+    if not isinstance(counts, dict) or not isinstance(rejections, dict) or type(saturated) is not bool:
+        return None
+    def valid(number):
+        return type(number) is int and 0 <= number <= _RECEPTION_COUNT_LIMIT
+    if any(not valid(counts.get(key)) for key in _RECEPTION_COUNTS):
+        return None
+    if any(not valid(rejections.get(key, 0)) for key in _RECEPTION_REJECTIONS):
+        return None
+    result = {"version": 1, "availability": "observed",
+              "counts": {key: counts[key] for key in _RECEPTION_COUNTS},
+              "rejections": {key: rejections[key] for key in _RECEPTION_REJECTIONS if rejections.get(key, 0)},
+              "saturated": saturated}
+    pending = value.get("pending_reasons")
+    if pending is not None:
+        if not isinstance(pending, dict) or any(not valid(pending.get(key, 0)) for key in _PENDING_REASONS):
+            return None
+        result["pending_reasons"] = {key: pending[key] for key in _PENDING_REASONS if pending.get(key, 0)}
+    return result
 
 
 class TranscriptArchive:
@@ -37,6 +71,9 @@ class TranscriptArchive:
         self.stopping = threading.Event()
         self.worker = None
         self.terminal = None
+        # Saving the received AI text does not establish completeness of the
+        # whole call. No human speech-to-text producer exists on this route.
+        self.coverage = {'version': 1, 'completeness': 'unknown', 'human_gap': None}
         try:
             folder = self._folder(create=True)
             try:
@@ -110,6 +147,28 @@ class TranscriptArchive:
                 self.status = 'failed'
                 self.stopping.set()
 
+    def handoff_started(self):
+        # Called immediately before the route switch request, after AI gating.
+        # The request time is an observation, not an exact media boundary.
+        with self.lock:
+            if self.coverage['human_gap'] is None:
+                self.coverage = {'version': 1, 'completeness': 'unknown', 'human_gap': {
+                    'started_at': datetime.now(timezone.utc).isoformat(),
+                    'ended_at': None, 'boundary': 'handoff-attempt',
+                    'end_boundary': 'archive-finish', 'route': 'unconfirmed',
+                    'accepted_count_at_attempt': self.accepted}}
+
+    def handoff_confirmed(self):
+        with self.lock:
+            if self.coverage['human_gap'] is not None:
+                self.coverage['human_gap']['route'] = 'confirmed'
+                self.coverage['completeness'] = 'incomplete'
+
+    def coverage_snapshot(self):
+        with self.lock:
+            gap = self.coverage['human_gap']
+            return {**self.coverage, 'human_gap': dict(gap) if gap is not None else None}
+
     def _consume(self):
         # Disk latency must not block the Live receiver or the human gate.
         # A full queue or any write failure leaves no success marker.
@@ -138,7 +197,12 @@ class TranscriptArchive:
                 complete = (self.status == 'open' and self.terminal is not None and self.terminal[0] and
                             self.terminal[1] == self.count == self.accepted)
             if complete:
-                self._write({'type': 'end', 'received_count': self.count})
+                # Legacy v1 readers ignore extra fields on the end marker.
+                # No caller text or provider arguments enter this observation.
+                end = {'type': 'end', 'received_count': self.count, 'coverage': self.coverage_snapshot()}
+                if self.terminal[2] is not None:
+                    end['reception_observation'] = self.terminal[2]
+                self._write(end)
                 with self.lock:
                     if self.status == 'open': self.status = 'saved'
             else:
@@ -154,10 +218,13 @@ class TranscriptArchive:
                     with self.lock: self.status = 'failed'
                 self.fd = None
 
-    def finish(self, stopped, received_count):
+    def finish(self, stopped, received_count, reception_observation=None):
         with self.lock:
             if self.terminal is None:
-                self.terminal = (stopped, received_count)
+                self.terminal = (stopped, received_count, compact_reception_observation(reception_observation))
+                gap = self.coverage['human_gap']
+                if gap is not None:
+                    gap['ended_at'] = datetime.now(timezone.utc).isoformat()
             self.stopping.set()
         if self.worker is not None:
             self.worker.join(self.FINISH_WAIT_SECONDS)
@@ -188,6 +255,8 @@ class TranscriptArchive:
             except OSError: pass
             raise
         fragments, seen, ended, incomplete = [], {}, False, False
+        coverage = {'version': 1, 'completeness': 'unknown', 'human_gap': None}
+        reception_observation = None
         if not lines:
             raise ValueError('invalid transcript')
         header = json.loads(lines[0])
@@ -202,6 +271,32 @@ class TranscriptArchive:
                 break
             if item.get('type') == 'end':
                 ended = item.get('received_count') == len(fragments)
+                candidate = item.get('reception_observation')
+                compact = compact_reception_observation(candidate)
+                # Unknown or corrupt diagnostics never become public payloads
+                # and do not make otherwise readable conversation text vanish.
+                reception_observation = (compact if compact is not None and type(candidate.get('version')) is int and
+                                         candidate['version'] == 1 and compact == candidate else None)
+                if 'coverage' in item:
+                    candidate = item['coverage']
+                    if not isinstance(candidate, dict) or candidate.get('version') != 1:
+                        raise ValueError('invalid transcript coverage')
+                    gap = candidate.get('human_gap')
+                    if candidate.get('completeness') == 'unknown' and gap is None:
+                        coverage = {'version': 1, 'completeness': 'unknown', 'human_gap': None}
+                    elif (isinstance(gap, dict) and
+                          (candidate.get('completeness'), gap.get('route')) in
+                          (('incomplete', 'confirmed'), ('unknown', 'unconfirmed')) and
+                          gap.get('boundary') == 'handoff-attempt' and gap.get('end_boundary') == 'archive-finish' and
+                          gap.get('route') in ('confirmed', 'unconfirmed') and
+                          type(gap.get('accepted_count_at_attempt')) is int and
+                          0 <= gap['accepted_count_at_attempt'] <= len(fragments) and
+                          all(isinstance(gap.get(k), str) and 0 < len(gap[k]) <= 64 for k in ('started_at', 'ended_at'))):
+                        coverage = {'version': 1, 'completeness': candidate['completeness'], 'human_gap': {
+                            k: gap[k] for k in ('started_at', 'ended_at', 'boundary', 'end_boundary',
+                                               'route', 'accepted_count_at_attempt')}}
+                    else:
+                        raise ValueError('invalid transcript coverage')
                 continue
             if ended or item.get('type') != 'fragment' or item.get('call_record_id') != call_record_id or item.get('connection_generation') != header['connection_generation']:
                 raise ValueError('invalid transcript fragment')
@@ -215,8 +310,11 @@ class TranscriptArchive:
                 incomplete = True
             seen[seq] = item
             fragments.append({k: v for k, v in item.items() if k != 'type'})
-        return {'status': 'saved' if ended and not incomplete else 'incomplete',
-                'call_record_id': call_record_id, 'fragments': fragments}
+        result = {'status': 'saved' if ended and not incomplete else 'incomplete',
+                  'call_record_id': call_record_id, 'coverage': coverage, 'fragments': fragments}
+        if result['status'] == 'saved' and reception_observation is not None:
+            result['reception_observation'] = reception_observation
+        return result
 
 
 class ReceptionHistory:
@@ -262,7 +360,8 @@ class ReceptionHistory:
     @staticmethod
     def _validate(record):
         expected = {'call_record_id', 'observed_at', 'source', 'end_reason', 'end_status', 'snapshot', 'fields'}
-        if not isinstance(record, dict) or not expected <= set(record) or set(record) - expected - {'handling', 'confirmations', 'media_diagnostic'}:
+        if not isinstance(record, dict) or not expected <= set(record) or set(record) - expected - {
+                'handling', 'confirmations', 'media_diagnostic', 'candidate_provenance'}:
             raise ValueError('invalid history record')
         if 'media_diagnostic' in record:
             media_diagnostics.validate(record['media_diagnostic'])
@@ -284,7 +383,8 @@ class ReceptionHistory:
             raise ValueError('invalid history metadata')
         fields = record['fields']
         if record['snapshot'] == 'unavailable':
-            if fields is not None or record.get('confirmations'): raise ValueError('unavailable snapshot has fields')
+            if fields is not None or record.get('confirmations') or record.get('candidate_provenance'):
+                raise ValueError('unavailable snapshot has fields')
             return
         if not isinstance(fields, dict) or set(fields) != {'name', 'purpose', 'callback'}:
             raise ValueError('invalid history fields')
@@ -295,6 +395,18 @@ class ReceptionHistory:
                     type(item['revision']) is not int or item['revision'] < 0 or
                     (item['state'] in {'missing', 'refused'} and item['value'])):
                 raise ValueError('invalid history field')
+        provenance = record.get('candidate_provenance', {})
+        if not isinstance(provenance, dict) or set(provenance) - set(fields):
+            raise ValueError('invalid candidate provenance')
+        for field, item in provenance.items():
+            if (not isinstance(item, dict) or set(item) != {
+                    'origin', 'quote_alignment', 'revision', 'connection_generation', 'ai_segment_id'} or
+                    item['origin'] != 'ai' or item['quote_alignment'] not in {'matched', 'unverified'} or
+                    fields[field]['state'] not in {'pending', 'confirmed'} or
+                    type(item['revision']) is not int or item['revision'] != fields[field]['revision'] or
+                    type(item['connection_generation']) is not int or item['connection_generation'] <= 0 or
+                    not isinstance(item['ai_segment_id'], str) or not 1 <= len(item['ai_segment_id']) <= 128):
+                raise ValueError('invalid candidate provenance')
         confirmations = record.get('confirmations', {})
         if not isinstance(confirmations, dict) or set(confirmations) - set(fields):
             raise ValueError('invalid history confirmations')

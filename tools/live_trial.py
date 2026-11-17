@@ -75,7 +75,9 @@ def validate(args):
         return
     if not all(isinstance(x, str) and x.strip() for x in (args.model, args.voice, args.budget_condition)):
         raise ValueError("live requires an explicit model, voice and budget condition")
-    if not all(isinstance(x, (int, float)) and math.isfinite(x) and x > 0
+    from api_budget import browser_user_settings_approved
+    normal_untimed = args.media == 'incoming' and browser_user_settings_approved(args)
+    if not normal_untimed and not all(isinstance(x, (int, float)) and math.isfinite(x) and x > 0
                for x in (args.max_elapsed, args.max_usage_seconds)):
         raise ValueError("live requires positive finite elapsed and cumulative usage limits")
     if not (args.key_stdin or args.key_file):
@@ -100,18 +102,19 @@ def read_key(args, stdin):
     return key
 
 
-def run(args, *, connector=None, stdin=None, stop_event=None, observer=None, history_store=None, private_budget=None):
+def run(args, *, connector=None, stdin=None, stop_event=None, observer=None, history_store=None, private_budget=None, managed_stop=None, personal_browser_grant=False, browser_user_operation=False):
     validate(args)  # All required user choices are checked before any socket.
     if not args.live:
         return {"mode": "dry-run", "network_connections": 0, "monetary_cap_guaranteed": False}
-    if private_budget is not None and args.media != 'incoming':
+    if (private_budget is not None or managed_stop is not None) and args.media != 'incoming':
         raise ValueError('private Responses require incoming media')
     if args.media == "incoming":
         from incoming_trial import run_authorized
         result = run_authorized(args, read_key(args, stdin or sys.stdin),
                                 connector or OpenAILiveAdapter.connect_authorized,
                                 stop_event=stop_event, observer=observer, history_store=history_store,
-                                private_budget=private_budget,
+                                private_budget=private_budget, managed_stop=managed_stop,
+                                personal_browser_grant=personal_browser_grant, browser_user_operation=browser_user_operation,
                                 connector_kind="injected-test" if connector is not None else "authorized-live-request")
         result["connector_kind"] = "injected-test" if connector is not None else "authorized-live-request"
         return result

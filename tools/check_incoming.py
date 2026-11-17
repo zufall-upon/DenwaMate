@@ -233,6 +233,1322 @@ class IncomingAcceptanceTests(unittest.TestCase):
         replacement.start()
         self.addCleanup(replacement.stop)
 
+    def test_synthetic_dialogue_zero_silence(self):
+        """Only complete PCM silence may stop extending the quiet wait."""
+        import hashlib
+        import synthetic_dialogue_trial as dialogue
+
+        binding = {"call_record_id": "silence-fixture", "connection_generation": 1}
+        voice = struct.pack("<32h", *([7000] * 32)) + bytes(256)
+        status = {"binding": {**binding, "owner": "ai"}, "state": "mock-ai",
+                  "transcript": {**binding, "fragments": [{**binding, "arrival_sequence": 1,
+                                 "speaker": "assistant", "received_after_gate": False,
+                                 "text": "\u3054\u7528\u4ef6\u3092\u304a\u805e\u304b\u305b\u304f\u3060\u3055\u3044\u3002"}]}}
+        for case in ("silence", "quiet-sample", "unmatched", "old-audio"):
+            with self.subTest(case=case):
+                now = [100.0]
+                question = ("assistant", 1, "fixture", {}, now[0])
+                voiced = ("audio", 1, {}, True)
+                events = [voiced, question] if case == "old-audio" else [question, voiced]
+                anchor = bytes([1]) * 64 if case == "unmatched" else voice[:64]
+                source = SimpleNamespace(dialogue_audio_observation=lambda: {
+                    "timeline": events, "anchors": [(1, 100.0, hashlib.sha256(anchor).digest())]})
+                media = dialogue.DialogueMedia("http://127.0.0.1:1", binding, [bytes(320)], lambda: source)
+
+                class PCMStream:
+                    def __init__(self): self.frames = 0
+                    def __enter__(self): return self
+                    def __exit__(self, *_): return False
+                    def send(self, _): pass
+                    def recv(self, timeout):
+                        if self.frames == 0:
+                            self.frames += 1
+                            return json.dumps({"type": "ready", "rate": 8000, "frame_samples": 160,
+                                               "server_monotonic": now[0]})
+                        self.frames += 1
+                        now[0] += .02
+                        if self.frames == 62:
+                            media.stop.set()
+                        pcm = voice if self.frames == 2 else bytes(320)
+                        if case == "quiet-sample" and self.frames == 62:
+                            pcm = b"\x01\x00" + bytes(318)
+                        return struct.pack("!d", now[0]) + pcm
+
+                with patch.object(dialogue.time, "monotonic", side_effect=lambda: now[0]), \
+                        patch.object(dialogue, "connect", return_value=PCMStream()):
+                    control = dialogue.Dialogue(binding, media, timeout=5)
+                    control.observe(status)
+                    media.run()
+                    media.stop.clear()
+                    self.assertIsNone(media.error)
+                    self.assertEqual(media.output_frames, 61)
+                    self.assertEqual(media.question_audio(1), case in ("silence", "quiet-sample"))
+                    control.observe(status)
+                    self.assertTrue(control.question_text_seen)
+                    self.assertEqual(media.playing, case == "silence")
+                    if case == "silence":
+                        self.assertEqual(media.pending.get_nowait(), 0)
+                        self.assertTrue(control.question_audio_seen)
+                    else:
+                        self.assertTrue(media.pending.empty())
+
+    def test_synthetic_audio_observation_diagnostics(self):
+        """Distinguish absent candidates from observed, nonmatching local PCM."""
+        import hashlib
+        import synthetic_dialogue_trial as dialogue
+
+        now = time.monotonic()
+        events = [("assistant", 1, "fixture", {}, now)]
+        anchors = []
+        peer = SimpleNamespace(dialogue_audio_observation=lambda: {"timeline": events, "anchors": anchors})
+        media = dialogue.DialogueMedia("http://127.0.0.1:1", {}, [], lambda: peer)
+        self.assertFalse(media.question_audio(1))
+        self.assertEqual(media.question_audio_probe["state"], "no-post-text-voiced")
+        self.assertFalse(media.question_audio_probe["source_candidate_observed"])
+
+        events.append(("audio", 1, {}, True))
+        self.assertFalse(media.question_audio(1))
+        self.assertEqual(media.question_audio_probe["state"], "source-anchor-unavailable")
+        voiced = struct.pack("<32h", *([7000] * 32))
+        anchors.append((1, now + .1, hashlib.sha256(voiced).digest()))
+        self.assertFalse(media.question_audio(1))
+        self.assertEqual(media.question_audio_probe["state"], "caller-pcm-unavailable")
+        self.assertTrue(media.question_audio_probe["source_candidate_observed"])
+
+        media.output_history.append((now + .2, bytes(320)))
+        self.assertFalse(media.question_audio(1))
+        self.assertEqual(media.question_audio_probe["state"], "pcm-not-matched")
+        self.assertTrue(media.question_audio_probe["eligible_caller_pcm_observed"])
+        receipt = {}
+        controller = SimpleNamespace(assistant_text_seen=False, question_text_seen=False,
+                                     question_audio_seen=False, question_sequence=1)
+        dialogue.observe_dialogue_progress(receipt, controller, media)
+        self.assertEqual(receipt["question_audio_probe"]["state"], "pcm-not-matched")
+        self.assertEqual(receipt["question_audio_probe_scope"], "current-question")
+        self.assertEqual(set(receipt["question_audio_probe"]),
+                         {"state", "source_candidate_observed", "eligible_caller_pcm_observed",
+                          "matched_observed"})
+
+        media.output_history.append((now + .3, voiced + bytes(256)))
+        self.assertTrue(media.question_audio(1))
+        self.assertEqual(media.question_audio_probe["state"], "matched")
+        self.assertTrue(media.question_audio_probe["matched_observed"])
+        controller.question_sequence = 2
+        dialogue.observe_dialogue_progress(receipt, controller, media)
+        self.assertEqual(receipt["question_audio_probe_scope"], "earlier-or-unconfirmed")
+        events.append(("assistant", 2, "next fixture", {}, now + .4))
+        self.assertFalse(media.question_audio(2))
+        self.assertEqual(media.question_audio_probe["state"], "no-post-text-voiced")
+        self.assertFalse(media.question_audio_probe["source_candidate_observed"])
+        self.assertFalse(media.question_audio_probe["matched_observed"])
+        dialogue.observe_dialogue_progress(receipt, controller, media)
+        self.assertEqual(receipt["question_audio_probe_scope"], "current-question")
+
+    def test_synthetic_dialogue_stage_observation(self):
+        """Keep same-call progress even when a synthetic turn is interrupted."""
+        import synthetic_dialogue_trial as dialogue
+
+        binding = {"call_record_id": "fixture-call", "connection_generation": 7, "owner": "ai"}
+        fragment = {**binding, "arrival_sequence": 1, "speaker": "assistant",
+                    "received_after_gate": False, "text": "ご用件をお聞かせください。"}
+        status = {"binding": binding, "state": "mock-ai",
+                  "transcript": {**binding, "fragments": [fragment]}}
+        media = SimpleNamespace(playing=False, completed=0, error=None, last_output=0.0,
+                                question_audio=Mock(side_effect=[False, True]),
+                                play=Mock(side_effect=dialogue.ProbeError("synthetic-stop")))
+        now = [100.0]
+        with patch.object(dialogue.time, "monotonic", side_effect=lambda: now[0]):
+            controller = dialogue.Dialogue(binding, media, timeout=30)
+            foreign = {**status, "binding": {**binding, "connection_generation": 8}}
+            controller.observe(foreign)
+            self.assertFalse(controller.assistant_text_seen)
+            now[0] = 101.0
+            controller.observe(status)
+            self.assertTrue(controller.assistant_text_seen)
+            self.assertTrue(controller.question_text_seen)
+            self.assertFalse(controller.question_audio_seen)
+            now[0] = 103.0
+            controller.observe(status)
+            self.assertFalse(controller.question_audio_seen)
+            before = {"assistant_text": "unconfirmed", "question_text": "unconfirmed",
+                      "live_output_audio": "unconfirmed", "synthetic_speech_frames_sent": 0}
+            dialogue.observe_dialogue_progress(before, controller, None)
+            self.assertEqual((before["assistant_text"], before["question_text"], before["live_output_audio"]),
+                             ("observed", "observed", "unconfirmed"))
+            now[0] = 104.0
+            with self.assertRaisesRegex(dialogue.ProbeError, "synthetic-stop"):
+                controller.observe(status)
+            self.assertTrue(controller.question_audio_seen)
+
+        class InterruptedSocket:
+            def __init__(self):
+                self.first = True
+                self.frames = 0
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return False
+
+            def send(self, payload):
+                if isinstance(payload, bytes):
+                    self.frames += 1
+                    if self.frames == 3:
+                        raise OSError("synthetic interrupted send")
+
+            def recv(self, timeout):
+                if self.first:
+                    self.first = False
+                    return json.dumps({"type": "ready", "rate": 8000, "frame_samples": 160,
+                                       "server_monotonic": time.monotonic()})
+                raise TimeoutError()
+
+        clip = b"\x01\x00" * 160 * 3
+        partial = dialogue.DialogueMedia("http://127.0.0.1:1", binding, [clip], lambda: None)
+        partial.play(0)
+        with patch.object(dialogue, "connect", return_value=InterruptedSocket()):
+            partial.run()
+        self.assertEqual(partial.error, "media-unconfirmed")
+        self.assertEqual((partial.speech_frames_sent, partial.completed), (2, 0))
+        receipt = {"assistant_text": "unconfirmed", "question_text": "unconfirmed",
+                   "live_output_audio": "unconfirmed", "synthetic_speech_frames_sent": 0}
+        dialogue.observe_dialogue_progress(receipt, controller, partial)
+        self.assertEqual((receipt["assistant_text"], receipt["question_text"], receipt["live_output_audio"]),
+                         ("observed", "observed", "observed"))
+        self.assertEqual(receipt["synthetic_speech_frames_sent"], 2)
+        self.assertFalse(dialogue.succeeded(receipt, nonbilling=True))
+
+    def test_synthetic_dialogue_controller(self):
+        import api_budget
+        for combined_recap in (False, True):
+            with self.subTest(combined_recap=combined_recap), \
+                    patch.object(api_budget, "external_price_status", return_value="valid"):
+                self._check_synthetic_dialogue_controller(combined_recap)
+
+    def _check_synthetic_dialogue_controller(self, combined_recap):
+        """Real public setup/Local/Rust/PCM with a strictly nonbilling Live peer."""
+        from reception_history import ReceptionHistory, TranscriptArchive
+        import synthetic_dialogue_trial as dialogue
+        from voice_ai import encode_ulaw, decode_ulaw
+
+        clips = dialogue.load_turns()
+        live = app.LoopbackLiveServer()
+        live.engine.inputs = deque(maxlen=4000)
+        live.engine.produce = lambda: live.engine.stop.wait(90)
+        commands, attempts, media_instances, controllers, result, event_checks, frames, used_settings = [], [], [], [], [], [], [], []
+        original_send = live.engine.send
+        def capture(message):
+            commands.append(json.loads(message))
+            original_send(message)
+        live.engine.send = capture
+        def connector(**options):
+            attempts.append(options["api_key"] == "synthetic-key")
+            ai = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{live.port}/v1/live/sessions")
+            ai.transport = BoundedWebSocketTransport(ai.transport)
+            return ai
+        real_run = live_trial.run
+        def capture_run(args, **options):
+            used_settings.append((args.model, args.voice, args.backend_model, args.max_elapsed,
+                                  args.max_usage_seconds, args.incoming_caller_source,
+                                  args.incoming_browser_audio, args.incoming_external_consent,
+                                  args.incoming_private_proxy, args.allow_backend_charges))
+            return real_run(args, **options)
+        real_media = dialogue.DialogueMedia
+        allow_bound_observer = threading.Event()
+        if combined_recap:
+            allow_bound_observer.set()
+        class TrackedMedia(real_media):
+            def __init__(self, *args):
+                super().__init__(*args)
+                bound_peer = self.bound_peer
+                # Model a scheduled-late caller observer without delaying its
+                # media socket: the real peer can speak and deliver PCM first.
+                self.bound_peer = lambda: bound_peer() if allow_bound_observer.is_set() else None
+                media_instances.append(self)
+        real_controller = dialogue.Dialogue
+        class TrackedDialogue(real_controller):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                controllers.append(self)
+            def observe(self, status):
+                if not event_checks and (status.get("transcript") or {}).get("fragments"):
+                    stale = dict(status)
+                    stale["binding"] = {**status["binding"], "connection_generation":
+                                        status["binding"]["connection_generation"] + 1}
+                    previous = self.sequence
+                    super().observe(stale)
+                    assert self.sequence == previous
+                    event_checks.append("foreign-generation-ignored")
+                super().observe(status)
+                if event_checks and not self.terminal:
+                    previous = self.sequence
+                    super().observe(status)
+                    assert self.sequence == previous
+        real_connect = dialogue.connect
+        class TracedSocket:
+            def __init__(self, connection):
+                self.connection = connection
+            def __enter__(self):
+                self.socket = self.connection.__enter__()
+                return self
+            def __exit__(self, *args):
+                return self.connection.__exit__(*args)
+            def send(self, data):
+                if isinstance(data, bytes):
+                    frames.append((time.monotonic(), data))
+                return self.socket.send(data)
+            def recv(self, *args, **kwargs):
+                return self.socket.recv(*args, **kwargs)
+        def traced_connect(url, **kwargs):
+            connection = real_connect(url, **kwargs)
+            return TracedSocket(connection) if url.endswith("/external-caller") else connection
+
+        port = lab.reserve_port(socket.SOCK_STREAM)
+        # Private history rejects group-writable ancestors. Keep this fixture
+        # under the existing owner-only dialogue workspace instead of changing
+        # the permissions of the shared runs directory.
+        root = dialogue.WORK / "runs"
+        with tempfile.TemporaryDirectory(prefix="synthetic-dialogue-", dir=root) as temp:
+            history = ReceptionHistory(Path(temp) / "history")
+            store = SimpleNamespace(exists=lambda: True, load=lambda: "synthetic-key", close=lambda: None)
+            budget = SimpleNamespace(external_snapshot=lambda: {"allowed": False, "reason": "fixture"})
+            mock = app.Console(Path(temp))
+            try:
+                with app.run_server(mock, port, setup_connector=connector, setup_key_store=store,
+                                    setup_history_store=history) as server:
+                    server.setup.budget_ledger = budget
+                    if combined_recap:
+                        server.setup.synthetic_authorization = dialogue.SyntheticAuthorization(clips)
+                    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    server_thread.start()
+                    try:
+                        with patch.object(dialogue, "DialogueMedia", TrackedMedia), \
+                                patch.object(dialogue, "Dialogue", TrackedDialogue), \
+                                patch.object(dialogue, "connect", traced_connect), \
+                                patch.object(live_trial, "run", side_effect=capture_run):
+                            runner = threading.Thread(target=lambda: result.append(dialogue.dialogue(
+                                port, clips, history, server_setup=server.setup, test=True,
+                                additional=combined_recap, timeout=18)), daemon=True)
+                            runner.start()
+                            lab.wait_for(lambda: server.setup.current is not None and
+                                         getattr(server.setup.current, "call", None) is not None and media_instances,
+                                         20, "dialogue call not admitted")
+                            console = server.setup.current
+                            peer = console.call["ai"]
+                            lab.wait_for(lambda: console.media()["greeting_done"] == "true", 5,
+                                         "fixture greeting not finished")
+                            lab.wait_for(lambda: media_instances[0].ready.is_set(), 5, "bound media not ready")
+                            if combined_recap:
+                                lab.wait_for(lambda: peer.dialogue_output_anchors, 5, "bound media observation not ready")
+                            def emit(event):
+                                live.engine.emit(event)
+                            def say(text, speaker, audio=True):
+                                emit({"type": "session.input_transcript.delta" if speaker == "caller"
+                                      else "session.output_transcript.delta", "delta": text,
+                                      "start_ms": 1, "end_ms": 2})
+                                if speaker == "assistant" and audio:
+                                    emit({"type": "session.output_audio.delta",
+                                          "delta": base64.b64encode(b"\x80" * 320).decode()})
+                            def response(event):
+                                emit({"type": "response.event", "delegation_id": "dialogue-fixture", "event": event})
+                            def propose(ident, field, operation, value, revision, evidence, question="", context_version="refresh"):
+                                if context_version == "refresh":
+                                    context_version = None
+                                    if operation in {"confirm", "review"}:
+                                        peek = propose(ident + "-context", field, "review", "", revision,
+                                                       evidence, context_version=None)
+                                        context_version = peek["context"]["version"]
+                                args = dict(field=field, operation=operation, value=value, revision=revision,
+                                            evidence=evidence, question=question, context_version=context_version)
+                                response({"type": "response.output_item.done", "item": {"type": "function_call",
+                                    "call_id": ident, "name": "record_reception_update",
+                                    "arguments": json.dumps(args, ensure_ascii=False)}})
+                                def found():
+                                    return next((json.loads(item["item"]["output"]) for item in commands
+                                                 if item.get("item", {}).get("call_id") == ident), None)
+                                lab.wait_for(lambda: found() is not None, 5, "fixture tool response missing")
+                                return found()
+                            emit({"type": "session.delegation.created",
+                                  "delegation": {"id": "dialogue-fixture", "target": "responses"}})
+                            response({"type": "response.created", "response": {"id": "dialogue-response"}})
+                            say("ご用件をお聞かせください。", "assistant")
+                            lab.wait_for(lambda: any(event[0] == "assistant" for event in peer.completion_observation()["timeline"]),
+                                         3, "first assistant text not observed")
+                            first_sequence = next(event[1] for event in reversed(peer.completion_observation()["timeline"])
+                                                  if event[0] == "assistant")
+                            if not combined_recap:
+                                lab.wait_for(lambda: any(event[0] == "audio" and event[3]
+                                                         for event in peer.completion_observation()["timeline"]),
+                                             3, "early voiced source PCM not observed")
+                                lab.wait_for(lambda: any(any(frame) for _, frame in
+                                                         tuple(media_instances[0].output_history)),
+                                             3, "early caller PCM not observed")
+                                self.assertTrue(peer.dialogue_output_anchors,
+                                                "early output observation was not armed for this call")
+                                allow_bound_observer.set()
+                            try:
+                                lab.wait_for(lambda: media_instances[0].question_audio(first_sequence), 3,
+                                             "first question PCM not matched")
+                            except AssertionError:
+                                anchors = peer.dialogue_audio_observation()["anchors"]
+                                self.fail("first question PCM not matched: source_anchors=%d caller_frames=%d" %
+                                          (len(anchors), media_instances[0].output_frames))
+                            try:
+                                lab.wait_for(lambda: media_instances[0].completed >= 1, 15, "first turn missing")
+                            except AssertionError:
+                                events = peer.completion_observation()["timeline"]
+                                assistant = [event for event in events if event[0] == "assistant"]
+                                anchors = peer.dialogue_audio_observation()["anchors"]
+                                self.fail("first turn missing: assistant_deltas=%d source_anchors=%d caller_frames=%d matching=%s" %
+                                          (len(assistant), len(anchors), media_instances[0].output_frames,
+                                           bool(assistant and media_instances[0].question_audio(assistant[-1][1]))))
+                            intro = "架空のあおきです。展示会の機材搬入について相談したいです。"
+                            say(intro, "caller")
+                            self.assertEqual(propose("name", "name", "set", "アオキ", 0, "あおきです")["status"], "applied")
+                            self.assertEqual(propose("purpose", "purpose", "set", "展示会の機材搬入について相談", 0,
+                                                     "展示会の機材搬入について相談")["status"], "applied")
+                            name_question = "ありがとうございます。アオキ様、お名前は『アオキ』でよろしいでしょうか？"
+                            # An earlier non-silent output is not the audio of
+                            # this newer text-only question.
+                            say(name_question, "assistant", audio=False)
+                            lab.wait_for(lambda: controllers and name_question in controllers[0].text,
+                                         3, "new text-only question not observed")
+                            time.sleep(1.3)
+                            self.assertEqual(media_instances[0].completed, 1)
+                            self.assertFalse(media_instances[0].playing)
+                            emit({"type": "session.output_audio.delta",
+                                  "delta": base64.b64encode(b"\x80" * 320).decode()})
+                            lab.wait_for(lambda: media_instances[0].completed >= 2, 12, "name confirmation missing")
+                            answer = "はい、その内容で合っています。お願いします。"
+                            say(answer, "caller")
+                            self.assertEqual(propose("name-confirm", "name", "confirm", "アオキ", 1,
+                                                      answer, name_question)["status"], "applied")
+                            say("折り返し先のお電話番号を教えていただいてもよろしいですか？", "assistant")
+                            lab.wait_for(lambda: media_instances[0].completed >= 3, 20, "callback turn missing")
+                            number = "05000000000"
+                            say("折り返し先は架空の番号です。05000000000です。", "caller")
+                            callback_reply = propose("callback", "callback", "set", number, 0, number)
+                            self.assertEqual(callback_reply["status"], "applied")
+                            purpose_question = ("ご用件は展示会の機材搬入について相談、折り返し先は05000000000ということですね。"
+                                                if combined_recap else
+                                                "ご用件は展示会の機材搬入について相談でよろしいですか？")
+                            say(purpose_question, "assistant")
+                            lab.wait_for(lambda: media_instances[0].completed >= 4, 15, "confirmation turn missing")
+                            purpose_answer = "ええ、用件はそれで間違いありません。お願いします。"
+                            number_answer = "そうです、番号もその通りです。ありがとうございます。"
+                            if combined_recap:
+                                # Do not invent a two-field ASR reply when the
+                                # actual caller only sent the purpose clip.
+                                # Require both complete clips on the public
+                                # caller wire; the shared waveform assertions
+                                # below also check the real PCMU/Live route.
+                                self.assertTrue(clips[3] + clips[4] in b"".join(frame[8:] for _, frame in frames),
+                                                "combined recap omitted number affirmation PCM")
+                                purpose_answer += number_answer
+                            say(purpose_answer, "caller")
+                            stale = propose("purpose-stale-context", "purpose", "confirm",
+                                            "展示会の機材搬入について相談", 1, purpose_answer, purpose_question,
+                                            context_version=callback_reply["context"]["version"])
+                            self.assertEqual((stale["status"], stale["result"]), ("rejected", "error:context"))
+                            self.assertEqual(stale["fields"]["purpose"], "確認待ち: 展示会の機材搬入について相談")
+                            self.assertEqual(history.read(), [])
+                            reply = propose("purpose-confirm", "purpose", "confirm", "展示会の機材搬入について相談",
+                                            1, purpose_answer, purpose_question)
+                            self.assertEqual(reply["status"], "applied", reply)
+                            number_question = purpose_question
+                            if combined_recap:
+                                number_answer = purpose_answer
+                            else:
+                                number_question = "折り返し先は05000000000でよろしいですか？"
+                                say(number_question, "assistant")
+                                lab.wait_for(lambda: media_instances[0].completed >= 5, 15, "number confirmation missing")
+                                say(number_answer, "caller")
+                            reply = propose("callback-confirm", "callback", "confirm", number, 1, number_answer, number_question)
+                            self.assertEqual(reply["status"], "applied", reply)
+                            self.assertFalse(reply["reception_complete"])
+                            reviewed = propose("final-review", "callback", "review", "", 1, number_answer)
+                            self.assertEqual((reviewed["reception_complete"], reviewed["history_save"]), (True, "saved"))
+                            lab.wait_for(lambda: any(item["type"] == "session.commentary.append" and
+                                                     str(item.get("event_id", "")).startswith("reception")
+                                                     for item in commands), 5, "ending announcement not requested")
+                            say("受付を承りました。お電話ありがとうございました。", "assistant")
+                            runner.join(35)
+                            self.assertFalse(runner.is_alive())
+                        self.assertEqual(attempts, [True])
+                        self.assertEqual(used_settings, [("gpt-live-1", "harema", "gpt-6-luna", 300, 420,
+                                                         "external-pcm", True, True, False, True)])
+                        self.assertEqual(event_checks, ["foreign-generation-ignored"])
+                        self.assertEqual(len(result), 1)
+                        self.assertTrue(dialogue.succeeded(result[0], nonbilling=True), result[0])
+                        self.assertFalse(dialogue.succeeded(result[0]), "nonbilling fixture is not a paid ledger receipt")
+                        self.assertEqual(result[0]["reception"], "saved-and-reloaded")
+                        self.assertEqual(result[0]["transcript"], "saved-and-reloaded")
+                        self.assertEqual(result[0]["reception_save"], "saved")
+                        self.assertEqual(result[0]["transcript_save"], "saved")
+                        self.assertEqual(result[0]["call_end"], "confirmed")
+                        self.assertEqual((result[0]["assistant_text"], result[0]["question_text"],
+                                          result[0]["live_output_audio"]), ("observed", "observed", "observed"))
+                        self.assertGreater(result[0]["synthetic_speech_frames_sent"], 0)
+                        saved = history.read()
+                        self.assertEqual(len(saved), 1)
+                        self.assertEqual(saved[0]["end_status"], "ended")
+                        transcript = TranscriptArchive.read(history.directory, saved[0]["call_record_id"])
+                        self.assertEqual(transcript["status"], "saved")
+                        self.assertTrue(transcript["fragments"])
+                        self.assertEqual(media_instances[0].sent_types,
+                                         [0, 2, 1, "recap"] if combined_recap else [0, 2, 1, 3, 4])
+                        self.assertEqual(saved[0]["fields"]["name"]["value"], "アオキ")
+                        self.assertEqual(result[0]["name_spelling_from_audio"], "not-established")
+                        self.assertEqual(saved[0]["confirmations"]["callback"]["output_state"], "llm-semantic")
+                        self.assertGreater(media_instances[0].output_frames, 0)
+                        self.assertGreater(len(frames), 1000)
+                        self.assertTrue(all(len(frame) == 328 for _, frame in frames))
+                        self.assertGreater(sum(frame[8:] == bytes(320) for _, frame in frames), 20)
+                        self.assertTrue(all(abs(struct.unpack("!d", frame[:8])[0] - stamp) < .5
+                                            for stamp, frame in frames))
+                        span = frames[-1][0] - frames[0][0]
+                        self.assertGreaterEqual(span, .019 * (len(frames) - 1) - .1)
+                        self.assertLess(max(b[0] - a[0] for a, b in zip(frames, frames[1:])), .5)
+                        frame_count = len(frames)
+                        time.sleep(.1)
+                        self.assertEqual(len(frames), frame_count)
+                        # Match actual PCM after the existing PCMU conversion,
+                        # not the loopback's fabricated transcript or tool reply.
+                        observed = b"".join(pcm for _, pcm in live.engine.inputs)
+                        for clip in clips:
+                            converted = decode_ulaw(encode_ulaw(clip))
+                            anchors = [converted[i:i + 640] for i in range(0, len(converted) - 640, 320)
+                                       if any(converted[i:i + 640])]
+                            self.assertTrue(any(anchor in observed for anchor in anchors), "synthetic audio not forwarded")
+                    finally:
+                        server.shutdown()
+                        server_thread.join(5)
+            finally:
+                mock.close()
+                live.close()
+
+    def test_synthetic_additional_authorization(self):
+        from datetime import datetime, timezone
+        import api_setup
+        import api_budget
+        import synthetic_dialogue_trial as dialogue
+
+        for second, expected in ((58, "valid"), (59, "price_expired")):
+            with patch.object(api_budget, "_now", return_value=datetime(2026, 11, 16, 14, 59, second,
+                                                                       tzinfo=timezone.utc)):
+                self.assertEqual(api_budget.external_price_status(), expected)
+        with patch.object(api_budget, "EXTERNAL_PRICE_EXPIRES_AT", "2026-11-17T14:59:59Z"):
+            self.assertEqual(api_budget.external_price_status(), "price_unknown")
+        clips = dialogue.load_turns()
+        store = SimpleNamespace(exists=lambda: True, load=lambda: "synthetic-key", close=lambda: None)
+        with tempfile.TemporaryDirectory(prefix="synthetic-budget-", dir=lab.PRIVATE / "runs") as temp:
+            root = Path(temp)
+
+            def prior(name, *, marker=True, finished=True, marker_bytes=b"reserved-v1"):
+                directory = root / name
+                base = api_budget.BudgetLedger(directory)
+                ident = base.begin("gpt-live-1", "gpt-6-luna")
+                if finished:
+                    base.finish(ident, {"connection_attempts": 1, "finalization": "unconfirmed",
+                                        "usage_seconds": 55, "backend_usage": []})
+                if marker:
+                    path = directory / "external-self-confirmation-v1"
+                    path.write_bytes(marker_bytes)
+                    path.chmod(0o600)
+                return base
+
+            def prepared(base):
+                auth = dialogue.SyntheticAuthorization(clips)
+                ledger = dialogue.SyntheticAdditionalLedger(base.directory, auth)
+                mock = SimpleNamespace(call=None, state="idle", action_lock=threading.Lock())
+                setup = api_setup.TrialSetup(mock, key_store=store, budget_ledger=ledger)
+                setup.synthetic_authorization = auth
+                setup.prepare("owner", dialogue.config(external=True))
+                nonce, args = setup.preparation_nonce, setup.prepared[0]
+                auth.arm(setup, "owner", nonce)
+                return setup, auth, ledger, nonce, args
+
+            with patch.object(api_budget, "external_price_status", return_value="valid"):
+                flags = SimpleNamespace(execute=True, confirm_synthetic=True, confirm_live_responses=True,
+                                        confirm_external_budget=True, confirm_additional_synthetic=False)
+                with self.assertRaisesRegex(dialogue.ProbeError, "explicit-consent-required"):
+                    dialogue.guard_live(flags)
+                base = prior("success")
+                old_marker = (base.directory / "external-self-confirmation-v1").read_bytes()
+                original = json.loads((base.directory / "ledger.json").read_text())
+                ordinary = api_setup.TrialSetup(
+                    SimpleNamespace(call=None, state="idle", action_lock=threading.Lock()),
+                    key_store=store, budget_ledger=base)
+                ordinary.prepare("ordinary-ui-owner", dialogue.config(external=True))
+                self.assertEqual(ordinary.snapshot(owner="ordinary-ui-owner")["budget"]["reason"], "already_used")
+                with self.assertRaisesRegex(ValueError, "budget"):
+                    ordinary.start("ordinary-ui-owner", nonce=ordinary.preparation_nonce)
+                # The same public setup endpoint used by the ordinary UI must
+                # still reject the old marker; never contact the user's 8765.
+                port = lab.reserve_port(socket.SOCK_STREAM)
+                mock = app.Console(root)
+                try:
+                    with app.run_server(mock, port, setup_key_store=store) as server:
+                        server.setup.budget_ledger = base
+                        worker = threading.Thread(target=server.serve_forever, daemon=True)
+                        worker.start()
+                        origin = f"http://127.0.0.1:{port}"
+                        try:
+                            with dialogue.connect(origin.replace("http:", "ws:") + "/setup",
+                                                  origin=origin, proxy=None) as ws:
+                                ui = dialogue.Setup(ws)
+                                reply = ui.request("prepare", dialogue.config(external=True))
+                                self.assertTrue(reply["ok"])
+                                self.assertEqual(reply["budget"]["reason"], "already_used")
+                                ws.send(json.dumps({"action": "start", "token": ui.token,
+                                                    "nonce": reply["preparation_nonce"]}))
+                                self.assertFalse(json.loads(ws.recv(timeout=3))["ok"])
+                                self.assertFalse((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+                        finally:
+                            server.shutdown()
+                            worker.join(5)
+                finally:
+                    mock.close()
+                setup, auth, ledger, nonce, args = prepared(base)
+                self.assertEqual(base.external_snapshot()["reason"], "already_used")
+                self.assertTrue(ledger.external_snapshot()["allowed"])
+                with self.assertRaises(ValueError):
+                    ledger.admit_external(args)  # No in-process setup authorization.
+                self.assertFalse((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+                auth.begin_start(setup, "owner", nonce, args)
+                ident, limit = ledger.admit_external(args)
+                self.assertEqual(limit, api_budget.EXTERNAL_RESPONSE_STOP)
+                self.assertEqual((base.directory / "external-self-confirmation-v1").read_bytes(), old_marker)
+                pending = json.loads((base.directory / "ledger.json").read_text())
+                self.assertEqual(pending["attempts"][:len(original["attempts"])], original["attempts"])
+                for key, value in original["times"].items():
+                    self.assertEqual(pending["times"][key], value)
+                for key in set(original) - {"attempts", "times"}:
+                    self.assertEqual(pending[key], original[key])
+                self.assertEqual(pending["attempts"][-1]["status"], "pending")
+                ledger.finish(ident, {"connection_attempts": 0, "finalization": "not-started",
+                                      "backend_usage": []})
+                self.assertEqual(base.external_snapshot()["reason"], "already_used")
+                self.assertEqual(ledger.external_snapshot()["reason"], "already_used")
+                with self.assertRaises(ValueError):
+                    ledger.admit_external(args)
+
+                base = prior("controller-start")
+                setup, auth, ledger, nonce, args = prepared(base)
+                for owner, candidate in (("other-owner", nonce), ("owner", "wrong")):
+                    with self.assertRaises(ValueError):
+                        setup.start(owner, nonce=candidate)
+                self.assertFalse((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+                result = {"reason": "incoming-timeout", "connection_attempts": 0,
+                          "finalization": "not-started", "usage_seconds": None, "backend_usage": []}
+                with patch.object(api_setup.live_trial, "run", return_value=result) as runner:
+                    setup.start("owner", nonce=nonce)
+                    setup.thread.join(5)
+                    self.assertFalse(setup.thread.is_alive())
+                    runner.assert_called_once()
+                    self.assertIs(runner.call_args.args[0], args)
+                self.assertTrue(setup.result["budget_recorded"])
+                self.assertEqual(ledger.external_snapshot()["reason"], "already_used")
+                self.assertEqual(base.external_snapshot()["reason"], "already_used")
+
+                base = prior("controller-failure")
+                setup, auth, ledger, nonce, args = prepared(base)
+                with patch.object(api_setup.live_trial, "run", side_effect=RuntimeError("fixture failure")) as runner:
+                    setup.start("owner", nonce=nonce)
+                    setup.thread.join(5)
+                    self.assertFalse(setup.thread.is_alive())
+                    runner.assert_called_once()
+                self.assertEqual(setup.result["reason"], "error")
+                self.assertEqual(ledger.external_snapshot()["reason"], "already_used")
+
+                for name, options, reason in (
+                        ("missing-marker", {"marker": False}, "prior_unavailable"),
+                        ("partial-old", {"marker_bytes": b"reserved"}, "prior_unavailable"),
+                        ("pending", {"finished": False}, "pending")):
+                    with self.subTest(name=name):
+                        base = prior(name, **options)
+                        _, _, ledger, _, _ = prepared(base)
+                        self.assertEqual(ledger.external_snapshot()["reason"], reason)
+                        self.assertFalse((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+
+                empty = api_budget.BudgetLedger(root / "empty")
+                empty._locked(True, lambda directory, data, active: empty._write(directory, data))
+                path = empty.directory / "external-self-confirmation-v1"
+                path.write_bytes(b"reserved-v1")
+                path.chmod(0o600)
+                _, _, ledger, _, _ = prepared(empty)
+                self.assertEqual(ledger.external_snapshot()["reason"], "prior_unavailable")
+                missing = api_budget.BudgetLedger(root / "missing")
+                _, _, ledger, _, _ = prepared(missing)
+                self.assertEqual(ledger.external_snapshot()["reason"], "unavailable")
+                self.assertFalse(missing.directory.exists())
+                base = prior("untimed-prior")
+                ledger_path = base.directory / "ledger.json"
+                prior_data = json.loads(ledger_path.read_text())
+                prior_data["times"].pop(prior_data["attempts"][-1]["id"])
+                ledger_path.write_text(json.dumps(prior_data))
+                _, _, ledger, _, _ = prepared(base)
+                self.assertEqual(ledger.external_snapshot()["reason"], "prior_unavailable")
+                base = prior("incomplete-prior")
+                (base.directory / "ledger.json").write_text("{")
+                _, _, ledger, _, _ = prepared(base)
+                self.assertEqual(ledger.external_snapshot()["reason"], "unavailable")
+
+                base = prior("conditions")
+                setup, auth, ledger, nonce, args = prepared(base)
+                with patch.object(api_budget, "external_price_status", return_value="price_expired"):
+                    self.assertEqual(ledger.external_snapshot()["reason"], "price_expired")
+                    auth.begin_start(setup, "owner", nonce, args)
+                    with self.assertRaises(ValueError):
+                        ledger.admit_external(args)
+                with patch.object(api_budget, "_runtime_fingerprint", return_value="changed"):
+                    self.assertEqual(ledger.external_snapshot()["reason"], "runtime_changed")
+                args.voice = "other"
+                with self.assertRaises(ValueError):
+                    ledger.admit_external(args)
+                self.assertFalse((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+                args.voice = "harema"
+                args.incoming_private_proxy = True
+                with self.assertRaises(ValueError):
+                    ledger.admit_external(args)
+                self.assertFalse((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+
+                base = prior("partial-new")
+                setup, auth, ledger, nonce, args = prepared(base)
+                before = (base.directory / "ledger.json").read_bytes()
+                auth.begin_start(setup, "owner", nonce, args)
+                real_write = os.write
+                calls = []
+                def partial(fd, payload):
+                    calls.append(True)
+                    if len(calls) == 1:
+                        return real_write(fd, payload[:3])
+                    raise OSError("fixture partial write")
+                with patch.object(dialogue.os, "write", side_effect=partial):
+                    with self.assertRaises(OSError):
+                        ledger.admit_external(args)
+                self.assertEqual((base.directory / "ledger.json").read_bytes(), before)
+                self.assertTrue((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+                self.assertEqual(ledger.external_snapshot()["reason"], "already_used")
+                with self.assertRaises(ValueError):
+                    ledger.admit_external(args)
+
+                base = prior("failure-after-reservation")
+                setup, auth, ledger, nonce, args = prepared(base)
+                auth.begin_start(setup, "owner", nonce, args)
+                with patch.object(ledger, "_begin_locked", side_effect=OSError("fixture failure")):
+                    with self.assertRaises(OSError):
+                        ledger.admit_external(args)
+                self.assertEqual(ledger.external_snapshot()["reason"], "already_used")
+                with self.assertRaises(ValueError):
+                    ledger.admit_external(args)
+
+                base = prior("concurrent")
+                candidates = [prepared(base), prepared(base)]
+                for setup, auth, _, nonce, args in candidates:
+                    auth.begin_start(setup, "owner", nonce, args)
+                barrier, winners, errors = threading.Barrier(2), [], []
+                def compete(candidate):
+                    _, _, ledger, _, args = candidate
+                    barrier.wait()
+                    try:
+                        winners.append(ledger.admit_external(args))
+                    except ValueError:
+                        errors.append(True)
+                workers = [threading.Thread(target=compete, args=(candidate,)) for candidate in candidates]
+                for worker in workers: worker.start()
+                for worker in workers: worker.join(5)
+                self.assertTrue(all(not worker.is_alive() for worker in workers))
+                self.assertEqual((len(winners), len(errors)), (1, 1))
+                self.assertTrue((base.directory / dialogue.ADDITIONAL_MARKER).exists())
+
+    def test_synthetic_additional_caller_binding(self):
+        import api_setup
+        import api_budget
+        import synthetic_dialogue_trial as dialogue
+        from local_caller import LocalCaller
+        from websockets.sync.client import connect
+        from websockets.exceptions import ConnectionClosed
+
+        clips = dialogue.load_turns()
+        store = SimpleNamespace(exists=lambda: True, load=lambda: "synthetic-key", close=lambda: None)
+        budget = SimpleNamespace(external_snapshot=lambda: {"allowed": True, "reason": "fixture"})
+        binding = {"call_record_id": str(uuid.uuid4()), "connection_generation": 7}
+        # Exercise two actual setup sockets, not just two owner strings.
+        with tempfile.TemporaryDirectory(prefix="synthetic-binding-", dir=lab.PRIVATE / "runs") as temp, \
+                patch.object(api_budget, "external_price_status", return_value="valid"):
+            mock = app.Console(Path(temp))
+            port = lab.reserve_port(socket.SOCK_STREAM)
+            try:
+                with app.run_server(mock, port, setup_key_store=store) as server:
+                    setup = server.setup
+                    setup.budget_ledger = budget
+                    auth = dialogue.SyntheticAuthorization(clips)
+                    setup.synthetic_authorization = auth
+                    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    server_thread.start()
+                    origin = f"http://127.0.0.1:{port}"
+                    try:
+                        with connect(origin.replace("http:", "ws:") + "/setup", origin=origin, proxy=None) as owned:
+                            runner = dialogue.Setup(owned)
+                            prepared = runner.request("prepare", dialogue.config(external=True))
+                            self.assertTrue(prepared["ok"])
+                            nonce = prepared["preparation_nonce"]
+                            auth.arm(setup, runner.token, nonce)
+                            with connect(origin.replace("http:", "ws:") + "/setup", origin=origin, proxy=None) as other:
+                                rival = dialogue.Setup(other)
+                                rival.ws.send(json.dumps({"action": "start", "token": rival.token, "nonce": nonce}))
+                                self.assertFalse(json.loads(rival.ws.recv(timeout=3))["ok"])
+                                self.assertFalse(rival.request("delete-key")["ok"])
+                            self.assertEqual(setup.phase, "prepared")
+                            self.assertEqual(auth.state, "armed")
+                        lab.wait_for(lambda: setup.phase == "idle", 3, "setup disconnect did not revoke grant")
+                        self.assertEqual(auth.state, "invalid")
+                    finally:
+                        server.shutdown()
+                        server_thread.join(5)
+            finally:
+                mock.close()
+        with tempfile.TemporaryDirectory(prefix="synthetic-binding-", dir=lab.PRIVATE / "runs") as temp, \
+                patch.object(api_budget, "external_price_status", return_value="valid"):
+            mock = app.Console(Path(temp))
+            port = lab.reserve_port(socket.SOCK_STREAM)
+            caller = None
+            try:
+                with app.run_server(mock, port, setup_key_store=store) as server:
+                    setup = server.setup
+                    setup.budget_ledger = budget
+                    auth = dialogue.SyntheticAuthorization(clips)
+                    setup.synthetic_authorization = auth
+                    setup.prepare("runner-owner", dialogue.config(external=True))
+                    nonce, args = setup.preparation_nonce, setup.prepared[0]
+                    for owner, candidate in (("other-owner", nonce), ("runner-owner", "wrong-nonce")):
+                        with self.assertRaises(ValueError):
+                            auth.arm(setup, owner, candidate)
+                    auth.arm(setup, "runner-owner", nonce)
+                    with self.assertRaisesRegex(ValueError, "owned preparation"):
+                        setup.start("other-owner", nonce=nonce)
+                    for owner, candidate in (("other-owner", nonce), ("runner-owner", "wrong-nonce")):
+                        with self.assertRaises(ValueError):
+                            auth.begin_start(setup, owner, candidate, args)
+                    auth.begin_start(setup, "runner-owner", nonce, args)
+                    auth.activate(setup)
+                    owner_state = ["pending"]
+                    target = SimpleNamespace(lock=threading.RLock(), call_record_id=binding["call_record_id"],
+                                             generation=7, call={}, state="greeting", closed=False,
+                                             cancel=threading.Event())
+                    target.browser_binding_current = lambda value: (
+                        value.get("call_record_id") == target.call_record_id and
+                        value.get("connection_generation") == target.generation and not target.closed)
+                    target.browser_owner = lambda: owner_state[0]
+                    target.status = lambda: {"binding": binding}
+                    target.action = Mock()
+                    caller = LocalCaller(target, source="external-pcm")
+                    target.local_caller = caller
+                    setup.current, setup.phase, setup.browser_audio = target, "running", True
+                    setup.prepared, setup.owner, setup.preparation_nonce = None, None, None
+                    setup.stop_event = threading.Event()
+                    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    server_thread.start()
+                    origin = f"http://127.0.0.1:{port}"
+                    hello = {"type": "external-pcm", "clock": "browser-v1", **binding}
+                    try:
+                        with connect(origin.replace("http:", "ws:") + "/control",
+                                     origin=origin, proxy=None) as control:
+                            self.assertEqual(json.loads(control.recv(timeout=3))["type"], "status")
+                            control.send(json.dumps({"action": "proxy-send", "text": "not audio"}))
+                            self.assertFalse(json.loads(control.recv(timeout=3))["ok"])
+                            target.action.assert_not_called()
+                        with connect(origin.replace("http:", "ws:") + "/audio",
+                                     origin=origin, proxy=None) as audio:
+                            with self.assertRaises(ConnectionClosed):
+                                audio.recv(timeout=3)
+                        # Another client knows the public call/generation but not the capability.
+                        for wrong in (hello, {**hello, "synthetic_capability": "wrong"},
+                                      {**hello, "synthetic_capability": auth.media_token,
+                                       "connection_generation": 8}):
+                            with connect(origin.replace("http:", "ws:") + "/external-caller",
+                                         origin=origin, proxy=None) as socket_client:
+                                socket_client.send(json.dumps(wrong))
+                                with self.assertRaises(ConnectionClosed):
+                                    socket_client.recv(timeout=3)
+                            self.assertFalse(caller.external_used)
+                        with connect(origin.replace("http:", "ws:") + "/external-caller",
+                                     origin=origin, proxy=None) as socket_client:
+                            socket_client.send(json.dumps({**hello, "synthetic_capability": auth.media_token}))
+                            self.assertEqual(json.loads(socket_client.recv(timeout=3))["type"], "ready")
+                            socket_client.send(json.dumps({"type": "duplex-ready"}))
+                            socket_client.send(struct.pack("!d", time.monotonic()) + bytes(320))
+                            lab.wait_for(lambda: caller.external_ready.is_set(), 3, "fixture media not ready")
+                            with connect(origin.replace("http:", "ws:") + "/external-caller",
+                                         origin=origin, proxy=None) as other:
+                                other.send(json.dumps({**hello, "synthetic_capability": auth.media_token}))
+                                with self.assertRaises(ConnectionClosed):
+                                    other.recv(timeout=3)
+                            # Only full fixture sequences and silence, never arbitrary PCM.
+                            socket_client.send(struct.pack("!d", time.monotonic()) + b"\x01" * 320)
+                            with self.assertRaises(ConnectionClosed):
+                                socket_client.recv(timeout=3)
+                        self.assertTrue(caller.external_failed)
+                        with setup.lock:
+                            setup.synthetic_owner = "different-owner"
+                            with self.assertRaises(ValueError):
+                                auth.current(setup, target, caller, hello)
+                            setup.synthetic_owner = auth.owner
+                            owner_state[0] = "human"
+                            with self.assertRaises(ValueError):
+                                auth.current(setup, target, caller, hello)
+                        owner_state[0] = "ai"
+                        setup.disconnected("runner-owner")
+                        self.assertTrue(setup.stop_event.is_set())
+                        self.assertTrue(caller.external_gated)
+                        with self.assertRaises(ValueError):
+                            auth.current(setup, target, caller, hello)
+                    finally:
+                        server.shutdown()
+                        server_thread.join(5)
+            finally:
+                if caller is not None:
+                    caller.close()
+                mock.close()
+
+    def test_synthetic_dialogue_guard_and_history(self):
+        """Expired/absent consent cannot read a key; stale events cannot send."""
+        import api_setup
+        import synthetic_dialogue_trial as dialogue
+        from private_store import PrivateKeyStore
+        with patch.dict(os.environ):
+            os.environ.pop("DENWAMATE_REQUIRE_PRIOR_BUDGET", None)
+            with patch.object(dialogue.api_budget, "DEFAULT_DIRECTORY", dialogue.PRIVATE / "budget-private"):
+                self.assertTrue(dialogue.original_stores()[1].require_prior)
+        with patch.object(dialogue.api_budget, "DEFAULT_DIRECTORY", dialogue.PRIVATE / "budget-private"), \
+                patch.dict(os.environ, {"DENWAMATE_REQUIRE_PRIOR_BUDGET": "0"}):
+            original_key, original_ledger = dialogue.original_stores()
+            self.assertEqual(original_key.directory, dialogue.PRIVATE / "application-private")
+            self.assertEqual(original_ledger.directory, dialogue.PRIVATE / "budget-private")
+            self.assertTrue(original_ledger.require_prior)
+            self.assertNotEqual(dialogue.HISTORY, original_key.directory)
+            self.assertNotEqual(dialogue.HISTORY, original_ledger.directory)
+        # This CLI must reject missing prior history before hosting setup or
+        # reading even a synthetic key, without creating a replacement ledger.
+        with tempfile.TemporaryDirectory(prefix="dialogue-prior-", dir=dialogue.WORK) as root:
+            private = Path(root)
+            for existing_directory in (False, True):
+                with self.subTest(prior_directory_exists=existing_directory):
+                    budget_directory = private / "budget-private"
+                    if existing_directory:
+                        budget_directory.mkdir(mode=0o700)
+                    argv = ["synthetic_dialogue_trial.py", "--execute", "--confirm-synthetic",
+                            "--confirm-live-responses", "--confirm-external-budget", "--confirm-additional-synthetic"]
+                    with patch.object(dialogue, "PRIVATE", private), \
+                            patch.object(dialogue.api_budget, "DEFAULT_DIRECTORY", budget_directory), \
+                            patch.object(dialogue.api_budget, "external_price_status", return_value="valid"), \
+                            patch.dict(os.environ, {"DENWAMATE_PRIVATE": str(private), "DENWAMATE_REQUIRE_PRIOR_BUDGET": "0"}), \
+                            patch.object(sys, "argv", argv), patch.object(dialogue, "connect") as connect_spy, \
+                            patch.object(app, "run_server") as server_spy, \
+                            patch.object(PrivateKeyStore, "load") as key_spy, redirect_stdout(io.StringIO()):
+                        self.assertEqual(dialogue.main(), 1)
+                        connect_spy.assert_not_called()
+                        server_spy.assert_not_called()
+                        key_spy.assert_not_called()
+                    self.assertFalse((budget_directory / "ledger.json").exists())
+                    self.assertFalse((budget_directory / "external-self-confirmation-v1").exists())
+        key_store = SimpleNamespace(exists=lambda: True, load=Mock(return_value="synthetic-key"), close=lambda: None)
+        setup = api_setup.TrialSetup(Mock(), key_store=key_store)
+        with patch.object(dialogue.api_budget, "external_price_status", return_value="price_expired"):
+            with self.assertRaisesRegex(ValueError, "external confirmation"):
+                setup.prepare("owner", dialogue.config(external=True))
+            self.assertEqual(setup.phase, "idle")
+            key_store.load.assert_not_called()
+            argv = ["synthetic_dialogue_trial.py", "--execute", "--confirm-synthetic",
+                    "--confirm-live-responses", "--confirm-external-budget", "--confirm-additional-synthetic"]
+            with patch.object(sys, "argv", argv), patch.object(dialogue, "connect") as connect_spy, \
+                    patch.object(PrivateKeyStore, "load") as original_key_spy, \
+                    patch.object(dialogue, "load_turns") as fixture_spy, redirect_stdout(io.StringIO()):
+                self.assertEqual(dialogue.main(), 1)
+                connect_spy.assert_not_called()
+                fixture_spy.assert_not_called()
+                key_store.load.assert_not_called()
+                original_key_spy.assert_not_called()
+        with patch.object(sys, "argv", ["synthetic_dialogue_trial.py", "--execute"]), \
+                patch.object(dialogue, "connect") as connect_spy, \
+                patch.object(PrivateKeyStore, "load") as original_key_spy, redirect_stdout(io.StringIO()):
+            self.assertEqual(dialogue.main(), 1)
+            connect_spy.assert_not_called()
+            original_key_spy.assert_not_called()
+
+        captured = api_setup.TrialSetup(Mock(), connector=lambda **_: None, key_store=key_store)
+        supplied = dialogue.config(external=False)
+        captured.prepare("fixture-owner", supplied)
+        args = captured.prepared[0]
+        supplied.update(elapsed=7, usage=8, model="changed", source="phone-free", browser_audio=False)
+        self.assertEqual((args.model, args.voice, args.backend_model, args.max_elapsed, args.max_usage_seconds),
+                         ("gpt-live-1", "harema", "gpt-6-luna", 300, 420))
+        self.assertEqual((args.incoming_caller_source, args.incoming_external_consent,
+                          args.incoming_browser_audio, args.incoming_conversation_timed,
+                          args.incoming_private_proxy, dialogue.api_budget.OUTPUT_TOKENS),
+                         ("external-pcm", True, True, True, False, 1024))
+        captured.cancel("fixture-owner")
+
+        binding = {"call_record_id": str(uuid.uuid4()), "connection_generation": 7}
+        other = {"call_record_id": str(uuid.uuid4()), "connection_generation": 7}
+        caller = SimpleNamespace(source="external-pcm", external_lock=threading.RLock(),
+                                 external_ready=threading.Event(), external_used=False, external_gated=False)
+        current = SimpleNamespace(call_record_id=binding["call_record_id"], generation=7,
+                                  lock=threading.RLock(), local_caller=caller, resources={}, call=None,
+                                  _synthetic_dialogue_observation=False)
+        owner_setup = SimpleNamespace(lock=threading.RLock(), current=current)
+        for wrong_binding in (other, {**binding, "connection_generation": 6}):
+            with self.assertRaisesRegex(dialogue.ProbeError, "observation-unavailable"):
+                dialogue.arm_dialogue_observation(owner_setup, wrong_binding)
+            self.assertFalse(current._synthetic_dialogue_observation)
+        caller.external_ready.set()
+        with self.assertRaisesRegex(dialogue.ProbeError, "observation-unavailable"):
+            dialogue.arm_dialogue_observation(owner_setup, binding)
+        self.assertFalse(current._synthetic_dialogue_observation)
+        caller.external_ready.clear()
+        caller.external_used = True
+        with self.assertRaisesRegex(dialogue.ProbeError, "observation-unavailable"):
+            dialogue.arm_dialogue_observation(owner_setup, binding)
+        self.assertFalse(current._synthetic_dialogue_observation)
+        caller.external_used = False
+        dialogue.arm_dialogue_observation(owner_setup, binding)
+        self.assertTrue(current._synthetic_dialogue_observation)
+
+        ordinary_peer = app.LiveMediaPeer(wait_started=False)
+        try:
+            self.assertFalse(ordinary_peer.dialogue_output_anchors)
+            self.assertIsNone(ordinary_peer._dialogue_receive_ready)
+        finally:
+            ordinary_peer.close()
+        held_peer = app.LiveMediaPeer(wait_started=False, synthetic_dialogue_observation=True)
+        try:
+            self.assertFalse(held_peer.primary_started.is_set())
+            self.assertTrue(held_peer.receiver.is_alive())
+        finally:
+            held_peer.close()
+        self.assertFalse(held_peer.receiver.is_alive())
+        with self.assertRaisesRegex(ValueError, "requires deferred startup"):
+            app.LiveMediaPeer(synthetic_dialogue_observation=True)
+        with patch.object(app.LiveMediaPeer, "DIALOGUE_OBSERVATION_WAIT_SECONDS", .1):
+            expired_peer = app.LiveMediaPeer(wait_started=False, synthetic_dialogue_observation=True)
+            try:
+                lab.wait_for(lambda: not expired_peer.active, 2, "unreleased observation did not time out")
+                self.assertEqual(expired_peer.ai.startup_diagnostic.snapshot()["failure"], "timeout")
+            finally:
+                expired_peer.close()
+        early_peer = app.LiveMediaPeer(wait_started=False, live_greeting=True,
+                                       synthetic_dialogue_observation=True)
+        try:
+            early_peer.transport.emit({"type": "session.output_transcript.delta",
+                                       "delta": "ご用件をお聞かせください。", "start_ms": 1, "end_ms": 2})
+            early_peer.transport.emit({"type": "session.output_audio.delta",
+                                       "delta": base64.b64encode(b"\x80" * 320).decode()})
+            self.assertFalse(early_peer.primary_started.is_set())
+            self.assertEqual(early_peer.dialogue_audio_observation()["timeline"], [])
+            early_peer.enable_output_tracking()
+            early_peer.release_dialogue_observation()
+            lab.wait_for(lambda: any(event[0] == "assistant" for event in
+                                     early_peer.dialogue_audio_observation()["timeline"]),
+                         3, "queued early transcript not observed after setup")
+        finally:
+            early_peer.close()
+
+        save_receipt = {"reception_save": "not-observed", "transcript_save": "not-observed"}
+        dialogue.observe_saves(save_receipt, {"binding": other, "history_save": "saved",
+                                            "transcript_save": "saved"}, binding)
+        self.assertEqual(save_receipt, {"reception_save": "not-observed", "transcript_save": "not-observed"})
+        dialogue.observe_saves(save_receipt, {"binding": binding, "history_save": "failed",
+                                            "transcript_save": "incomplete"}, binding)
+        self.assertEqual(save_receipt, {"reception_save": "failed", "transcript_save": "incomplete"})
+
+        # Only the bound generation contributes content-free progress. A
+        # transcript fragment alone is not proof of an audible answer.
+        fragment = {**binding, "speaker": "caller", "received_after_gate": False, "text": "fixture"}
+        observed = {"binding": binding, "transcript": {**binding, "fragments": [fragment]},
+                    "delegation_observation": {"availability": "observed",
+                        "counts": {"delegation_created": 1, "response_created": 1,
+                                   "function_call_completed": 1, "proposal_applied": 1,
+                                   "proposal_rejected": 0, "receipt_sent": 1}}}
+        progress = {}
+        dialogue.observe_progress(progress, {**observed, "binding": other}, binding)
+        self.assertEqual(progress, {})
+        dialogue.observe_progress(progress, {**observed, "transcript": {**other, "fragments": [fragment]},
+                                           "delegation_observation": {"availability": "not_observed"}}, binding)
+        self.assertEqual(progress, {})
+        dialogue.observe_progress(progress, observed, binding)
+        self.assertEqual(progress, {"live_input_recognition": "observed", "managed_delegation": "observed",
+                                    "managed_response_created": "observed", "managed_tool_call": "observed",
+                                    "managed_tool_applied": "observed", "managed_receipt_sent": "observed"})
+        self.assertNotIn("fixture", str(progress))
+        self.assertNotIn("live_output_audio", progress)
+
+        visible = io.StringIO()
+        def noisy_dialogue():
+            print("private-event-fixture")
+            return {"started": False}
+        with redirect_stdout(visible):
+            self.assertEqual(dialogue.quiet_execution(noisy_dialogue), {"started": False})
+        self.assertEqual(visible.getvalue(), "")
+
+        # A failed dialogue still requests stop once and waits for its same
+        # setup result; channel/PBX shutdown is not reception completion.
+        setup_fixture = Mock()
+        setup_fixture.request.side_effect = [
+            {"phase": "running"}, {"ok": True},
+            {"phase": "finished", "result": {"reason": "interrupted", "finalization": "closed",
+                 "connection_attempts": 1, "channel_end_confirmed": True, "owned_pbx_stopped": True,
+                 "budget_recorded": True}}]
+        settled = {"call_end": "unconfirmed", "ledger": "unconfirmed"}
+        dialogue.settle_setup(setup_fixture, settled)
+        self.assertEqual([call.args[0] for call in setup_fixture.request.call_args_list], ["status", "cancel", "status"])
+        self.assertEqual(settled, {"call_end": "unconfirmed", "ledger": "recorded", "stop_requested": True,
+                                   "connection_attempts": 1, "channel_end": "confirmed", "owned_pbx": "confirmed",
+                                   "stop_reason": "interrupted", "finalization": "closed"})
+        setup_fixture.reset_mock()
+        setup_fixture.request.side_effect = [{"phase": "running"}, {"ok": False}, {"phase": "running"}]
+        with patch.object(dialogue.time, "monotonic", side_effect=[0, 1]):
+            unresolved = {}
+            dialogue.settle_setup(setup_fixture, unresolved, timeout=1)
+        self.assertEqual(unresolved, {"stop_requested": False, "cleanup": "unconfirmed"})
+
+        from reception_history import TranscriptArchive
+        record = {"call_record_id": binding["call_record_id"], "end_status": "ended",
+                  "fields": {key: {"state": "confirmed", "value": value} for key, value in (
+                      ("name", "アオキ"), ("purpose", "展示会の機材搬入について相談"), ("callback", "05000000000"))}}
+        archive = {"status": "saved", "fragments": [
+            {"speaker": "caller", "connection_generation": 7},
+            {"speaker": "assistant", "connection_generation": 7}]}
+        history = SimpleNamespace(read=lambda: [record], directory=self.history_directory)
+        reloaded = {"reception": "unconfirmed", "transcript": "unconfirmed"}
+        with patch.object(TranscriptArchive, "read", return_value=archive):
+            dialogue.observe_history(reloaded, history, binding)
+        self.assertEqual(reloaded, {"reception": "saved-and-reloaded", "transcript": "saved-and-reloaded"})
+        with patch.object(TranscriptArchive, "read", return_value={**archive, "fragments": [
+                {"speaker": "caller", "connection_generation": 6},
+                {"speaker": "assistant", "connection_generation": 7}]}):
+            reloaded["transcript"] = "unconfirmed"
+            dialogue.observe_history(reloaded, history, binding)
+        self.assertEqual(reloaded["transcript"], "unconfirmed")
+
+        completed_receipt = {"turns_sent": 5, "reception": "saved-and-reloaded",
+                             "transcript": "saved-and-reloaded", "call_end": "confirmed",
+                             "media_stopped": True, "ledger": "recorded",
+                             "reception_save": "saved", "transcript_save": "saved"}
+        self.assertTrue(dialogue.succeeded(completed_receipt))
+        for field, failed in (("reception_save", "failed"), ("transcript_save", "failed"),
+                              ("reception_save", "not-observed"), ("transcript_save", "incomplete")):
+            with self.subTest(save=field, state=failed):
+                self.assertFalse(dialogue.succeeded({**completed_receipt, field: failed}))
+                self.assertFalse(dialogue.succeeded({**completed_receipt, field: failed}, nonbilling=True))
+
+        # Actual bound caller PCM must match a voiced source interval after
+        # the relevant text. Silence, old audio and different audio are not
+        # proof; an anchor crossing two received frames remains valid.
+        import hashlib
+        now = time.monotonic()
+        source = SimpleNamespace(dialogue_audio_observation=lambda: {"timeline": events, "anchors": anchors})
+        audio = dialogue.DialogueMedia("http://127.0.0.1:1", binding, [], lambda: source)
+        old = struct.pack("<160h", *([5000] * 160))
+        new = struct.pack("<32h", *([7000] * 32))
+        events = [("assistant", 1, "old", {}, now - 3),
+                  ("audio", 1, {}, True), ("assistant", 2, "new", {}, now - 1)]
+        anchors = [(1, now - 2, hashlib.sha256(old[:64]).digest())]
+        audio.output_history.append((now - 1.5, old))
+        self.assertTrue(audio.question_audio(1))
+        self.assertFalse(audio.question_audio(2))
+        events.append(("audio", 2, {}, False))
+        audio.output_history.append((now - .7, bytes(320)))
+        self.assertFalse(audio.question_audio(2))
+        events.append(("audio", 3, {}, True))
+        anchors.append((3, now - .6, hashlib.sha256(new).digest()))
+        audio.output_history.append((now - .5, old))
+        self.assertFalse(audio.question_audio(2))
+        audio.output_history.append((now - .4, bytes(300) + new[:20]))
+        audio.output_history.append((now - .38, new[20:] + bytes(276)))
+        self.assertTrue(audio.question_audio(2))
+        events = [("audio", 3, {}, True), ("assistant", 2, "new", {}, now - .3)]
+        self.assertFalse(audio.question_audio(2), "audio preceding the question is not attributable to it")
+        audio.bound_peer = lambda: None
+        self.assertFalse(audio.question_audio(2))
+        audio.pause_sending()
+        self.assertTrue(audio.send_paused.is_set())
+        self.assertFalse(audio.stop.is_set())
+        audio.stop_sending()
+        self.assertTrue(audio.stop.is_set())
+
+        media = SimpleNamespace(error=None, completed=0, playing=False, last_output=0,
+                                stop=threading.Event(), sent=[], question_audio=Mock(return_value=False))
+        media.stop_sending = media.stop.set
+        def play(index):
+            media.sent.append(index)
+            media.playing = True
+        media.play = play
+        control = dialogue.Dialogue(binding, media, timeout=2)
+        def status(identity, fragments, state="mock-ai", owner="ai"):
+            return {"binding": {**identity, "owner": owner}, "state": state,
+                    "transcript": {**identity, "fragments": fragments}}
+        def part(identity, seq, text):
+            return {**identity, "arrival_sequence": seq, "speaker": "assistant",
+                    "text": text, "received_after_gate": False}
+        greeting = part(binding, 1, "ご用件をお聞かせください。")
+        control.observe(status(other, [part(other, 99, "ご用件をお聞かせください。")]))
+        old_generation = {**binding, "connection_generation": 6}
+        control.observe(status(old_generation, [part(old_generation, 99, "ご用件をお聞かせください。")]))
+        self.assertEqual((control.sequence, media.sent), (0, []))
+        control.observe(status(binding, [greeting]))
+        control.last_text -= 2
+        control.observe(status(binding, [greeting, greeting]))
+        self.assertEqual(media.sent, [])
+        media.last_output = time.monotonic() - 2
+        control.observe(status(binding, [greeting]))
+        self.assertEqual(media.sent, [])
+        media.question_audio.return_value = True
+        control.observe(status(binding, [greeting]))
+        self.assertEqual(media.sent, [0])
+        control.deadline = time.monotonic() - 1
+        control.observe(status(binding, [greeting]))
+        media.completed, media.playing = 1, False
+        control.observe(status(binding, [greeting, greeting]))
+        self.assertEqual(media.sent, [0])
+        control.observe(status(binding, [greeting, part(other, 2, "折り返し番号を教えてください。")]))
+        self.assertEqual(control.sequence, 1)
+        control.deadline = time.monotonic() - 1
+        with self.assertRaisesRegex(dialogue.ProbeError, "question-timeout"):
+            control.observe(status(binding, [greeting]))
+        control.deadline = time.monotonic() + 2
+        control.observe(status(binding, [greeting], state="ended", owner="none"))
+        self.assertTrue(media.stop.is_set())
+        self.assertEqual(media.sent, [0])
+        self.assertFalse(dialogue.classify("name", "お名前は青木ではなく訂正ですか？"))
+        self.assertFalse(dialogue.classify("recap", "展示会の機材搬入、05000000000でよろしいですか？"))
+        self.assertTrue(dialogue.classify("name", "お名前は青木でよろしいですか？"))
+        self.assertTrue(dialogue.classify("recap", "ご用件は展示会の機材搬入について相談、折り返し先は05000000000ということですね。"))
+        self.assertFalse(dialogue.classify("recap", "ご用件は展示会の機材搬入について相談、折り返し先は05000000000、変更ということですね。"))
+        self.assertTrue(dialogue.classify("name", "お名前はアオキでよろしいですか？"))
+        self.assertTrue(dialogue.classify("recap", "ありがとうございます。ご用件は展示会の機材搬入についてのご相談、折り返し先は05000000000ということですね。"))
+        self.assertTrue(dialogue.classify("purpose", "ご用件は展示会の機材搬入について相談でよろしいですか？"))
+        self.assertTrue(dialogue.classify("number", "折り返し先は05000000000でよろしいですか？"))
+        self.assertTrue(dialogue.classify(1, "折り返し先のお電話番号を教えていただいてもよろしいですか？"))
+        self.assertTrue(dialogue.classify(1, "折り返し先の電話番号を伺ってもよろしいでしょうか？"))
+        self.assertFalse(dialogue.classify(1, "折り返し先は05000000001でよろしいですか？"))
+        self.assertFalse(dialogue.classify(1, "折り返し先の番号は教えられません。"))
+        self.assertFalse(dialogue.classify(1, "折り返し先のお電話番号は教えなくてもよろしいですか？"))
+        self.assertFalse(dialogue.classify(1, "折り返し先の番号は教えていただかなくてもよろしいですか？"))
+        self.assertFalse(dialogue.classify(1, "折り返し先の番号を教えないでください。"))
+        self.assertFalse(dialogue.classify("number", "折り返し先は05000000000ではありません。"))
+        for name in ("青木", "あおき", "アオキ"):
+            self.assertTrue(dialogue.scenario_name_matches(name))
+        self.assertFalse(dialogue.scenario_name_matches("青井"))
+        for stage, question in (("name", "お名前は青木ではありません。お名前は青木でよろしいですか？"),
+                                ("purpose", "ご用件は展示会の機材搬入について相談ではなく契約でよろしいですか？"),
+                                ("number", "折り返し先は05000000001でよろしいですか？"),
+                                ("number", "折り返し先は05000000000かもしれないということですね。")):
+            self.assertFalse(dialogue.classify(stage, question))
+
+        # A next question can first arrive in the snapshot observing clip
+        # completion, or while the clip is still playing. Neither may be lost.
+        for during_playback in (False, True):
+            with self.subTest(next_question_during_playback=during_playback):
+                media.completed, media.playing, media.sent = 0, False, []
+                media.stop.clear()
+                control = dialogue.Dialogue(binding, media, timeout=2)
+                control.observe(status(binding, [greeting]))
+                control.last_text -= 2
+                control.observe(status(binding, [greeting]))
+                question = part(binding, 2, "折り返し先のお電話番号を教えてください。")
+                if during_playback:
+                    control.observe(status(binding, [greeting, question]))
+                    self.assertEqual(media.sent, [0])
+                media.completed, media.playing = 1, False
+                control.observe(status(binding, [greeting, question]))
+                control.last_text -= 2
+                control.observe(status(binding, [greeting, question]))
+                self.assertEqual(media.sent, [0, 1])
+
+        # Drive the same public setup/start-test and external media on the
+        # real Local/Rust route for both a missing question and early stop.
+        from reception_history import ReceptionHistory
+        for case in ("timeout", "text-only", "silent-only", "terminal"):
+            with self.subTest(loopback=case):
+                live = app.LoopbackLiveServer()
+                live.engine.produce = lambda: live.engine.stop.wait(40)
+                attempts, instances, outcome = [], [], []
+                def connector(**options):
+                    attempts.append(options["api_key"] == "synthetic-key")
+                    ai = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{live.port}/v1/live/sessions")
+                    ai.transport = BoundedWebSocketTransport(ai.transport)
+                    return ai
+                base = dialogue.DialogueMedia
+                class TrackedMedia(base):
+                    def __init__(self, *args):
+                        super().__init__(*args)
+                        instances.append(self)
+                port = lab.reserve_port(socket.SOCK_STREAM)
+                with tempfile.TemporaryDirectory(prefix="dialogue-stop-", dir=lab.PRIVATE / "runs") as temp:
+                    history = ReceptionHistory(Path(temp) / "history")
+                    store = SimpleNamespace(exists=lambda: True, load=lambda: "synthetic-key", close=lambda: None)
+                    budget = SimpleNamespace(external_snapshot=lambda: {"allowed": False, "reason": "fixture"})
+                    mock = app.Console(Path(temp))
+                    try:
+                        with app.run_server(mock, port, setup_connector=connector, setup_key_store=store,
+                                            setup_history_store=history) as server:
+                            server.setup.budget_ledger = budget
+                            server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                            server_thread.start()
+                            try:
+                                with patch.object(dialogue, "DialogueMedia", TrackedMedia):
+                                    runner = threading.Thread(target=lambda: outcome.append(dialogue.dialogue(
+                                        port, dialogue.load_turns(), history, server_setup=server.setup,
+                                        test=True, timeout=2)), daemon=True)
+                                    runner.start()
+                                    lab.wait_for(lambda: instances and instances[0].ready.is_set() and
+                                                 server.setup.current is not None and
+                                                 getattr(server.setup.current, "call", None) is not None,
+                                                 20, "stop fixture not admitted")
+                                    if case == "terminal":
+                                        server.setup.cancel("fixture")
+                                    elif case in {"text-only", "silent-only"}:
+                                        lab.wait_for(lambda: server.setup.current.media()["greeting_done"] == "true",
+                                                     5, "fixture greeting not finished")
+                                        peer = server.setup.current.call["ai"]
+                                        live.engine.emit({"type": "session.output_transcript.delta",
+                                                          "delta": "ご用件をお聞かせください。",
+                                                          "start_ms": 1, "end_ms": 2})
+                                        lab.wait_for(lambda: any(part["text"] == "ご用件をお聞かせください。"
+                                                                 for part in peer.ai.transcript_snapshot()),
+                                                     2, "text-only question not retained")
+                                        if case == "silent-only":
+                                            live.engine.emit({"type": "session.output_audio.delta",
+                                                              "delta": base64.b64encode(b"\xff" * 320).decode()})
+                                            lab.wait_for(lambda: any(not any(frame) for _, frame in tuple(instances[0].output_history)),
+                                                         2, "silent PCM not received by caller")
+                                    runner.join(30)
+                                    self.assertFalse(runner.is_alive())
+                                self.assertEqual(attempts, [True])
+                                self.assertEqual(len(outcome), 1)
+                                self.assertFalse(dialogue.succeeded(outcome[0], nonbilling=True))
+                                self.assertEqual(outcome[0]["failure"], "question-timeout" if case != "terminal"
+                                                 else "terminal-before-dialogue-complete")
+                                if case != "terminal":
+                                    self.assertTrue(outcome[0]["stop_requested"])
+                                    self.assertEqual(outcome[0]["stop_reason"], "interrupted")
+                                    self.assertEqual(outcome[0]["channel_end"], "confirmed")
+                                    self.assertEqual(outcome[0]["owned_pbx"], "confirmed")
+                                self.assertTrue(instances[0].stop.is_set())
+                                self.assertFalse(instances[0].thread.is_alive())
+                                self.assertEqual(instances[0].sent_types, [])
+                                frame_count = instances[0].input_frames
+                                time.sleep(.1)
+                                self.assertEqual(instances[0].input_frames, frame_count)
+                            finally:
+                                server.shutdown()
+                                server_thread.join(5)
+                    finally:
+                        mock.close()
+                        live.close()
+
     def test_external_pcm_public_runner_roundtrip_and_lifecycle(self):
         """Public setup, a private PCM peer, the real Local/Rust path, and stop."""
         from websockets.sync.client import connect
@@ -1170,6 +2486,631 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     os.close(capture_write)
                     os.close(playback_read)
                 self.assertEqual(feeder_errors, [])
+
+    def test_reception_caller_evidence_public_fake(self):
+        """Public incoming runner keeps old caller evidence despite assistant deltas."""
+        from reception_history import ReceptionHistory, TranscriptArchive
+        from urllib.request import urlopen
+
+        caller, manager, exercised, stopped = AudioCaller(), None, False, threading.Event()
+        commands = []
+
+        def observe(_stage, console):
+            nonlocal manager, exercised
+            if console.ready.is_set() and manager is None:
+                manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
+                manager.action("Originate", Channel="Local/s@denwamate-local-in/n", Application="AudioSocket",
+                               Data=f"{caller.uuid},127.0.0.1:{caller.port}", Async="true", Codecs="slin")
+            if not console.call or exercised or console.call["ai"].input_sent <= 3:
+                return
+            exercised = True
+            peer = console.call["ai"]
+            engine, original = peer.server.engine, peer.server.engine.send
+
+            def capture(message):
+                commands.append(json.loads(message))
+                original(message)
+
+            engine.send = capture
+
+            def emit(event):
+                engine.emit(event)
+
+            def response(event):
+                emit({"type": "response.event", "delegation_id": "evidence-window", "event": event})
+
+            emit({"type": "session.delegation.created",
+                  "delegation": {"id": "evidence-window", "target": "responses"}})
+            response({"type": "response.created", "response": {"id": "fixture-response"}})
+            before = peer.ai.transcript_count
+            evidence = "架空の搬入相談をお願いします。"
+            emit({"type": "session.input_transcript.delta", "delta": evidence, "start_ms": 1, "end_ms": 2})
+            for index in range(101):
+                emit({"type": "session.output_transcript.delta", "delta": "。", "start_ms": 3, "end_ms": 4})
+                if index % 16 == 15:
+                    lab.wait_for(lambda: peer.ai.transcript_count >= before + index + 2, 4,
+                                 "synthetic transcript batch not drained")
+            lab.wait_for(lambda: peer.ai.transcript_count >= before + 102, 4,
+                         "synthetic transcript window not filled")
+            self.assertFalse(any(part["text"] == evidence for part in peer.ai.transcript_snapshot()))
+            args = {"field": "purpose", "operation": "set", "value": "架空の搬入相談",
+                    "revision": 0, "evidence": evidence, "question": "", "context_version": None}
+
+            def receipt(call_id):
+                return next((json.loads(item["item"]["output"]) for item in commands
+                             if item.get("item", {}).get("call_id") == call_id), None)
+
+            def propose(call_id, arguments):
+                response({"type": "response.output_item.done", "item": {"type": "function_call",
+                          "call_id": call_id, "name": "record_reception_update",
+                          "arguments": json.dumps(arguments, ensure_ascii=False)}})
+                lab.wait_for(lambda: receipt(call_id) is not None, 4, "synthetic reception receipt missing")
+                return receipt(call_id)
+
+            missing = propose("fixture-pending", {**args, "field": "name", "operation": "refuse",
+                                                  "value": "", "evidence": "fixture-missing-evidence"})
+            self.assertEqual((missing["status"], missing["result"]), ("pending", "error:evidence-pending"))
+            returned = missing["context"]
+            returned_caller = [part for part in returned["transcript"] if part["speaker"] == "caller"]
+            self.assertEqual(len(returned_caller), 1, "retained caller evidence absent from receipt")
+            self.assertEqual(returned_caller[0]["text"], evidence)
+            self.assertEqual((returned_caller[0]["start_ms"], returned_caller[0]["end_ms"]), (1, 2))
+            # The next proposal may use only the returned caller text and
+            # version, not the test's hidden reference to the original text.
+            returned_args = {"field": "purpose", "operation": "set", "value": args["value"],
+                             "revision": returned["fields"]["purpose"]["revision"],
+                             "evidence": returned_caller[0]["text"], "question": "",
+                             "context_version": returned["version"]}
+            rejected = propose("fixture-rejected", {**args, "value": {"private": "fixture-private-value"}})
+            self.assertEqual(rejected["status"], "rejected")
+            applied = propose("evidence-window-tool", returned_args)
+            response({"type": "response.completed", "response": {"id": "fixture-response", "output": []}})
+            self.assertEqual(applied["status"], "applied")
+            self.assertTrue(applied["fields"]["purpose"].startswith("確認待ち:"))
+            self.assertFalse(applied["reception_complete"])
+            stopped.set()
+
+        try:
+            code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "15"],
+                                        observe, stopped)
+            self.assertTrue(exercised)
+            self.assertEqual(code, 0, result)
+            history = ReceptionHistory(self.history_directory)
+            records = history.read()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["fields"]["purpose"]["state"], "pending")
+            self.assertEqual(records[0]["fields"]["purpose"]["value"], "架空の搬入相談")
+            archive = TranscriptArchive.read(self.history_directory, records[0]["call_record_id"])
+            self.assertEqual(archive["status"], "saved")
+            observation = archive["reception_observation"]
+            self.assertEqual(observation["counts"],
+                             {"pending_created": 1, "proposal_rejected": 1, "proposal_applied": 1})
+            self.assertEqual(observation["rejections"], {"invalid_arguments": 1})
+            self.assertEqual(observation["pending_reasons"], {"evidence_wait": 1})
+            self.assertNotIn("fixture-private-value", json.dumps(observation, ensure_ascii=False))
+            self.assertNotIn("fixture-missing-evidence", json.dumps(observation, ensure_ascii=False))
+
+            # The public read endpoint returns the same call-bound observation
+            # without needing a live service or any existing private history.
+            port = lab.reserve_port(socket.SOCK_STREAM)
+            with app._serve_console(SimpleNamespace(status=lambda: {}), port, history_store=history) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with urlopen(f'http://127.0.0.1:{port}/reception-history', timeout=3) as reply:
+                        public_history = json.load(reply)
+                    self.assertEqual(public_history["records"], records)
+                    with urlopen(f'http://127.0.0.1:{port}/reception-transcript/{records[0]["call_record_id"]}',
+                                 timeout=3) as reply:
+                        public_archive = json.load(reply)
+                    self.assertEqual(public_archive, archive)
+                finally:
+                    server.shutdown()
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
+            # Old archives do not acquire invented reasons. An invalid optional
+            # observation is ignored without losing otherwise valid text.
+            archive_file = self.history_directory / TranscriptArchive.DIRECTORY / (records[0]["call_record_id"] + ".jsonl")
+            raw = archive_file.read_text(encoding="utf-8").splitlines()
+            end = json.loads(raw[-1])
+            self.assertEqual((end["type"], end["received_count"]), ("end", len(archive["fragments"])))
+            end.pop("reception_observation")
+            archive_file.write_text("\n".join([*raw[:-1], json.dumps(end)]) + "\n", encoding="utf-8")
+            self.assertNotIn("reception_observation", TranscriptArchive.read(self.history_directory, records[0]["call_record_id"]))
+            for invalid_observation in ({**observation, "unexpected": "fixture-private-value"},
+                                        {**observation, "version": True}):
+                end["reception_observation"] = invalid_observation
+                archive_file.write_text("\n".join([*raw[:-1], json.dumps(end)]) + "\n", encoding="utf-8")
+                invalid = TranscriptArchive.read(self.history_directory, records[0]["call_record_id"])
+                self.assertEqual(invalid["status"], "saved")
+                self.assertNotIn("reception_observation", invalid)
+        finally:
+            if manager:
+                manager.close()
+            caller.close()
+
+    def test_reception_evidence_representation_counterfactual(self):
+        """A fake backend can re-quote returned caller text without weakening evidence checks."""
+        from reception_history import ReceptionHistory, TranscriptArchive
+
+        caller, manager, exercised, stopped = AudioCaller(), None, False, threading.Event()
+        commands = []
+
+        def observe(_stage, console):
+            nonlocal manager, exercised
+            if console.ready.is_set() and manager is None:
+                manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
+                manager.action("Originate", Channel="Local/s@denwamate-local-in/n", Application="AudioSocket",
+                               Data=f"{caller.uuid},127.0.0.1:{caller.port}", Async="true", Codecs="slin")
+            if not console.call or exercised or console.call["ai"].input_sent <= 3:
+                return
+            exercised = True
+            peer = console.call["ai"]
+            engine, original = peer.server.engine, peer.server.engine.send
+
+            def capture(message):
+                commands.append(json.loads(message))
+                original(message)
+
+            engine.send = capture
+            def response(event):
+                engine.emit({"type": "response.event", "delegation_id": "quote-fixture", "event": event})
+            def receipt(call_id):
+                return next((json.loads(item["item"]["output"]) for item in commands
+                             if item.get("item", {}).get("call_id") == call_id), None)
+
+            engine.emit({"type": "session.delegation.created",
+                         "delegation": {"id": "quote-fixture", "target": "responses"}})
+            response({"type": "response.created", "response": {"id": "quote-first"}})
+            caller_text = "\u6728\u6751\u3067\u3059\u3002"
+            engine.emit({"type": "session.input_transcript.delta", "delta": caller_text, "start_ms": 1, "end_ms": 2})
+            lab.wait_for(lambda: any(p["text"] == caller_text for p in peer.ai.transcript_snapshot()),
+                         4, "synthetic caller text not retained")
+            args = {"field": "name", "operation": "set", "value": "\u6728\u6751", "revision": 0,
+                    "evidence": "\u540d\u524d\u306f\u6728\u6751\u3067\u3059\u3002",
+                    "question": "", "context_version": None}
+            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                      "call_id": "quote-different", "name": "record_reception_update",
+                      "arguments": json.dumps(args, ensure_ascii=False)}})
+            response({"type": "response.completed", "response": {"id": "quote-first", "output": []}})
+            lab.wait_for(lambda: receipt("quote-different") is not None, 4, "pending receipt missing")
+            first = receipt("quote-different")
+            self.assertEqual(first["status"], "applied")
+            self.assertEqual(first["context"]["fields"]["name"]["state"], "pending")
+            self.assertEqual(first["candidate_provenance"]["quote_alignment"], "unverified")
+            self.assertFalse(first["reception_complete"])
+            self.assertEqual(first["context"]["backend_input_visibility"], "unknown")
+            returned_caller = [p["text"] for p in first["context"]["transcript"] if p["speaker"] == "caller"]
+            self.assertNotIn(args["evidence"], "".join(returned_caller))
+            self.assertEqual(returned_caller.count(caller_text), 1)
+            returned_quote = next(text for text in returned_caller if text == caller_text)
+            lab.wait_for(lambda: any(c.get("type") == "response.create" for c in commands),
+                         4, "local continuation not sent")
+
+            # The same value is re-proposed using only the returned quote and
+            # current revision/version. This is not a real provider observation.
+            response({"type": "response.created", "response": {"id": "quote-second"}})
+            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                      "call_id": "quote-returned", "name": "record_reception_update",
+                      "arguments": json.dumps({**args, "evidence": returned_quote,
+                          "revision": first["context"]["fields"]["name"]["revision"],
+                          "context_version": first["context"]["version"]}, ensure_ascii=False)}})
+            lab.wait_for(lambda: receipt("quote-returned") is not None, 4, "corrected receipt missing")
+            second = receipt("quote-returned")
+            self.assertEqual(second["status"], "applied")
+            self.assertEqual(second["candidate_provenance"]["quote_alignment"], "matched")
+            self.assertEqual(second["context"]["fields"]["name"]["state"], "pending")
+            self.assertEqual(second["context"]["fields"]["name"]["value"], args["value"])
+            self.assertFalse(second["reception_complete"])
+            counts = peer.ai.delegation_observation()["counts"]
+            self.assertEqual((counts["pending_created"], counts["evidence_matched"], counts["rust_accepted"]),
+                             (0, 1, 2))
+            response({"type": "response.completed", "response": {"id": "quote-second", "output": []}})
+            stopped.set()
+
+        try:
+            code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "15"],
+                                        observe, stopped)
+            self.assertTrue(exercised)
+            self.assertEqual(code, 0, result)
+            records = ReceptionHistory(self.history_directory).read()
+            self.assertEqual(len(records), 1)
+            self.assertEqual(records[0]["fields"]["name"]["state"], "pending")
+            self.assertEqual(records[0]["fields"]["name"]["value"], "\u6728\u6751")
+            self.assertEqual(TranscriptArchive.read(self.history_directory, records[0]["call_record_id"])["status"],
+                             "saved")
+        finally:
+            if manager:
+                manager.close()
+            caller.close()
+
+    def test_reception_candidate_history_compatibility(self):
+        """Old records remain readable; candidate metadata follows the Rust revision."""
+        import copy
+        from reception_history import ReceptionHistory
+
+        store = ReceptionHistory(self.history_directory)
+        empty = {field: {"state": "missing", "value": "", "revision": 0}
+                 for field in ("name", "purpose", "callback")}
+        old = {"call_record_id": str(uuid.uuid4()), "observed_at": "fixture", "source": "mock",
+               "end_reason": "local-end", "end_status": "ended", "snapshot": "terminal",
+               "fields": copy.deepcopy(empty)}
+        store.save(old)
+        self.assertEqual(store.read(), [old])
+        active = {"call_record_id": str(uuid.uuid4()), "observed_at": "fixture", "source": "mock",
+                  "end_reason": ReceptionHistory.ACTIVE_REASON, "end_status": "unconfirmed",
+                  "snapshot": "last-observed", "fields": copy.deepcopy(empty)}
+        active["fields"]["purpose"] = {"state": "pending", "value": "架空の相談", "revision": 1}
+        active["candidate_provenance"] = {"purpose": {
+            "origin": "ai", "quote_alignment": "unverified", "revision": 1,
+            "connection_generation": 1, "ai_segment_id": "fixture-segment"}}
+        store.save(active)
+        store.set_handling(active["call_record_id"], "in_progress", 0)
+        invalid = copy.deepcopy(active)
+        invalid["candidate_provenance"]["purpose"]["revision"] = 2
+        with self.assertRaises(ValueError):
+            store.save(invalid)
+        terminal = copy.deepcopy(active)
+        terminal.update(end_reason="local-end", end_status="ended", snapshot="terminal")
+        store.save(terminal)
+        records = store.read()
+        self.assertEqual(records[0], old)
+        self.assertEqual(records[1]["candidate_provenance"], active["candidate_provenance"])
+        self.assertEqual(records[1]["handling"], {"status": "in_progress", "revision": 1})
+        conflicting = copy.deepcopy(terminal)
+        conflicting["fields"]["purpose"]["value"] = "別の架空値"
+        with self.assertRaises(ValueError):
+            store.save(conflicting)
+        self.assertEqual(store.read(), records)
+
+    def test_reception_unverified_candidate_public_fake(self):
+        """Tool output -> Rust pending -> correction/confirmation -> private history."""
+        from reception_history import ReceptionHistory, TranscriptArchive
+        from urllib.request import urlopen
+
+        caller, manager, exercised = AudioCaller(), None, False
+        commands = []
+
+        def observe(_stage, console):
+            nonlocal manager, exercised
+            if console.ready.is_set() and manager is None:
+                manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
+                manager.action("Originate", Channel="Local/s@denwamate-local-in/n", Application="AudioSocket",
+                               Data=f"{caller.uuid},127.0.0.1:{caller.port}", Async="true", Codecs="slin")
+            if not console.call or exercised or console.call["ai"].input_sent <= 3:
+                return
+            exercised = True
+            peer = console.call["ai"]
+            peer.ai.reception_complete_hook = None
+            engine, original = peer.server.engine, peer.server.engine.send
+
+            def capture(message):
+                commands.append(json.loads(message))
+                original(message)
+            engine.send = capture
+            def response(event):
+                engine.emit({"type": "response.event", "delegation_id": "candidate-fixture", "event": event})
+            def say(text, speaker="caller"):
+                engine.emit({"type": "session.input_transcript.delta" if speaker == "caller"
+                             else "session.output_transcript.delta",
+                             "delta": text, "start_ms": 1, "end_ms": 2})
+                lab.wait_for(lambda: any(part["text"] == text for part in peer.ai.transcript_snapshot()),
+                             4, "synthetic transcript not retained")
+            def proposal(tool, field, operation, value, revision, evidence, *, question="", context_version=None):
+                args = dict(field=field, operation=operation, value=value, revision=revision,
+                            evidence=evidence, question=question, context_version=context_version)
+                event = {"type": "response.output_item.done", "item": {"type": "function_call",
+                         "call_id": tool, "name": "record_reception_update",
+                         "arguments": json.dumps(args, ensure_ascii=False)}}
+                response(event)
+                output = lambda: [json.loads(item["item"]["output"]) for item in commands
+                                  if item.get("item", {}).get("call_id") == tool]
+                lab.wait_for(lambda: len(output()) == 1, 4, "synthetic candidate receipt missing")
+                return output()[0], event
+
+            engine.emit({"type": "session.delegation.created",
+                         "delegation": {"id": "candidate-fixture", "target": "responses"}})
+            response({"type": "response.created", "response": {"id": "candidate-response"}})
+            lab.wait_for(lambda: peer.completion_observation()["live_input_voiced_frames"] > 0,
+                         4, "synthetic voiced input not observed")
+            audio_only, _ = proposal("candidate-audio-only", "callback", "set", "架空の連絡先", 0,
+                                     "架空の連絡先を伝えます。")
+            self.assertEqual((audio_only["status"], audio_only["candidate_provenance"]["quote_alignment"]),
+                             ("applied", "unverified"))
+            self.assertEqual(audio_only["context"]["caller_sequence"], 0)
+            self.assertFalse(audio_only["reception_complete"])
+            say("名前は仮名です。架空の荷物の相談です。")
+            name, duplicate_event = proposal("candidate-name", "name", "set", "仮名", 0, "名前は仮名でございます。")
+            self.assertEqual((name["status"], name["context"]["fields"]["name"]["state"]),
+                             ("applied", "pending"))
+            self.assertEqual(name["candidate_provenance"]["quote_alignment"], "unverified")
+            self.assertEqual(name["history_save"], "saved")
+            self.assertFalse(name["reception_complete"])
+            active = console.history_store.read()[0]
+            self.assertEqual(active["fields"]["name"]["value"], "仮名")
+            self.assertEqual(active["candidate_provenance"]["name"]["quote_alignment"], "unverified")
+            response(duplicate_event)
+            lab.wait_for(lambda: peer.ai.delegation_observation()["counts"]["duplicate_function_call"] == 1,
+                         4, "duplicate was not observed")
+            self.assertEqual(sum(item.get("item", {}).get("call_id") == "candidate-name" for item in commands), 1)
+            purpose, _ = proposal("candidate-purpose", "purpose", "set", "架空の荷物相談", 0,
+                                  "架空の搬入相談をお願いしたいです。")
+            self.assertEqual(purpose["candidate_provenance"]["quote_alignment"], "unverified")
+            stale, _ = proposal("candidate-old-revision", "purpose", "set", "別の値", 0, "架空の話")
+            self.assertEqual((stale["status"], stale["result"]), ("rejected", "error:revision"))
+            rematched, _ = proposal("candidate-purpose-rematch", "purpose", "set", "架空の荷物相談", 1,
+                                    "架空の荷物の相談です。", context_version=purpose["context"]["version"])
+            self.assertEqual((rematched["status"], rematched["candidate_provenance"]["quote_alignment"]),
+                             ("applied", "matched"))
+
+            # A single affirmative to a different question must not confirm
+            # the unmatched name candidate, even if the backend proposes it.
+            say("資料は郵送しますか。", "assistant")
+            say("はい。")
+            target_refresh, _ = proposal("candidate-target-refresh", "name", "review", "", 1, "はい。")
+            self.assertEqual(target_refresh["result"], "error:context")
+            rematched_unrelated, _ = proposal("candidate-rematched-unrelated", "purpose", "confirm", "", 1, "はい。",
+                                              question="用件の確認", context_version=target_refresh["context"]["version"])
+            self.assertEqual((rematched_unrelated["status"], rematched_unrelated["result"]),
+                             ("rejected", "error:confirmation-evidence"))
+            unrelated, _ = proposal("candidate-unrelated", "name", "confirm", "", 1, "はい。",
+                                    question="名前の確認", context_version=target_refresh["context"]["version"])
+            self.assertEqual((unrelated["status"], unrelated["result"]),
+                             ("rejected", "error:confirmation-evidence"))
+            self.assertEqual(unrelated["context"]["fields"]["name"]["state"], "pending")
+
+            # Repeated short replies after different questions cannot confirm a field.
+            say("お名前を確認します。", "assistant")
+            say("はい。")
+            say("資料は郵送しますか。", "assistant")
+            say("はい。")
+            refresh, _ = proposal("candidate-refresh", "name", "review", "", 1, "はい。")
+            self.assertEqual(refresh["result"], "error:context")
+            ambiguous, _ = proposal("candidate-ambiguous", "name", "confirm", "", 1, "はい。",
+                                    question="名前の確認", context_version=refresh["context"]["version"])
+            self.assertEqual((ambiguous["status"], ambiguous["reason"]), ("rejected", "caller evidence ambiguous"))
+            self.assertEqual(ambiguous["context"]["fields"]["name"]["state"], "pending")
+            self.assertFalse(console.reception_ready(console.call["control_port"]))
+
+            old_version = ambiguous["context"]["version"]
+            correction = "架空の搬入について相談したいです。"
+            say(correction)
+            stale_context, _ = proposal("candidate-stale-context", "purpose", "set", "搬入の相談", 1,
+                                        correction, context_version=old_version)
+            self.assertEqual(stale_context["result"], "error:context")
+            returned = next(part["text"] for part in stale_context["context"]["transcript"]
+                            if part["speaker"] == "caller" and part["text"] == correction)
+            corrected, _ = proposal("candidate-corrected", "purpose", "set", "架空の搬入相談", 1, returned,
+                                    context_version=stale_context["context"]["version"])
+            self.assertEqual((corrected["status"], corrected["candidate_provenance"]["quote_alignment"]),
+                             ("applied", "matched"))
+            self.assertEqual(corrected["context"]["fields"]["purpose"]["revision"], 2)
+
+            question = "お名前は仮名でよろしいですか。"
+            say(question, "assistant")
+            say("その通りです、でも違います。")
+            refresh, _ = proposal("candidate-reservation-refresh", "name", "review", "", 1, "その通りです")
+            self.assertEqual(refresh["result"], "error:context")
+            cropped, _ = proposal("candidate-reservation-crop", "name", "confirm", "", 1, "その通りです",
+                                  question=question, context_version=refresh["context"]["version"])
+            self.assertEqual((cropped["status"], cropped["result"]),
+                             ("rejected", "error:confirmation-evidence"))
+            self.assertEqual(cropped["context"]["fields"]["name"]["state"], "pending")
+            self.assertFalse(cropped["reception_complete"])
+
+            answer = "はい、仮名で間違いありません。"
+            say(question, "assistant")
+            say(answer)
+            refresh, _ = proposal("candidate-confirm-refresh", "name", "review", "", 1, answer)
+            self.assertEqual(refresh["result"], "error:context")
+            confirmed, _ = proposal("candidate-confirm", "name", "confirm", "", 1, answer,
+                                    question=question, context_version=refresh["context"]["version"])
+            self.assertEqual(confirmed["context"]["fields"]["name"]["state"], "confirmed")
+            self.assertEqual(confirmed["candidate_provenance"]["quote_alignment"], "unverified")
+            self.assertFalse(confirmed["reception_complete"])
+            self.assertFalse(console.reception_ready(console.call["control_port"]))
+            response({"type": "response.completed", "response": {"id": "candidate-response", "output": []}})
+            console.action({"action": "hangup", **console.status()["binding"]}, browser=True)
+
+        try:
+            code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "20"], observe)
+            self.assertTrue(exercised)
+            self.assertEqual(code, 0, result)
+            history = ReceptionHistory(self.history_directory)
+            records = history.read()
+            self.assertEqual(len(records), 1)
+            record = records[0]
+            self.assertEqual(record["end_status"], "ended")
+            self.assertEqual(record["fields"]["name"]["state"], "confirmed")
+            self.assertEqual(record["candidate_provenance"]["name"]["quote_alignment"], "unverified")
+            self.assertEqual(record["fields"]["purpose"]["state"], "pending")
+            self.assertEqual(record["candidate_provenance"]["purpose"]["quote_alignment"], "matched")
+            self.assertEqual(record["fields"]["callback"]["state"], "pending")
+            self.assertEqual(record["candidate_provenance"]["callback"]["quote_alignment"], "unverified")
+            archive = TranscriptArchive.read(self.history_directory, record["call_record_id"])
+            self.assertEqual(archive["status"], "saved")
+            port = lab.reserve_port(socket.SOCK_STREAM)
+            with app._serve_console(SimpleNamespace(status=lambda: {}), port, history_store=history) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
+                        self.assertEqual(json.load(reply)["records"], records)
+                    with urlopen(f'http://127.0.0.1:{port}/reception-transcript/{record["call_record_id"]}',
+                                 timeout=3) as reply:
+                        self.assertEqual(json.load(reply), archive)
+                finally:
+                    server.shutdown()
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+        finally:
+            if manager:
+                manager.close()
+            caller.close()
+
+    def test_reception_caller_evidence_outlives_display_window(self):
+        """Synthetic caller evidence stays bounded independently of assistant deltas."""
+        from check_voice_contract import MemoryTransport
+
+        evidence = "架空の来訪相談です。"
+
+        def exercise(*, outputs=101, semantic=True, duplicate=False, caller_overflow=False,
+                     cleared=False, stale=False, confirm=False, split=False, interleave=False,
+                     duplicate_after_display=False, oversized=False, return_context=False, altered=False,
+                     duplicate_after_overflow=False, boundary_after_overflow=False, after_clear=False):
+            transport = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}}])
+            adapter = app.OpenAILiveAdapter(transport)
+            adapter.start(backend_model="fixture")
+            adapter.receive()
+            console = trial.IncomingConsole.__new__(trial.IncomingConsole)
+            console.call_record_id, console.generation = str(uuid.uuid4()), 1
+            console.transcript_generation = 1
+            console.lock, console.action_lock = threading.RLock(), threading.RLock()
+            console.reception_audit_enabled = False
+            console.reception_confirmations = {}
+            console.reception_saved_live, console.history_save, console.summary = False, "not-attempted", None
+            console.history_store = Mock()
+            console.live_mode = False
+            peer = SimpleNamespace(ai=adapter)
+            console.resources = {"ai": peer, "bridge": SimpleNamespace(poll=lambda: None), "control_port": 1234}
+            snapshot = trial.IncomingConsole.parse_reception("missing:0:- missing:0:- missing:0:-")
+            retained, commands, scope = deque(maxlen=100), [], {"revision": 0, "boundary": 0}
+
+            def control(_port, command):
+                parts = command.split()
+                verb = parts[0]
+                if verb == "RINIT":
+                    return "reception:ready"
+                if verb == "RFRAG":
+                    retained.append((int(parts[4]), bytes.fromhex(parts[5]).decode("utf-8")))
+                    return "fragment:retained"
+                if verb == "RCLEAR":
+                    retained.clear()
+                    return "reception:cleared"
+                if verb == "RSCOPE":
+                    return f"{scope['revision']}:{scope['boundary']}:0"
+                if verb == "RCONTEXT":
+                    return f"0:{retained[-1][0] if retained else 0}:0"
+                if verb == "RREADY":
+                    return "reception:not-ready"
+                if verb in {"RAPPLYL", "RAPPLYS"}:
+                    if parts[9] == "-":
+                        self.assertEqual((verb, parts[10]), ("RAPPLYL", "-"))
+                    else:
+                        spans = [tuple(map(int, span.split(":"))) for span in parts[9].split(",")]
+                        by_sequence = dict(retained)
+                        actual = "".join(by_sequence[seq][start:end] for seq, start, end in spans)
+                        self.assertEqual(actual, bytes.fromhex(parts[10]).decode("utf-8"))
+                    value = bytes.fromhex(parts[11]).decode("utf-8") if parts[11] != "-" else ""
+                    new_revision = scope["revision"] + 1
+                    snapshot["fields"]["purpose"] = {"state": "pending", "value": value, "revision": new_revision}
+                    snapshot["labels"]["purpose"] = "確認待ち: " + value
+                    snapshot["revisions"]["purpose"] = new_revision
+                    commands.append(verb)
+                    return f"applied:{new_revision}:pending:fixture"
+                raise AssertionError("unexpected synthetic control command")
+
+            def emit(kind, text):
+                transport.events.append({"type": "session.input_transcript.delta" if kind == "caller"
+                                         else "session.output_transcript.delta",
+                                         "delta": text, "start_ms": 1, "end_ms": 2})
+                adapter.receive()
+
+            with patch.object(lab, "send_control", side_effect=control), \
+                    patch.object(console, "read_reception", return_value=snapshot):
+                console.setup_reception(peer, 1234)
+                if split:
+                    emit("caller", "架空の来訪")
+                    if interleave:
+                        emit("assistant", "、")
+                    emit("caller", "相談です。")
+                else:
+                    emit("caller", evidence)
+                if duplicate:
+                    emit("assistant", "、")
+                    emit("caller", evidence)
+                for _ in range(outputs):
+                    emit("assistant", "。")
+                if oversized:
+                    emit("assistant", "x" * 8192)
+                if duplicate_after_display:
+                    emit("caller", evidence)
+                if caller_overflow:
+                    for index in range(100):
+                        emit("caller", "追加" + str(index))
+                if duplicate_after_overflow:
+                    if boundary_after_overflow:
+                        scope.update(revision=1, boundary=adapter.transcript_count)
+                        snapshot["fields"]["purpose"]["revision"] = 1
+                        snapshot["revisions"]["purpose"] = 1
+                    emit("caller", evidence)
+                if stale:
+                    scope.update(revision=1, boundary=adapter.transcript_count)
+                    snapshot["fields"]["purpose"]["revision"] = 1
+                    snapshot["revisions"]["purpose"] = 1
+                if cleared:
+                    console.clear_transcript({"call_record_id": console.call_record_id,
+                                              "connection_generation": 1})
+                    if after_clear:
+                        emit("caller", evidence)
+                args = {"field": "purpose", "operation": "confirm" if confirm else "set",
+                        "value": "" if confirm else "架空の相談", "revision": scope["revision"],
+                        "evidence": evidence + "改変" if altered else evidence, "question": "確認" if confirm else "",
+                        "context_version": 0 if confirm else None}
+                if semantic:
+                    args["_semantic"] = True
+                if confirm:
+                    adapter._reception_context_delivered = (console.call_record_id, adapter.ai_segment_id, 0)
+                result = adapter.reception_proposal("fixture-delegation", "fixture-tool", args)
+                if return_context:
+                    return result
+                return result["status"], len(commands), len(adapter.transcript_snapshot())
+
+        for count, semantic in ((98, True), (101, True), (101, False)):
+            with self.subTest(outputs=count, semantic=semantic):
+                status, applied, displayed = exercise(outputs=count, semantic=semantic)
+                self.assertEqual((status, applied), ("applied", 1))
+                self.assertLessEqual(displayed, 100)
+        self.assertEqual(exercise(split=True)[:2], ("applied", 1))
+        for options in ({"split": True, "interleave": True}, {"outputs": 0, "altered": True}):
+            candidate = exercise(**options, return_context=True)
+            self.assertEqual(candidate["status"], "applied")
+            self.assertEqual(candidate["candidate_provenance"]["quote_alignment"], "unverified")
+        self.assertEqual(exercise(duplicate=True)[:2], ("rejected", 0))
+        for semantic in (True, False):
+            with self.subTest(semantic=semantic, duplicate_after_display=True):
+                self.assertEqual(exercise(semantic=semantic, duplicate_after_display=True)[:2], ("rejected", 0))
+        overflow = exercise(caller_overflow=True, return_context=True)
+        self.assertEqual((overflow["status"], overflow["candidate_provenance"]["quote_alignment"]),
+                         ("applied", "unverified"))
+        for semantic in (True, False):
+            with self.subTest(semantic=semantic, duplicate_after_overflow=True):
+                evicted_duplicate = exercise(caller_overflow=True, duplicate_after_overflow=True,
+                                             return_context=True, semantic=semantic)
+                self.assertEqual(evicted_duplicate["status"], "applied" if semantic else "pending")
+                if semantic:
+                    self.assertEqual(evicted_duplicate["candidate_provenance"]["quote_alignment"], "unverified")
+                self.assertEqual(evicted_duplicate["candidates"], [])
+                self.assertEqual(exercise(caller_overflow=True, duplicate_after_overflow=True,
+                                          boundary_after_overflow=True, semantic=semantic)[:2], ("applied", 1))
+        self.assertEqual(exercise(cleared=True)[:2], ("pending", 0))
+        self.assertEqual(exercise(caller_overflow=True, cleared=True, after_clear=True)[:2], ("applied", 1))
+        self.assertEqual(exercise(stale=True)[:2], ("rejected", 0))
+        self.assertEqual(exercise(confirm=True)[:2], ("pending", 0))
+        outside = exercise(outputs=0, oversized=True, return_context=True)
+        self.assertEqual(outside["status"], "applied")
+        self.assertEqual(outside["candidate_provenance"]["quote_alignment"], "unverified")
+        self.assertFalse(any(part["text"] == evidence for part in outside["context"]["transcript"]))
+        self.assertLessEqual(sum(len(part["text"]) for part in outside["context"]["transcript"]), 8192)
+        ambiguous = exercise(outputs=0, oversized=True, duplicate_after_display=True, return_context=True)
+        self.assertEqual((ambiguous["status"], ambiguous["reason"]),
+                         ("rejected", "caller evidence ambiguous"))
+        self.assertEqual(sum(part["text"] == evidence for part in ambiguous["context"]["transcript"]), 1)
+
+        # Existing caller-visible clear and failure/locking boundaries remain intact.
+        import check_api_setup
+        check_api_setup.transcript_clear_checks(self)
 
     def test_reception_rust_control_failure_is_observed_as_unknown(self):
         from check_voice_contract import MemoryTransport
@@ -2691,6 +4632,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 driver.call("/window/rect", {"width": 1360, "height": 1350})
                 driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
                 lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "incoming UI unavailable")
+                driver.js("document.querySelector('#other-features').open=true;return true")
                 self.assertTrue(driver.js("return document.querySelector('#start').disabled"))
                 if technology == "Local" and not via_ui:
                     manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
@@ -2972,6 +4914,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.call("/refresh", {})
                     lab.wait_for(lambda: "接続済み" in driver.text("#connection") and
                                  not driver.js("return document.querySelector('#conversation').hidden"), 8, "UI reconnect failed")
+                    driver.js("document.querySelector('#other-features').open=true;return true")
                     self.assertEqual(driver.js("return document.querySelector('#conversation-list').textContent"), "")
                     self.assertEqual(console.status()["transcript"]["fragments"], [])
                     for direction, text in (("input", " 後続 "), ("output", " 返答 "), ("input", " 後続 ")):
@@ -3032,6 +4975,13 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                                                  review_requests, late_review_started, release_late_review) if live and via_ui else None
                 driver.click("#synthetic")
                 lab.wait_for(lambda: "準備済み" in driver.text("#audio-status"), 10, "incoming Worklet not ready")
+
+                def click_handoff():
+                    # The sticky activity banner can cover a partially visible
+                    # control. Scroll as a user would, then use a real click.
+                    driver.js("document.querySelector('#handoff').scrollIntoView({block:'center'});return true")
+                    driver.click("#handoff")
+
                 if via_ui:
                     # The real Rust PREPARE is applied, but its response is lost.
                     # The same public UI and call must remain usable without
@@ -3047,7 +4997,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     before_input = peer.input_sent
                     with self.subTest(regression="public_prepare_reply_lost_after_apply"), \
                          patch.object(trial.IncomingConsole, "control", lose_prepare_reply):
-                        driver.click("#handoff")
+                        click_handoff()
                         lab.wait_for(lambda: driver.text("#call-state") == "交代準備の結果は未確認" and
                                      "操作を拒否" in driver.text("#action-message") and
                                      not driver.js("return document.querySelector('#handoff').disabled"),
@@ -3081,7 +5031,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         return original_control(current, current_call, command)
                     with self.subTest(regression="public_prepare_rejected_by_rust"), \
                          patch.object(trial.IncomingConsole, "control", reject_prepare_identity):
-                        driver.click("#handoff")
+                        click_handoff()
                         lab.wait_for(lambda: rejected and len(driver.js("return window.denwamateDiagnostics().errors")) == 2 and
                                      not driver.js("return document.querySelector('#handoff').disabled"),
                                      6, "rejected preparation was not actionable in the public UI")
@@ -3103,7 +5053,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 continues_before_handoff = sum(c["type"] == "response.create" for c in commands)
                 switched_at = time.monotonic()
                 record_lifecycle("handoff-request", console)
-                driver.click("#handoff")
+                click_handoff()
                 lab.wait_for(lambda: driver.text("#call-state") == ("人側応対（模擬音声）" if live else "模擬人間応対"), 10, "incoming handoff failed")
                 record_lifecycle("handoff-observed", console)
                 if live:
@@ -3209,7 +5159,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertIn("辞退", driver.text("#result-summary"))
                 self.assertIn("用件: 確認待ち: 見積もりの相談", driver.text("#result-summary"))
                 if via_ui:
-                    driver.js("document.querySelector('#reception-history').open=true;return true")
+                    driver.js("showWorkspace('history');return true")
                     lab.wait_for(lambda: "春野" in driver.text("#history-list"), 5, "completed reception not saved")
                     saved = driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1'))")
                     self.assertEqual(len(saved), 1)
@@ -3265,7 +5215,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     check_api_setup.boundary_checks(self, port, server.setup, attempts)
                                     driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
                                     lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "setup UI unavailable")
-                                    driver.js("document.querySelector('#api-panel').open=true;const m=document.querySelector('#api-mode');m.value='live';m.dispatchEvent(new Event('change'));document.querySelector('#api-key').value='synthetic-key';return true")
+                                    driver.js("showWorkspace('settings');document.querySelector('#api-panel').open=true;const m=document.querySelector('#api-mode');m.value='live';m.dispatchEvent(new Event('change'));document.querySelector('#api-key').value='synthetic-key';return true")
                                     lab.wait_for(lambda: not driver.js("return document.querySelector('#api-save-key').disabled"), 5, "key save unavailable")
                                     driver.click("#api-save-key")
                                     lab.wait_for(lambda: server.setup.snapshot()["key_state"] == "saved", 5, "key was not saved")
@@ -3276,6 +5226,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     # Exercise the external selector through the actual UI. A
                                     # later edit to disabled controls cannot alter this call.
                                     driver.js("""
+                                        showWorkspace('settings');
                                         document.querySelector('#api-panel').open = true;
                                         const mode=document.querySelector('#api-mode'); mode.value='live'; mode.dispatchEvent(new Event('change'));
                                         const backend=document.querySelector('#api-backend'); backend.value='client'; backend.dispatchEvent(new Event('change'));
@@ -3360,11 +5311,13 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     self.assertEqual(len(server.setup.current.status()["transcript"]["fragments"]), 3)
                                     lab.wait_for(lambda: driver.js("return document.querySelectorAll('#conversation-list [data-sequence]').length") == 3,
                                                  5, "finished transcript not rendered")
+                                    driver.js("showWorkspace('reception');return true")
                                     driver.click("#clear-transcript")
                                     lab.wait_for(lambda: server.setup.current.status()["transcript"]["revision"] == 2, 5, "frozen clear failed")
                                     driver.call("/refresh", {})
                                     lab.wait_for(lambda: "接続済み" in driver.text("#connection") and
                                                  not driver.js("return document.querySelector('#conversation').hidden"), 8, "finished reconnect failed")
+                                    driver.js("document.querySelector('#other-features').open=true;return true")
                                     self.assertEqual(driver.js("return document.querySelector('#conversation-list').textContent"), "")
                                     self.assertEqual(server.setup.current.status()["transcript"]["fragments"], [])
                                     code = 0 if result["reason"] == "local-end" and result["finalization"] == "closed" else 1
@@ -3377,14 +5330,20 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     # A second successful synthetic call uses a fresh adapter and
                                     # the same public UI. Old bindings must not erase or populate it.
                                     lab.wait_for(lambda: not server.setup.thread.is_alive(), 4, "first setup thread not reaped")
+                                    driver.js("showWorkspace('settings');return true")
                                     if not driver.js("return document.querySelector('#api-panel').open"):
                                         driver.click("#api-panel summary")
+                                    if driver.js("return document.querySelector('#api-reset').disabled"):
+                                        driver.click("#nav-reception")
+                                        driver.click("#beginner-results")
+                                        driver.click("#result-unsaved-ack")
+                                        driver.click("#nav-settings")
                                     driver.click("#api-reset")
                                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 5, "setup reset failed")
                                     lab.wait_for(lambda: driver.js("return document.querySelector('#conversation').hidden"), 5, "old conversation visible in next generation")
                                     driver.call("/refresh", {})
                                     lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "UI reconnect after reset failed")
-                                    driver.js("document.querySelector('#reception-history').open=true;return true")
+                                    driver.js("showWorkspace('history');return true")
                                     self.assertIn("春野", driver.text("#history-list"))
                                     self.assertIn("辞退", driver.text("#history-list"))
                                     self.assertIn("ローカル試験connector", driver.text("#history-list"))
@@ -3399,6 +5358,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     try:
                                         server.setup.connector = next_connector
                                         driver.js("""
+                                            showWorkspace('settings');
                                             document.querySelector('#api-panel').open = true;
                                             const mode=document.querySelector('#api-mode'); mode.value='live'; mode.dispatchEvent(new Event('change'));
                                             const backend=document.querySelector('#api-backend'); backend.value='client'; backend.dispatchEvent(new Event('change'));
@@ -3671,6 +5631,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
             delayed_evidence = '期限境界の仮名です'
             deadline_observation = {}
             original_proposal = peer.ai.reception_proposal
+            original_audio_observation = peer.completion_observation
+            def no_voiced_input():
+                return {**original_audio_observation(), 'live_input_voiced_frames': 0}
             def delayed_proposal(delegation, tool, args):
                 if (tool == 'semantic-deadline-boundary' and '_deadline' in args and
                         any(part['text'] == delayed_evidence for part in peer.ai.transcript_snapshot())):
@@ -3678,7 +5641,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     time.sleep(max(0, args['_deadline'] - time.monotonic()) + 0.15)
                     deadline_observation['resumed'] = time.monotonic()
                 return original_proposal(delegation, tool, args)
-            with patch.object(peer.ai, 'reception_proposal', side_effect=delayed_proposal):
+            with patch.object(peer.ai, 'reception_proposal', side_effect=delayed_proposal), \
+                    patch.object(peer, 'completion_observation', side_effect=no_voiced_input):
                 response({'type': 'response.output_item.done', 'item': {'type': 'function_call',
                     'call_id': 'semantic-deadline-boundary', 'name': 'record_reception_update',
                     'arguments': json.dumps(dict(field='name', operation='set', value='期限境界の仮名',
@@ -3706,6 +5670,36 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                        ('semantic-number', 'callback', '09012345678')]:
                 result = propose(tool, field, 'set', value, 0, text)
                 self.assertEqual(result['status'], 'applied', result)
+            # An identical short affirmative after an unrelated question must
+            # not be rebound to an earlier, contradicted field confirmation.
+            for field, question in [('name', 'お名前は青木でよろしいですか？'),
+                                    ('callback', '折り返し先は09012345678でよろしいですか？')]:
+                with self.subTest(unrelated_affirmative=field):
+                    say(question, 'assistant')
+                    say('はい、ただ違います。')
+                    say('資料は郵送がよいですか？', 'assistant')
+                    say('はい。')
+                    result = propose('semantic-unrelated-' + field, field, 'confirm', '', 1, 'はい', question)
+                    self.assertEqual((result['status'], result.get('reason')),
+                                     ('rejected', 'caller evidence ambiguous'))
+                    self.assertTrue(result['fields'][field].startswith('確認待ち:'))
+                    self.assertFalse(result.get('reception_complete', False))
+                    self.assertEqual(console.history_store.read(), [])
+            reviewed = propose('semantic-unrelated-review', 'callback', 'review', '', 1, 'はい')
+            self.assertEqual((reviewed['status'], reviewed.get('reason')),
+                             ('rejected', 'caller evidence ambiguous'))
+            self.assertFalse(reviewed.get('reception_complete', False))
+            self.assertEqual(console.history_store.read(), [])
+            # A repeated quote inside the same answer stays ambiguous. The
+            # later-answer disambiguation must not pick an arbitrary occurrence.
+            say('受付内容を確認します。', 'assistant')
+            say('はい。はい。')
+            ambiguous = propose('semantic-repeated-one-answer', 'name', 'confirm', '', 1,
+                                'はい。', '受付内容の確認')
+            self.assertEqual((ambiguous['status'], ambiguous['reason']),
+                             ('rejected', 'caller evidence ambiguous'))
+            self.assertEqual(ambiguous['fields']['name'], '確認待ち: 青木')
+            self.assertEqual(console.history_store.read(), [])
             # Neither literal restatement nor PCM/output-range evidence is
             # required to accept the model's contextual confirmation decision.
             say('青木様、機材搬入のご相談と今の条件・連絡先でお預かりしますね。', 'assistant')
@@ -3763,6 +5757,10 @@ class IncomingAcceptanceTests(unittest.TestCase):
             old_context = last_context[0]
             say('月末への変更でよいでしょうか。', 'assistant')
             say('いいですよ、ただ日程はまだ決めかねています。')
+            late_set = propose('semantic-stale-set', 'purpose', 'set', '月末で確定', 2,
+                               correction, context_version=old_context)
+            self.assertEqual((late_set['status'], late_set['result']), ('rejected', 'error:context'))
+            self.assertEqual(late_set['fields']['purpose'], '確認待ち: ' + revised)
             cropped = propose('semantic-cropped-answer', 'purpose', 'confirm', revised, 2,
                               'いいですよ', '変更後の日程', context_version=old_context)
             self.assertEqual(cropped['result'], 'error:context')
@@ -7198,6 +9196,108 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertIs(setup.result["elapsed_limit_exceeded"], finished_at > 160)
                 key.clear.assert_called_once()
 
+
+    def test_browser_user_incoming_has_no_experiment_watchdog(self):
+        from api_setup import TrialSetup
+        from check_api_setup import settings
+        setup = TrialSetup(Mock(), connector=lambda **_: None, key_store=Mock(), budget_ledger=Mock())
+        setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+            elapsed=0, usage=0, source='external-pcm', external_audio_consent=True,
+            managed_audio=False, browser_audio=True, budget_mode='browser-user-operation',
+            external_cost_confirmed=True))
+        args = setup.prepared[0]
+        now, timers = [100.0], []
+        adapter = SimpleNamespace(finalized=False, state='active', usage_seconds=5000,
+            backend_usage=[], delegation_mode='responses', startup_diagnostic=None,
+            transport=SimpleNamespace(abort=Mock()))
+        def close(timeout):
+            self.assertEqual(timeout, 20)
+            adapter.finalized = True
+        adapter.close = Mock(side_effect=close)
+        connector = Mock(return_value=adapter)
+        def timer(seconds, callback):
+            item = Mock()
+            timers.append((seconds, callback, item))
+            return item
+        def incoming(options, **hooks):
+            self.assertIsNone(options.max_elapsed)
+            self.assertIsNone(hooks['max_usage_seconds'])
+            self.assertTrue(hooks['unlimited_conversation'])
+            self.assertEqual(hooks['media_deadline'], 160.0)
+            self.assertIs(hooks['adapter_factory'](), adapter)
+            now[0] = 130.0
+            hooks['on_connected'](now[0])
+            now[0] = 1000.0  # Beyond 100, 120, 300 and 420 experiment boundaries.
+            self.assertFalse(hooks['stop_event'].is_set())
+            with self.assertRaisesRegex(RuntimeError, 'single incoming'):
+                hooks['adapter_factory']()
+            return {'reason': 'local-end', 'conversation_seconds': 870}
+        try:
+            with patch.object(trial, 'run', side_effect=incoming), \
+                 patch.object(trial.time, 'monotonic', side_effect=lambda: now[0]), \
+                 patch.object(trial.threading, 'Timer', side_effect=timer):
+                result = trial.run_authorized(args, 'synthetic-key', connector,
+                    connector_kind='injected-test', browser_user_operation=True)
+            self.assertEqual([item[0] for item in timers], [80.0])
+            timers[0][2].cancel.assert_called_once()
+            adapter.transport.abort.assert_not_called()
+            adapter.close.assert_called_once_with(timeout=20)
+            self.assertEqual(result['connection_attempts'], 1)
+            self.assertFalse(result['elapsed_limit_exceeded'])
+            self.assertEqual(result['usage_seconds'], 5000)
+        finally:
+            setup.prepared[1].clear()
+
+    def test_browser_user_receiver_runs_until_explicit_stop(self):
+        now, polls, connected = [100.0], [], []
+        class Event:
+            def __init__(self): self.value = False
+            def is_set(self): return self.value
+            def set(self): self.value = True
+            def wait(self, _seconds): now[0] += 50
+        class Console:
+            def __init__(self, *args, **kwargs):
+                self.ready, self.cancel = Event(), Event()
+                self.resources, self.local_caller, self.call = {}, None, None
+                self.conversation_started_at = self.conversation_ended_at = None
+                self.summary, self.state, self.pbx_stopped = None, 'starting', False
+                self.mobile_module_prepared, self.rejected_events = None, 0
+                self.managed_audio_failed, self.media_faults = False, []
+                self.action_lock, self.pending_processes, self.ami = threading.Lock(), [], None
+                self.unlimited = kwargs['unlimited_conversation']
+            def action(self, _command):
+                now[0] = 130.0
+                self.conversation_started_at = now[0]
+                self.call, self.state = {}, 'greeting'
+            def request_finish(self, *_args):
+                self.conversation_ended_at = now[0]
+                self.call = None
+            def close(self): self.pbx_stopped = True
+        class Thread:
+            def __init__(self, target, **_kwargs): self.target = target
+            def start(self): self.target()
+            def is_alive(self): return False
+            def join(self, timeout=None): pass
+        stop = Event()
+        def observe(stage, console):
+            if stage == 'poll':
+                self.assertTrue(console.unlimited)
+                polls.append(now[0])
+                if now[0] >= 1000:
+                    stop.set()
+        options = SimpleNamespace(accept=True, technology='Local', wait_seconds=30,
+            max_elapsed=None, mobile_profile=None, sip_profile=None, browser_port=None)
+        with patch.object(trial, 'IncomingConsole', Console), \
+             patch.object(trial.threading, 'Thread', Thread), \
+             patch.object(trial.time, 'monotonic', side_effect=lambda: now[0]):
+            result = trial.run(options, observer=observe, stop_event=stop, media_deadline=160,
+                unlimited_conversation=True, on_connected=connected.append)
+        self.assertEqual(connected, [130.0])
+        self.assertGreater(max(polls), 420)
+        self.assertEqual(result['reason'], 'interrupted')
+        self.assertGreater(result['conversation_seconds'], 420)
+        self.assertTrue(result['owned_pbx_stopped'])
+
     def test_five_minute_incoming_clock_starts_at_connected_media_not_setup(self):
         """Exercise the real receiver loop with a virtual clock, not a paid call."""
         now, polls, connected = [100.0], [], []
@@ -7437,6 +9537,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                  patch.object(app.lab, 'send_control', return_value='first_input_ms=0'):
                 app.Console.monitor(console, call)
             return console.request_finish
+        exercise(None, 1000).assert_not_called()
         exercise(305, 121).assert_not_called()
         exercise(305, 306).assert_called_once_with('time-limit', 'time-limit-monitor')
         exercise(120, 121).assert_called_once_with('time-limit', 'time-limit-monitor')
@@ -7781,6 +9882,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     console.action({"action": "handoff"})
                     self.assertEqual(console.state, "mock-ai")
                     self.assertTrue(console.call["ai"].active)
+                    self.assertEqual(console.status()['transcript_coverage']['completeness'], 'unknown')
                     observations["preparation_failed"] = True
                 if time.monotonic() - origin_at > 9:
                     frames = [frame for _, frame in list(caller.received)]
@@ -7796,6 +9898,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     console.action({"action": "handoff"})
                     self.assertEqual(console.state, "human")
                     self.assertEqual(console.endpoint["owner"], "human")
+                    gap = console.status()['transcript_coverage']['human_gap']
+                    self.assertEqual((gap['boundary'], gap['route'], gap['ended_at']),
+                                     ('handoff-attempt', 'confirmed', None))
                     observations["gated"] = (console.call["ai"].input_sent, console.call["ai"].output_to_bridge_bytes)
                     # A late writer failure on the retired AI is not the cause
                     # of a later human-route hangup.
@@ -7947,6 +10052,21 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertEqual((directory / store.LOCK).stat().st_mode & 0o777, 0o600)
                 self.assertEqual((directory / store.DATA).stat().st_mode & 0o777, 0o600)
 
+        # The switch may have happened even if its response is lost. Retain a
+        # conservative, explicitly unconfirmed gap rather than invent success.
+        with tempfile.TemporaryDirectory(prefix='history-handoff-reply-', dir=lab.PRIVATE / 'runs') as root:
+            identity = str(uuid.uuid4())
+            partial = TranscriptArchive(Path(root) / 'private', identity, 1)
+            console_view = SimpleNamespace(transcript_archive=partial)
+            call = {'call_record_id': identity, 'control_port': 1, 'endpoint': {'audio_uuid': 'fixture'}}
+            with patch('incoming_trial.lab.send_control', side_effect=OSError('fixture reply lost')):
+                with self.assertRaises(OSError):
+                    trial.IncomingConsole.control(console_view, call, 'HANDOFF')
+            partial.finish(True, 0)
+            uncertain = TranscriptArchive.read(Path(root) / 'private', identity)
+            self.assertEqual((uncertain['status'], uncertain['coverage']['completeness'],
+                              uncertain['coverage']['human_gap']['route']), ('saved', 'unknown', 'unconfirmed'))
+
         live_server = app.LoopbackLiveServer("prompt")
         def connector(**_):
             ai = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{live_server.port}/v1/live/sessions")
@@ -8053,12 +10173,58 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 # Changing next-run settings cannot relabel this admitted call.
                 console.backend_model = None
                 server.setup.connector = None
+                # Exercise the actual gate and human route on the same call
+                # that is subsequently reread by a new browser and server.
+                # The injected late fragment is old AI text, not human speech.
+                human = SyntheticHuman(console.human)
+                self.addCleanup(human.close)
+                lab.wait_for(lambda: console.human.status()['ready'], 3, 'synthetic human not ready')
+                fields_before = dict(console.status()['fields'])
+                private_text = '架空の非公開指示は履歴へ出さない'
+                console._proxy_private_context.append({'revision': 1, 'instruction': private_text})
+                late_text = '交代後に届いた旧AI区間の架空文字'
+                close_ai = peer.ai.close
+                close_entered, release_close = threading.Event(), threading.Event()
+                def held_close(*args, **kwargs):
+                    close_entered.set()
+                    if not release_close.wait(8): raise RuntimeError('fixture close timeout')
+                    return close_ai(*args, **kwargs)
+                with patch.object(peer.ai, 'close', side_effect=held_close):
+                    try:
+                        console.action({'action': 'handoff'})
+                        self.assertEqual((console.state, console.endpoint['owner']), ('human', 'human'))
+                        self.assertTrue(close_entered.wait(4), 'AI finalizer did not reach close')
+                        before = peer.ai.transcript_count
+                        sent = list(live_server.sent).count('session.input_transcript.delta')
+                        engine.emit({'type': 'session.input_transcript.delta', 'delta': late_text,
+                                     'start_ms': 40000, 'end_ms': 40100})
+                        lab.wait_for(lambda: list(live_server.sent).count('session.input_transcript.delta') > sent,
+                                     4, 'late AI text not sent after handoff')
+                    finally:
+                        release_close.set()
+                    lab.wait_for(lambda: peer.ai.transcript_count > before, 4, 'late AI text not received')
+                self.assertEqual((console.state, console.endpoint['owner']), ('human', 'human'))
+                self.assertEqual(console.status()['fields'], fields_before)
+                self.assertFalse(console._proxy_private_context)
                 control_end(port, console)
+                human.close()
                 lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'finished' and not server.setup.thread.is_alive(),
                              15, 'headless call not finished')
                 self.assertEqual(console.history_save, 'saved')
                 archive = TranscriptArchive.read(self.history_directory, console.call_record_id)
                 self.assertEqual((console.transcript_archive.status, archive['status']), ('saved', 'saved'))
+                gap = archive['coverage']['human_gap']
+                self.assertEqual(archive['coverage']['completeness'], 'incomplete')
+                self.assertEqual((gap['boundary'], gap['end_boundary'], gap['route']),
+                                 ('handoff-attempt', 'archive-finish', 'confirmed'))
+                self.assertTrue(gap['started_at'] and gap['ended_at'])
+                driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
+                lab.wait_for(lambda: '有人区間の会話文字は未取得' in
+                             driver.js("return document.querySelector('#beginner-transcript').textContent"),
+                             8, 'current call coverage not displayed')
+                self.assertIn('AI区間で受信した会話文字は保存済み',
+                              driver.js("return document.querySelector('#beginner-transcript').textContent"))
+                driver.call('/url', {'url': 'about:blank'})
                 fragments = archive['fragments']
                 self.assertGreater(len(fragments), 120)
                 self.assertEqual([part['arrival_sequence'] for part in fragments], list(range(1, len(fragments) + 1)))
@@ -8066,6 +10232,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertEqual({part['connection_generation'] for part in fragments}, {console.transcript_generation})
                 self.assertEqual({part['ai_segment_id'] for part in fragments}, {peer.ai.ai_segment_id})
                 self.assertTrue(any(part['received_after_gate'] for part in fragments))
+                late = [part for part in fragments if part['text'] == late_text]
+                self.assertEqual(len(late), 1)
+                self.assertEqual((late[0]['speaker'], late[0]['received_after_gate'], late[0]['segment']),
+                                 ('caller', True, 'ai'))
+                self.assertNotIn(private_text, json.dumps(archive, ensure_ascii=False))
                 self.assertTrue(any(part['text'] == '全文断片000' and part['speaker'] == 'caller' for part in fragments))
                 self.assertTrue(any(part['text'] == '全文断片119' and part['speaker'] == 'assistant' for part in fragments))
                 self.assertEqual(len(peer.ai.transcript_snapshot()), 100)
@@ -8079,6 +10250,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 target.write_text('\n'.join(source_lines[:2] + [source_lines[1]] + source_lines[2:]) + '\n')
                 target.chmod(0o600)
                 self.assertEqual(TranscriptArchive.read(copy_dir, console.call_record_id), archive)
+                # Existing v1 files have no coverage field; they remain
+                # readable, but cannot establish full-call completeness.
+                legacy_end = json.loads(source_lines[-1]); legacy_end.pop('coverage')
+                target.write_text('\n'.join(source_lines[:-1] + [json.dumps(legacy_end)]) + '\n')
+                legacy_archive = TranscriptArchive.read(copy_dir, console.call_record_id)
+                self.assertEqual(legacy_archive['status'], 'saved')
+                self.assertEqual(legacy_archive['coverage']['completeness'], 'unknown')
+                self.assertIsNone(legacy_archive['coverage']['human_gap'])
                 duplicate = json.loads(source_lines[1]); duplicate['text'] += '相反'
                 target.write_text('\n'.join(source_lines[:2] + [json.dumps(duplicate, ensure_ascii=False)] + source_lines[2:]) + '\n')
                 with self.assertRaises(ValueError): TranscriptArchive.read(copy_dir, console.call_record_id)
@@ -8142,7 +10321,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
                 lab.wait_for(lambda: '架空の春野' in driver.text('#history-list'), 8, 'new Firefox did not read server history')
                 self.assertIsNone(driver.js("return localStorage.getItem('denwamate.reception-history.v1')"))
-                driver.js("document.querySelector('#reception-history').open=true;return true")
+                driver.js("showWorkspace('history');return true")
                 text = driver.text('#history-list')
                 for item in ('サーバー保存', '確認済み', '確認待ち', '辞退', '予算は小さめ', 'ローカル試験connector', console.call_record_id):
                     self.assertIn(item, text)
@@ -8184,16 +10363,21 @@ class IncomingAcceptanceTests(unittest.TestCase):
                             driver.js("Storage.prototype[" + json.dumps(operation) + "]=window.historyStorageOriginal;delete window.historyStorageOriginal;return true")
                         self.assertEqual(driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1'))"), legacy)
                 driver.js("updateReceptionHistory();return true")
-                driver.js("document.querySelector('#reception-history').open=true;return true")
+                driver.js("showWorkspace('history');document.querySelectorAll('#history-list li > details').forEach(e=>e.open=true);return true")
                 capture_parent = lab.PRIVATE / 'runs' / 'reception-handling-ui'
                 capture_parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 capture_dir = Path(tempfile.mkdtemp(prefix='capture-', dir=capture_parent))
-                transcript_button = f'li[data-call-id="{record["call_record_id"]}"] > button:nth-of-type(2)'
+                transcript_button = f'li[data-call-id="{record["call_record_id"]}"] .history-transcript-button'
                 driver.click(transcript_button)
                 lab.wait_for(lambda: '全文断片000' in driver.text('#history-list') and '全文断片119' in driver.text('#history-list'),
                              8, 'full selected transcript not displayed')
                 self.assertIn('発信者STT', driver.text('#history-list'))
                 self.assertIn('AI生成文字', driver.text('#history-list'))
+                self.assertIn('AI区間で受信した会話文字は保存済み', driver.text('#history-list'))
+                self.assertIn('通話全体の会話文字は不完全', driver.text('#history-list'))
+                self.assertIn('有人区間の会話文字は未取得', driver.text('#history-list'))
+                self.assertIn('停止・交代後の遅着', driver.text('#history-list'))
+                self.assertNotIn(private_text, driver.text('#history-list'))
                 driver.js("document.querySelector('.history-transcript').scrollIntoView({block:'center'});return true")
                 save_capture_exclusive(capture_dir / 'full-transcript.png', base64.b64decode(driver.call('/screenshot')))
 
@@ -8215,7 +10399,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 second_window = next(handle for handle in driver.call('/window/handles') if handle != first)
                 driver.call('/window', {'handle': second_window})
                 lab.wait_for(lambda: driver.js('return !!document.querySelector(' + json.dumps(selector + ' select') + ')'), 8, 'second page did not load history')
-                driver.js("document.querySelector('#reception-history').open=true;return true")
+                driver.js("showWorkspace('history');document.querySelectorAll('#history-list li > details').forEach(e=>e.open=true);return true")
                 self.assertIn('保存済み: 未対応', driver.text(selector))
                 driver.call('/window', {'handle': first})
                 entered, release = threading.Event(), threading.Event()
@@ -8321,7 +10505,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 lab.wait_for(lambda: '保存済み: 対応済み' in driver.js('return document.querySelector(' + json.dumps(selector) + ')?.textContent || ""'),
                              8, 'new Firefox lost handling state')
                 self.assertIsNone(driver.js("return localStorage.getItem('denwamate.reception-history.v1')"))
-                driver.js("document.querySelector('#reception-history').open=true;return true")
+                driver.js("showWorkspace('history');document.querySelectorAll('#history-list li > details').forEach(e=>e.open=true);return true")
                 for width, label in ((1360, 'desktop'), (390, 'narrow')):
                     driver.viewport(width, 1000)
                     if width == 390:
@@ -8379,11 +10563,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     self.assertEqual(json.load(reply)['records'], [record])
                                 with urlopen(f'http://127.0.0.1:{new_port}/reception-transcript/{record["call_record_id"]}', timeout=3) as reply:
                                     self.assertEqual(json.load(reply), archive)
-                                driver.js("document.querySelector('#reception-history').open=true;return true")
-                                restart_selector = f'li[data-call-id="{record["call_record_id"]}"] > button:nth-of-type(2)'
+                                driver.js("showWorkspace('history');document.querySelectorAll('#history-list li > details').forEach(e=>e.open=true);return true")
+                                restart_selector = f'li[data-call-id="{record["call_record_id"]}"] .history-transcript-button'
                                 driver.click(restart_selector)
                                 lab.wait_for(lambda: '全文断片000' in driver.text('#history-list') and
                                              '全文断片119' in driver.text('#history-list'), 8, 'restart did not display full text')
+                                self.assertIn('通話全体の会話文字は不完全', driver.text('#history-list'))
+                                self.assertIn('有人区間の会話文字は未取得', driver.text('#history-list'))
+                                self.assertIn('停止・交代後の遅着', driver.text('#history-list'))
                                 driver.call('/url', {'url': 'about:blank'})
                             finally:
                                 restarted.shutdown(); thread.join(3)
@@ -8442,6 +10629,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertNotIn('架空の春野', json.dumps(saved[1], ensure_ascii=False))
                     second_text = TranscriptArchive.read(self.history_directory, second.call_record_id)
                     self.assertEqual(second_text['call_record_id'], second.call_record_id)
+                    self.assertEqual(second_text['coverage']['completeness'], 'unknown')
+                    self.assertIsNone(second_text['coverage']['human_gap'])
                     self.assertNotIn('全文断片000', json.dumps(second_text, ensure_ascii=False))
                     self.assertNotIn('handling', saved[1])
                     reply = set_handling(port, second.call_record_id, 'in_progress', 0)
@@ -8480,7 +10669,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
                     lab.wait_for(lambda: '直近の保存は失敗' in driver.text('#history-status'), 8, 'save failure not displayed')
                     self.assertNotIn(third.call_record_id, [r['call_record_id'] for r in history.read()])
-                    driver.js("document.querySelector('#reception-history').open=true;document.querySelector('#reception-history').scrollIntoView();return true")
+                    driver.js("showWorkspace('history');document.querySelector('#reception-history').scrollIntoView();return true")
                     save_capture_exclusive(capture_dir / 'save-failure.png', base64.b64decode(driver.call('/screenshot')))
                 finally:
                     failure_server.close()
@@ -8507,13 +10696,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 active_label = driver.js('return document.querySelector(' + json.dumps(active_selector) + ').textContent')
                 self.assertIn('受付時点・終話未確認', active_label)
                 self.assertNotIn('終話を観測', active_label)
-                driver.js('document.querySelector(' + json.dumps(active_selector + ' details') + ').open=true;return true')
+                driver.js('showWorkspace("history");document.querySelector(' + json.dumps(active_selector + ' > details') +
+                          ').open=true;document.querySelector(' + json.dumps(active_selector + ' details details') + ').open=true;return true')
                 semantic_text = driver.text(active_selector)
                 self.assertIn('確認対象（Lunaの解釈）: 直前に整理した氏名', semantic_text)
                 self.assertIn('Lunaの意味判断（音声送出・受聴は未検証）', semantic_text)
                 self.assertNotIn('AI生成文字: 直前に整理した氏名', semantic_text)
                 self.assertNotIn('送出区間: null', semantic_text)
-                self.assertTrue(driver.js('document.querySelector("#reception-history").open=true;const e=document.querySelector(' +
+                self.assertTrue(driver.js('showWorkspace("history");const e=document.querySelector(' +
                     json.dumps(active_selector + ' .history-confirmation') + ');e.scrollIntoView({block:"center"});' +
                     'const r=e.getBoundingClientRect();return r.height>0 && r.top>=0 && r.top<innerHeight'))
                 save_capture_exclusive(capture_dir / 'semantic-confirmation.png', base64.b64decode(driver.call('/screenshot')))
@@ -8537,7 +10727,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertTrue(set_handling(port, active_ui['call_record_id'], 'in_progress', 0)['ok'])
                     driver.call('/refresh', {})
                     lab.wait_for(lambda: '保存済み: 対応中' in active_text(), 8, 'active handling not loaded')
-                    driver.js("document.querySelector('#reception-history').open=true;return true")
+                    driver.js("showWorkspace('history');document.querySelectorAll('#history-list li > details').forEach(e=>e.open=true);return true")
                     driver.js('const s=document.querySelector(' + json.dumps(active_selector + ' select') + ');' +
                               "s.value='done';s.dispatchEvent(new Event('change',{bubbles:true}));return true")
                     self.assertTrue(driver.js('const e=document.querySelector(' + json.dumps(active_selector + ' select') + ');' +
@@ -8594,7 +10784,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b'{corrupt fixture')
                 driver.call('/refresh', {})
                 lab.wait_for(lambda: '読出し未確認' in driver.text('#history-status'), 8, 'corrupt history not displayed')
-                driver.js("document.querySelector('#reception-history').open=true;document.querySelector('#reception-history').scrollIntoView();return true")
+                driver.js("showWorkspace('history');document.querySelector('#reception-history').scrollIntoView();return true")
                 save_capture_exclusive(capture_dir / 'read-failure.png', base64.b64decode(driver.call('/screenshot')))
         finally:
             self.history_directory = default_directory

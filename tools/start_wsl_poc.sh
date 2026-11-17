@@ -19,4 +19,4 @@ else
     PYTHON=python3
 fi
 "$PYTHON" -c 'import websockets; from websockets.sync.server import serve; assert websockets.__version__ == "15.0.1", "websockets 15.0.1 required; existing installation left unchanged"'
-exec "$PYTHON" "$(dirname "$0")/poc_server.py" --port "${DENWAMATE_PORT:-8765}"
+exec "$PYTHON" "$(dirname "$0")/poc_server.py" --port "${DENWAMATE_PORT:-8765}" "$@"

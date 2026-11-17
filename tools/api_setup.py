@@ -15,7 +15,7 @@ import time
 import live_trial
 import api_budget
 from private_store import PrivateKeyStore, valid_key
-from voice_ai import clean_startup_diagnostic, observed_responses_reached
+from voice_ai import clean_startup_diagnostic, observed_responses_reached, ManagedResponseStop
 
 LIVE_CAPTURE_DIRECTORY = "/home/user/_temp/DenwaMate/runs/dots-live-trial10-ready-20261112"
 
@@ -67,13 +67,16 @@ class KeyInput:
 
 
 class TrialSetup:
-    def __init__(self, mock, *, connector=None, observer=None, key_store=None, budget_ledger=None, audio=None, port=None, history_store=None):
+    def __init__(self, mock, *, connector=None, observer=None, key_store=None, budget_ledger=None, audio=None, port=None, history_store=None, personal_browser_capability=None):
         self.mock = mock
         self.connector = connector
         self.observer = observer
         self.lock = threading.RLock()
         self.phase = "idle"
         self.prepared = None
+        self.preparation_nonce = None
+        self.preparation_mode = None
+        self.browser_user_active_owner = None
         self.owner = None
         self.current = None
         self.result = None
@@ -87,15 +90,34 @@ class TrialSetup:
         self.key_store = key_store if key_store is not None else PrivateKeyStore()
         self.budget_ledger = budget_ledger if budget_ledger is not None else api_budget.BudgetLedger()
         self.history_store = history_store
+        # Only an in-process synthetic runner may install this capability.
+        self.synthetic_authorization = None
+        self.synthetic_owner = None
+        self.personal_browser_capability = personal_browser_capability
+        self.personal_browser_owner = None
+        self.personal_browser_prepared = False
+        self.personal_browser_active = False
+
+    def claim_personal_browser(self, owner, capability):
+        with self.lock:
+            if (self.personal_browser_capability is None or self.personal_browser_owner is not None or
+                    self.phase != 'idle' or not isinstance(capability, str) or
+                    re.fullmatch(r'[A-Za-z0-9_-]{43}', capability) is None or
+                    not secrets.compare_digest(capability, self.personal_browser_capability)):
+                raise ValueError('personal browser capability unavailable')
+            self.personal_browser_owner = owner
 
     def _clear_prepared(self):
+        self.preparation_nonce = None
+        self.preparation_mode = None
+        self.personal_browser_prepared = False
         if self.prepared:
             args, key_input, _connector = self.prepared
             key_input.clear()
             if hasattr(args, 'incoming_sip_profile_binding'):
                 args.incoming_sip_profile = None
 
-    def snapshot(self):
+    def snapshot(self, owner=None):
         with self.lock:
             test_backend = (self.prepared[2] is not None if self.prepared else
                             self.active_test_backend if self.active_test_backend is not None else self.connector is not None)
@@ -103,10 +125,33 @@ class TrialSetup:
                 key_state = "saved" if self.key_store.exists() else "not_saved"
             except (OSError, ValueError, UnicodeError):
                 key_state = "unavailable"
-            budget = self.budget_ledger.snapshot()
+            external = bool(self.prepared and self.preparation_nonce is not None)
+            # The public UI no longer performs or exposes financial calculations.
+            # Existing ledger records remain untouched; this is a start condition only.
+            personal = self.personal_browser_owner is not None and owner == self.personal_browser_owner
+            normal_snapshot = getattr(self.budget_ledger, 'browser_user_snapshot', None)
+            normal_budget = (normal_snapshot() if callable(normal_snapshot) else
+                             {'mode': api_budget.BROWSER_USER_OPERATION, 'allowed': False,
+                              'reason': 'unavailable', 'monetary_cap_guaranteed': False})
+            normal_prepared = external and self.preparation_mode == api_budget.BROWSER_USER_OPERATION
+            # start() clears the preparation, not the captured normal operation.
+            # Keep its public explanation through the retained result until reset;
+            # the old experiment's expiry must not reappear during this call.
+            normal_operation = normal_prepared or self.browser_user_active_owner is not None
+            external_snapshot = getattr(self.budget_ledger, 'personal_browser_snapshot' if personal else 'external_snapshot', None)
+            budget = (normal_budget if normal_operation else external_snapshot() if callable(external_snapshot) else
+                      {'mode': api_budget.EXTERNAL_SELF_CONFIRMATION, 'allowed': False,
+                       'reason': 'unavailable', 'monetary_cap_guaranteed': False})
+            approved = api_budget.browser_user_settings_approved if normal_prepared else api_budget.external_settings_approved
+            if external and (getattr(self.prepared[0], 'personal_browser_grant', False) is not self.personal_browser_prepared or
+                             getattr(self.prepared[0], 'budget_mode', None) != self.preparation_mode or
+                             not approved(self.prepared[0])):
+                budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
             # Keep an existing cost/ledger/plan refusal ahead of settings advice:
             # correcting the settings alone cannot resolve that independent stop.
-            if self.prepared and self.prepared[2] is None and budget['allowed']:
+            if self.prepared and self.prepared[2] is None and not external:
+                budget = {**budget, 'allowed': False, 'reason': 'external_confirmation_required'}
+            if self.prepared and self.prepared[2] is None and budget['allowed'] and not external:
                 args = self.prepared[0]
                 short = getattr(args, 'incoming_technical_short', False)
                 timing = ((api_budget.TECHNICAL_SECONDS, api_budget.TECHNICAL_USAGE_SECONDS) if short else
@@ -123,6 +168,8 @@ class TrialSetup:
                     budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 if conditions and bool(set(conditions) & set(api_budget.PRIVATE_RESPONSE_CONDITIONS)) != getattr(args, 'incoming_private_proxy', False):
                     budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
+                if conditions and ('managed_stop_mode' in conditions) != getattr(args, 'incoming_managed_response_stop', False):
+                    budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 if (args.incoming_technology == 'PJSIP' or getattr(args, 'incoming_browser_audio', False)) and not conditions:
                     budget = {**budget, 'allowed': False, 'reason': 'settings_mismatch'}
                 if conditions and (args.media, args.incoming_caller_source, args.incoming_managed_audio, args.incoming_wait) != (
@@ -136,13 +183,21 @@ class TrialSetup:
             audio = self.audio.snapshot() if self.audio else None
             if audio is not None:
                 audio["claimable"] = self.audio_owner is None and self.audio.phase == "prepared"
+            # Project the captured mode used by /external-caller, not a later
+            # form selection or a previous call after reset. This is display
+            # state only; attaching audio still requires its own user action.
+            browser_audio_selected = (bool(getattr(self.prepared[0], 'incoming_browser_audio', False))
+                                      if self.phase == 'prepared' and self.prepared else
+                                      bool(self.browser_audio) if self.phase in {'starting', 'running', 'stopping'} else False)
             return {"phase": self.phase, "result": self.result, "test_backend": test_backend,
-                    "key_state": key_state, "budget": budget,
+                    **({"preparation_nonce": self.preparation_nonce} if external and owner == self.owner else {}),
+                    "key_state": key_state, "budget": budget, "browser_user_budget": normal_budget,
                      "managed_audio": bool(self.prepared and self.prepared[0].incoming_managed_audio),
                      "pjsip_plan_binding": (getattr(self.prepared[0], 'incoming_sip_profile_binding', None)
                                              if self.prepared else None),
-                     "private_proxy_selected": bool(self.prepared and getattr(self.prepared[0], 'incoming_private_proxy', False)),
-                    "live_audio_capture": bool(self.prepared and getattr(self.prepared[0], "incoming_live_capture_directory", None)),
+                      "private_proxy_selected": bool(self.prepared and getattr(self.prepared[0], 'incoming_private_proxy', False)),
+                     "browser_audio_selected": browser_audio_selected,
+                     "live_audio_capture": bool(self.prepared and getattr(self.prepared[0], "incoming_live_capture_directory", None)),
                     "reception_audit": bool(self.prepared and getattr(self.prepared[0], "incoming_reception_audit", False)),
                     "external_audio": audio}
 
@@ -276,8 +331,21 @@ class TrialSetup:
         expected = {"key", "model", "voice", "backend", "backend_model", "elapsed", "usage",
                     "live_consent", "backend_consent", "spec_reviewed"}
         if (not isinstance(data, dict) or not expected <= set(data) or
-                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy", "technical_short"}):
+                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy", "technical_short", "managed_response_stop", "budget_mode", "external_cost_confirmed"}):
             raise ValueError("invalid settings")
+        budget_mode = data.pop("budget_mode", None)
+        cost_confirmed = data.pop("external_cost_confirmed", False)
+        if budget_mode not in (None, api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION):
+            raise ValueError("unapproved budget mode")
+        if budget_mode == api_budget.BROWSER_USER_OPERATION and (
+                self.personal_browser_capability is not None or self.synthetic_authorization is not None):
+            raise ValueError("user browser mode unavailable on trial server")
+        if budget_mode in (api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION):
+            if cost_confirmed is not True or (budget_mode == api_budget.EXTERNAL_SELF_CONFIRMATION and
+                                              api_budget.external_price_status() != 'valid'):
+                raise ValueError("external confirmation or price unavailable")
+        elif cost_confirmed is not False:
+            raise ValueError("unexpected external confirmation")
         # The new permission field is not a formerly accepted legacy setting.
         if "external_audio_consent" in data and data.get("source") != "external-pcm":
             raise ValueError("invalid settings")
@@ -341,6 +409,9 @@ class TrialSetup:
                 (not private_proxy or not browser_audio or source != 'external-pcm' or managed_audio or
                  (data['elapsed'], data['usage']) != (api_budget.TECHNICAL_SECONDS, api_budget.TECHNICAL_USAGE_SECONDS)))):
             raise ValueError('invalid short technical trial')
+        managed_response_stop = data.pop('managed_response_stop', False)
+        if type(managed_response_stop) is not bool or (managed_response_stop and not technical_short):
+            raise ValueError('invalid managed observation stop')
         if backend not in ("client", "responses") or not isinstance(backend_model, str):
             raise ValueError("invalid backend")
         if backend == "responses":
@@ -350,17 +421,22 @@ class TrialSetup:
             raise ValueError("backend settings conflict")
         if data["live_consent"] is not True or data["spec_reviewed"] is not True:
             raise ValueError("explicit confirmation required")
+        normal_user = budget_mode == api_budget.BROWSER_USER_OPERATION
+        if normal_user and (data["elapsed"], data["usage"]) != (0, 0):
+            raise ValueError("normal browser calls require user-controlled timing")
         for field in ("elapsed", "usage"):
             try:
-                valid = type(data[field]) in (int, float) and math.isfinite(data[field]) and 0 < data[field] <= api_budget.CONVERSATION_USAGE_SECONDS
+                valid = (type(data[field]) in (int, float) and math.isfinite(data[field]) and
+                         (data[field] == 0 if normal_user else 0 < data[field] <= api_budget.CONVERSATION_USAGE_SECONDS))
             except OverflowError:
                 valid = False
             if not valid:
                 raise ValueError("invalid stop limit")
         argv = ["--live", "--media", "incoming", "--model", data["model"], "--voice", data["voice"],
-                "--max-elapsed", str(data["elapsed"]), "--max-usage-seconds", str(data["usage"]),
-                "--budget-condition", f"Live and Responses combined within {api_budget.LIMIT} USD including prior trials; not a monetary cap",
-                "--key-stdin", "--incoming-wait", str(min(data["elapsed"], 30))]
+                "--budget-condition", "External self-confirmation includes past, pending and expected usage; not an app-enforced cap",
+                "--key-stdin", "--incoming-wait", str(30 if normal_user else min(data["elapsed"], 30))]
+        if not normal_user:
+            argv += ["--max-elapsed", str(data["elapsed"]), "--max-usage-seconds", str(data["usage"])]
         if backend == "responses":
             argv += ["--backend-model", backend_model, "--allow-backend-charges"]
         args = live_trial.parser().parse_args(argv)
@@ -376,7 +452,7 @@ class TrialSetup:
             # exposing a hash of the SIP credentials or retaining them in it.
             args.incoming_sip_profile_binding = secrets.token_hex(16)
         # Capture the timing mode with the prepared call, not later UI edits.
-        args.incoming_conversation_timed = (data['elapsed'] == api_budget.CONVERSATION_SECONDS and
+        args.incoming_conversation_timed = (not normal_user and data['elapsed'] == api_budget.CONVERSATION_SECONDS and
             data['usage'] == api_budget.CONVERSATION_USAGE_SECONDS and
             (source == 'external-pcm' or source == 'pjsip'))
         args.incoming_live_capture_directory = capture
@@ -384,28 +460,61 @@ class TrialSetup:
         args.incoming_reception_audit = reception_audit
         args.incoming_private_proxy = private_proxy
         args.incoming_technical_short = technical_short
+        args.incoming_managed_response_stop = managed_response_stop
+        args.budget_mode = budget_mode
+        args.external_cost_confirmed = cost_confirmed
+        personal = self.personal_browser_owner is not None and owner == self.personal_browser_owner
+        args.personal_browser_grant = personal
+        if personal and budget_mode != api_budget.EXTERNAL_SELF_CONFIRMATION:
+            raise ValueError('personal browser requires explicit confirmation')
         live_trial.validate(args)
+        if ((budget_mode == api_budget.EXTERNAL_SELF_CONFIRMATION and not api_budget.external_settings_approved(args)) or
+                (budget_mode == api_budget.BROWSER_USER_OPERATION and not api_budget.browser_user_settings_approved(args))):
+            raise ValueError("unapproved browser confirmation settings")
         with self.lock:
             if self.phase != "idle":
                 raise ValueError("trial already prepared or used")
             self.prepared = (args, KeyInput(key), self.connector)
+            self.personal_browser_prepared = personal
+            self.preparation_mode = budget_mode
+            self.preparation_nonce = secrets.token_urlsafe(32) if budget_mode in (
+                api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION) else None
             self.owner = owner
             self.phase = "prepared"
 
-    def start(self, owner, *, nonbilling=False):
+    def start(self, owner, *, nonbilling=False, nonce=None):
         requested_at = time.monotonic()
         with self.lock:
             if self.phase != "prepared" or self.owner != owner:
                 raise ValueError("no owned preparation")
             connector = self.prepared[2]
+            args = self.prepared[0]
+            external = self.preparation_nonce is not None
+            personal = self.personal_browser_prepared
+            captured_mode = self.preparation_mode
+            normal = captured_mode == api_budget.BROWSER_USER_OPERATION
+            if getattr(args, 'budget_mode', None) != captured_mode:
+                raise ValueError("browser preparation mode mismatch")
+            if normal and (nonbilling or self.personal_browser_capability is not None or self.synthetic_authorization is not None):
+                raise ValueError("browser user preparation mismatch")
+            if (getattr(args, 'personal_browser_grant', False) is not personal or
+                    (personal and (self.personal_browser_owner != owner or not external or nonbilling))):
+                raise ValueError("personal browser preparation mismatch")
+            if external and (not isinstance(nonce, str) or not self.preparation_nonce or
+                             not secrets.compare_digest(nonce, self.preparation_nonce)):
+                raise ValueError("invalid preparation nonce")
             if connector is not self.connector or nonbilling != (connector is not None):
                 raise ValueError("connector capability or start operation mismatch")
             if self.prepared[0].incoming_managed_audio and (owner != self.audio_owner or not self.audio.usable()):
                 if owner == self.audio_owner:
                     self._release_audio_on_failure()
                 raise ValueError("external route or manual steps unconfirmed")
-            if not nonbilling and not self.budget_ledger.snapshot()["allowed"]:
-                raise ValueError("paid trial budget is unresolved")
+            if not nonbilling:
+                if not external:
+                    raise ValueError("paid trial budget is unresolved")
+                budget_snapshot = (self.budget_ledger.browser_user_snapshot if normal else self.budget_ledger.personal_browser_snapshot if personal else self.budget_ledger.external_snapshot)
+                if not budget_snapshot()["allowed"]:
+                    raise ValueError("paid trial budget is unresolved")
             if self.mock_actions:
                 raise ValueError("mock action in progress")
             if not self.mock.action_lock.acquire(blocking=False):
@@ -415,12 +524,23 @@ class TrialSetup:
                     raise ValueError("mock call in progress")
                 args, key_input, connector = self.prepared
                 budget_run_id = None
-                response_stop_limit = None
+                response_stop_limit = (dict(api_budget.MANAGED_STOP_CONDITIONS)
+                                       if nonbilling and args.incoming_managed_response_stop else None)
+                synthetic = self.synthetic_authorization
+                if synthetic is not None:
+                    synthetic.begin_start(self, owner, nonce, args)
                 if not nonbilling:
                     try:
                         # Persist before entering the runner. A crash or concurrent
                         # server cannot silently turn an uncertain attempt into zero.
-                        budget_run_id, response_stop_limit = self.budget_ledger.admit(args.model, args.voice, args.backend_model,
+                        if normal:
+                            budget_run_id, response_stop_limit = self.budget_ledger.admit_browser_user(args)
+                        elif personal:
+                            budget_run_id, response_stop_limit = self.budget_ledger.admit_personal_browser(args)
+                        elif external:
+                            budget_run_id, response_stop_limit = self.budget_ledger.admit_external(args)
+                        else:
+                            budget_run_id, response_stop_limit = self.budget_ledger.admit(args.model, args.voice, args.backend_model,
                                                                  args.max_elapsed, args.max_usage_seconds,
                                                                  media=args.media, source=args.incoming_caller_source,
                                                                  managed_audio=args.incoming_managed_audio,
@@ -432,12 +552,22 @@ class TrialSetup:
                                                                   incoming_sip_profile=getattr(args, 'incoming_sip_profile_binding', args.incoming_sip_profile),
                                                                   allow_backend_charges=args.allow_backend_charges,
                                                                    browser_audio=getattr(args, 'incoming_browser_audio', False),
-                                                                   private_proxy=args.incoming_private_proxy,
-                                                                   technical_short=args.incoming_technical_short,
-                                                                   capture_policy=True)
+                                                                    private_proxy=args.incoming_private_proxy,
+                                                                    technical_short=args.incoming_technical_short,
+                                                                    managed_response_stop=args.incoming_managed_response_stop,
+                                                                    capture_policy=True)
                     except (OSError, ValueError, UnicodeError, TypeError):
+                        if synthetic is not None:
+                            synthetic.invalidate(self)
                         raise ValueError("paid trial budget is unresolved") from None
+                if synthetic is not None:
+                    synthetic.activate(self)
                 self.prepared, self.owner = None, None
+                self.preparation_nonce = None
+                self.preparation_mode = None
+                self.personal_browser_prepared = False
+                self.personal_browser_active = personal
+                self.browser_user_active_owner = owner if normal else None
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.stop_event = threading.Event()
@@ -449,9 +579,11 @@ class TrialSetup:
                 self.phase = "starting"
                 try:
                     self.thread = threading.Thread(target=self._run, args=(args, key_input, connector, budget_run_id,
-                                                                          response_stop_limit, self.private_budget), daemon=True)
+                                                                          response_stop_limit, self.private_budget, personal, captured_mode), daemon=True)
                     self.thread.start()
                 except BaseException as error:
+                    if synthetic is not None:
+                        synthetic.invalidate(self)
                     key_input.clear()
                     if hasattr(args, 'incoming_sip_profile_binding'):
                         args.incoming_sip_profile = None
@@ -474,7 +606,7 @@ class TrialSetup:
             finally:
                 self.mock.action_lock.release()
 
-    def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None):
+    def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None, personal=False, captured_mode=None):
         managed = getattr(args, "incoming_managed_audio", False) is True
         retain_audit = getattr(args, "incoming_reception_audit", False) is True
         reception_audit = None
@@ -482,6 +614,9 @@ class TrialSetup:
         adapter_started = False
         response_stop_requested = False
         response_observation_failed = False
+        managed_stop = (ManagedResponseStop(response_stop_limit['managed_stop_observed_responses'], self.stop_event)
+                        if isinstance(response_stop_limit, dict) and response_stop_limit == api_budget.MANAGED_STOP_CONDITIONS
+                        else None)
         managed_audio_failed = False
         def observe(stage, console):
             nonlocal adapter_started, response_stop_requested, response_observation_failed, reception_audit, reception_diagnostics, managed_audio_failed
@@ -503,7 +638,7 @@ class TrialSetup:
                 summary = getattr(console, "summary", None)
                 rows = summary.get("reception_diagnostics") if isinstance(summary, dict) else None
                 reception_diagnostics = copy.deepcopy(rows) if isinstance(rows, list) else None
-            if response_stop_limit is not None and stage == "poll" and not stopping:
+            if response_stop_limit is not None and managed_stop is None and stage == "poll" and not stopping:
                 try:
                     private_count = private_budget.count() if private_budget is not None else 0
                     remaining = response_stop_limit - private_count
@@ -539,18 +674,40 @@ class TrialSetup:
                 self.observer(stage, console)
         result = None
         try:
-            options = {'connector': connector, 'stdin': key_input, 'stop_event': self.stop_event,
-                       'observer': observe, 'history_store': self.history_store}
-            if private_budget is not None:
-                options['private_budget'] = private_budget
-            result = live_trial.run(args, **options)
+            mode = getattr(args, 'budget_mode', None)
+            if ((captured_mode is not None and mode != captured_mode) or
+                    (personal and (getattr(args, 'personal_browser_grant', None) is not True or
+                                   mode != api_budget.EXTERNAL_SELF_CONFIRMATION)) or
+                    (mode == api_budget.BROWSER_USER_OPERATION and
+                     (captured_mode != api_budget.BROWSER_USER_OPERATION or
+                      not api_budget.browser_user_settings_approved(args) or
+                      api_budget._runtime_fingerprint() != api_budget._LOADED_FINGERPRINT)) or
+                    (mode == api_budget.EXTERNAL_SELF_CONFIRMATION and
+                     (api_budget.external_price_status() != 'valid' or not api_budget.external_settings_approved(args) or
+                      api_budget._runtime_fingerprint() != api_budget._LOADED_FINGERPRINT or
+                      (self.synthetic_authorization is not None and
+                       not self.synthetic_authorization.run_allowed(self, args))))):
+                result = {"reason": "price-or-settings-unavailable", "finalization": "not-started",
+                          "connection_attempts": 0, "usage_seconds": None, "backend_usage": []}
+            else:
+                options = {'connector': connector, 'stdin': key_input, 'stop_event': self.stop_event,
+                           'observer': observe, 'history_store': self.history_store}
+                if personal:
+                    options['personal_browser_grant'] = True
+                if captured_mode == api_budget.BROWSER_USER_OPERATION:
+                    options['browser_user_operation'] = True
+                if private_budget is not None:
+                    options['private_budget'] = private_budget
+                if managed_stop is not None:
+                    options['managed_stop'] = managed_stop
+                result = live_trial.run(args, **options)
             # No exception text, transcripts, backend data or input settings.
             reason = result.get("reason")
             if managed_audio_failed and reason == 'interrupted':
                 reason = 'media-fault'
             allowed = {"error", "interrupted", "incoming-timeout", "incoming-fault", "cleanup-unconfirmed",
                        "elapsed-limit", "usage-limit", "local-end", "remote-end", "test-stop", "media-fault",
-                       "reception-complete", "no-response"}
+                       "reception-complete", "no-response", "price-or-settings-unavailable"}
             visible = {"reason": reason if reason in allowed else "other",
                        "finalization": result.get("finalization") if result.get("finalization") in {"closed", "unconfirmed", "not-started"} else "unconfirmed",
                        "channel_end_confirmed": result.get("channel_end_confirmed") is True,
@@ -576,8 +733,8 @@ class TrialSetup:
                               {'not-requested', 'requested', 'sent', 'unconfirmed'} else 'unconfirmed',
                     'interpretation': 'local-output-observation-not-listening'}
             if response_stop_limit is not None:
-                visible["response_stop_requested"] = response_stop_requested
-                visible["response_stop_observation_failed"] = response_observation_failed
+                visible["response_stop_requested"] = managed_stop.requested if managed_stop is not None else response_stop_requested
+                visible["response_stop_observation_failed"] = managed_stop.failed if managed_stop is not None else response_observation_failed
             capture = result.get("diagnostic_audio")
             if isinstance(capture, dict):
                 visible["diagnostic_audio"] = {k: capture.get(k) for k in ("saved", "pcmu_bytes", "pcm_bytes")}
@@ -686,7 +843,17 @@ class TrialSetup:
             raise ValueError("media gate unconfirmed") from None
 
     def disconnected(self, owner):
+        stop_synthetic = False
+        stop_personal = False
         with self.lock:
+            if self.personal_browser_owner == owner:
+                stop_personal = self.personal_browser_active and self.phase in {"starting", "running", "stopping"}
+            if self.browser_user_active_owner == owner:
+                stop_personal = self.phase in {"starting", "running", "stopping"}
+            synthetic = self.synthetic_authorization
+            if synthetic is not None and synthetic.owner == owner and synthetic.state not in {"new", "invalid"}:
+                stop_synthetic = self.phase in {"starting", "running", "stopping"}
+                synthetic.invalidate(self)
             if self.phase == "prepared" and self.owner == owner:
                 self._clear_prepared()
                 self.prepared, self.owner, self.phase = None, None, "idle"
@@ -701,6 +868,11 @@ class TrialSetup:
                     # Only once it ends may a new socket retry an unconfirmed
                     # cleanup; it never inherits the active trial's grant.
                     self.audio_owner = None
+        if stop_synthetic or stop_personal:
+            try:
+                self.cancel(owner)
+            except ValueError:
+                pass  # The runner still observes its stop request and cleanup state.
 
     def clear_transcript(self, binding):
         # Called only from the same-origin, token-checked setup channel. The
@@ -717,6 +889,8 @@ class TrialSetup:
             self.current, self.result, self.thread, self.stop_event = None, None, None, None
             self.private_budget = None
             self.active_test_backend = None
+            self.personal_browser_active = False
+            self.browser_user_active_owner = None
             self.phase = "idle"
 
     def close(self):
@@ -796,7 +970,13 @@ class ConsoleSwitch:
                 raise ValueError("untrusted Live control")
             target = self.setup.current
             if self.setup.phase != "idle" and target is None:
-                raise ValueError("trial is starting")
+                # A different socket may prepare while a mock action is still
+                # running. Permit only the existing mock stop in that case;
+                # never route other commands or an idle stop to the mock.
+                mock_stop = (self.setup.phase == "prepared" and command.get("action") == "stop" and
+                             (self.setup.mock.call is not None or self.setup.mock_actions > 0))
+                if not mock_stop:
+                    raise ValueError("trial is starting")
             target = target or self.setup.mock
             is_mock = target is self.setup.mock
             if is_mock:

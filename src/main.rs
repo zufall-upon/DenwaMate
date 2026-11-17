@@ -88,6 +88,7 @@ struct Session {
     field_revisions: [u64; 3],
     field_evidence_sequences: [u64; 3],
     field_evidence_offsets: [usize; 3],
+    field_unverified: [bool; 3],
     field_evidence_superseded: [bool; 3],
     semantic_reception: bool,
     semantic_latest_sequence: u64,
@@ -149,6 +150,7 @@ impl Session {
             fields: [Field::Missing, Field::Missing, Field::Missing],
             reception_identity: None, reception_frozen: false, field_revisions: [0; 3],
             field_evidence_sequences: [0; 3], field_evidence_offsets: [0; 3],
+            field_unverified: [false; 3],
             field_evidence_superseded: [false; 3],
             semantic_reception: false, semantic_latest_sequence: 0, semantic_reviewed_sequence: 0,
             semantic_context_version: 0,
@@ -662,7 +664,9 @@ impl Session {
             return "fragment:retained".into();
         }
         if !((p[0] == "RAPPLY" && p.len() == 14) || ((p[0] == "RAPPLYS" || p[0] == "RAPPLYC") && p.len() == 12) ||
-             (p[0] == "RAPPLYL" && p.len() == 13) ||
+             (p[0] == "RAPPLYL" && (p.len() == 13 || p.len() == 14 &&
+                 (p[7] == "confirm" || (matches!(p[7], "set" | "append") &&
+                  p[9] == "-" && p[10] == "-" && p[13] == "audio")))) ||
              (p[0] == "RAPPLYQ" && p.len() == 13)) {
             return "error:command".into();
         }
@@ -682,6 +686,50 @@ impl Session {
         let index = match p[6] { "name" => 0, "purpose" => 1, "callback" => 2, _ => return "error:field".into() };
         let Some(revision) = p[8].parse::<u64>().ok() else { return "error:revision".into(); };
         if revision != self.field_revisions[index] { return "error:revision".into(); }
+        // The semantic tool may retain a same-call AI candidate without a
+        // matched quote. This path can only create a pending value; it cannot
+        // confirm, refuse, review or advance readiness.
+        if p[0] == "RAPPLYL" && p[9] == "-" && p[10] == "-" {
+            if p[12].parse::<u64>().ok() != Some(self.semantic_context_version) {
+                return "error:context".into();
+            }
+            if self.semantic_latest_sequence == 0 &&
+                (p.get(13) != Some(&"audio") || self.forwarded[0] == 0) {
+                return "error:evidence".into();
+            }
+            let Some(value) = hex_decode(p[11]).filter(|v| !v.is_empty() &&
+                v.len() <= 4096 && !v.contains(['=', '\n', '\r'])) else { return "error:value".into(); };
+            let candidate = match p[7] {
+                "set" => value,
+                "append" if index == 1 => {
+                    let prior = match &self.fields[index] {
+                        Field::Pending(v) | Field::Confirmed(v) => v,
+                        _ => return "error:not-pending".into(),
+                    };
+                    if prior == &value { prior.clone() } else { format!("{prior}、{value}") }
+                }
+                "append" => return "error:field".into(),
+                _ => return "error:evidence".into(),
+            };
+            if candidate.len() > 4096 { return "error:value".into(); }
+            if !matches!(&self.fields[index], Field::Pending(v) if *v == candidate) {
+                self.field_revisions[index] += 1;
+                self.fields[index] = Field::Pending(candidate);
+            }
+            self.field_unverified[index] = true;
+            self.semantic_reception = true;
+            self.semantic_reviewed_sequence = 0;
+            self.semantic_context_version += 1;
+            // This is an ordering fence, not a fabricated quote or claim that
+            // the candidate corresponds to the latest caller fragment.
+            if self.field_evidence_sequences[index] < self.semantic_latest_sequence {
+                self.field_evidence_sequences[index] = self.semantic_latest_sequence;
+                self.field_evidence_offsets[index] = 0;
+            }
+            self.field_evidence_superseded[index] = false;
+            self.confirmation = None;
+            return format!("applied:{}:{}", self.field_revisions[index], self.fields[index].display());
+        }
         let multi = p[0] == "RAPPLYS" || p[0] == "RAPPLYC" || p[0] == "RAPPLYQ" || p[0] == "RAPPLYL";
         let (spans, quote, value): (Vec<(u64, usize, usize)>, String, String) = if multi {
             let spans: Option<Vec<_>> = p[9].split(',').map(|span| {
@@ -760,6 +808,40 @@ impl Session {
                 "confirm" => {
                     let Field::Pending(candidate) = &self.fields[index] else { return "error:not-pending".into(); };
                     if !value.is_empty() && &value != candidate { return "error:value".into(); }
+                    if self.field_unverified[index] {
+                        // A model-only interpretation cannot turn a reply to
+                        // another question into confirmation of this candidate.
+                        let Some(question) = p.get(13).and_then(|q| hex_decode(q)) else {
+                            return "error:confirmation-evidence".into();
+                        };
+                        // Do not accept a crop that hides a reservation or a
+                        // later caller turn. Consecutive fragments are one run,
+                        // not independent answers.
+                        let first_pos = self.caller_fragments.iter().position(|(seq, _)| *seq == first_seq).unwrap();
+                        let last_pos = self.caller_fragments.iter().position(|(seq, _)| *seq == last_seq).unwrap();
+                        let starts_turn = first_start == 0 && if first_pos == 0 {
+                            self.caller_evicted_sequence.is_none_or(|seq| seq.checked_add(1) != Some(first_seq))
+                        } else {
+                            self.caller_fragments[first_pos - 1].0.checked_add(1) != Some(first_seq)
+                        };
+                        let whole_answer = starts_turn && last_pos + 1 == self.caller_fragments.len() &&
+                            spans.len() == last_pos - first_pos + 1 &&
+                            spans.iter().enumerate().all(|(offset, &(seq, start, end))| {
+                                let (retained_seq, text) = &self.caller_fragments[first_pos + offset];
+                                seq == *retained_seq && start == 0 && end == text.chars().count() &&
+                                    (offset == 0 || self.caller_fragments[first_pos + offset - 1].0.checked_add(1) == Some(seq))
+                            });
+                        if !whole_answer { return "error:confirmation-evidence".into(); }
+                        let answer = quote.trim().trim_end_matches(['。', '.', '！', '!']);
+                        let explicit = [format!("{candidate}で合っています"),
+                            format!("{candidate}で間違いありません"), format!("はい、{candidate}です"),
+                            format!("はい、{candidate}で合っています"),
+                            format!("はい、{candidate}で間違いありません")];
+                        if question.len() > 4096 || !confirmation_target(index, candidate, &question, &self.fields) ||
+                                !(natural_affirmation(&quote) || explicit.iter().any(|s| s == answer)) {
+                            return "error:confirmation-evidence".into();
+                        }
+                    }
                     if index == 2 && (!candidate.chars().all(|c| c.is_ascii_digit()) ||
                         !matches!(candidate.len(), 10 | 11) || candidate.len() == 10 &&
                         ["070", "080", "090"].iter().any(|prefix| candidate.starts_with(prefix))) {
@@ -770,6 +852,7 @@ impl Session {
                 "refuse" if value.is_empty() => {
                     self.field_revisions[index] += 1;
                     self.fields[index] = Field::Refused;
+                    self.field_unverified[index] = false;
                 }
                 "review" if value.is_empty() => (),
                 _ => return "error:value".into(),
@@ -1002,6 +1085,7 @@ impl Session {
             }
             _ => return "error:evidence".into(),
         }
+        if p[7] == "set" { self.field_unverified[index] = true; }
         self.field_evidence_sequences[index] = last_seq;
         self.field_evidence_offsets[index] = last_end;
         self.semantic_context_version += 1;
@@ -2047,6 +2131,51 @@ mod tests {
         assert!(caller.read(&mut packet).is_err());
         state.lock().unwrap().stopping = true;
         assert_eq!(worker.join().unwrap().unwrap(), EndReason::StopRequested);
+    }
+
+    #[test]
+    fn reception_unverified_candidate_stays_pending_and_bound() {
+        let mut s = Session::new();
+        s.strict_identity = true;
+        let id = "19d48151-af44-4cc7-8dc2-da92dbcc4c91 7 19d48151-af44-4cc7-8dc2-da92dbcc4c92";
+        assert_eq!(s.command(&format!("RINIT {id}")), "reception:ready");
+        let proposal = |tool: &str, field: &str, op: &str, revision: u64, version: u64| format!(
+            "RAPPLYL {id} {} {} {field} {op} {revision} - - {} {version}",
+            hex_encode("delegation"), hex_encode(tool), hex_encode("fixture candidate"));
+        assert_eq!(s.command(&proposal("no-caller", "purpose", "set", 0, 0)), "error:evidence");
+        assert_eq!(s.command(&format!("RFRAG {id} 1 {}", hex_encode("fixture caller"))), "fragment:retained");
+        assert_eq!(s.command(&proposal("stale-context", "purpose", "set", 0, 0)), "error:context");
+        let first = proposal("first-candidate", "purpose", "set", 0, 1);
+        assert_eq!(s.command(&first), "applied:1:pending:fixture candidate");
+        assert!(s.command(&first).starts_with("duplicate:"));
+        let other_call = "19d48151-af44-4cc7-8dc2-da92dbcc4c93 7 19d48151-af44-4cc7-8dc2-da92dbcc4c92";
+        let other_segment = "19d48151-af44-4cc7-8dc2-da92dbcc4c91 7 19d48151-af44-4cc7-8dc2-da92dbcc4c94";
+        assert_eq!(s.command(&first.replace(id, other_call)), "error:identity");
+        assert_eq!(s.command(&first.replace(id, other_segment)), "error:identity");
+        assert_eq!(s.command(&format!("RREADY {id}")), "reception:not-ready");
+        assert_eq!(s.command(&proposal("stale-revision", "purpose", "set", 0, 2)), "error:revision");
+        assert_eq!(s.command(&proposal("not-confirm", "purpose", "confirm", 1, 2)), "error:evidence");
+        assert_eq!(s.command(&proposal("not-refuse", "purpose", "refuse", 1, 2)), "error:evidence");
+        assert_eq!(s.command(&proposal("not-review", "purpose", "review", 1, 2)), "error:evidence");
+        assert_eq!(s.command(&format!("RFREEZE {id}")), "reception:frozen");
+        assert_eq!(s.command(&proposal("after-freeze", "purpose", "set", 1, 2)), "error:frozen");
+        assert_eq!(s.fields[1], Field::Pending("fixture candidate".into()));
+    }
+
+    #[test]
+    fn reception_unverified_audio_only_requires_forwarded_input() {
+        let mut s = Session::new();
+        s.strict_identity = true;
+        let id = "19d48151-af44-4cc7-8dc2-da92dbcc4c91 7 19d48151-af44-4cc7-8dc2-da92dbcc4c92";
+        assert_eq!(s.command(&format!("RINIT {id}")), "reception:ready");
+        let proposal = |tool: &str| format!("RAPPLYL {id} {} {} purpose set 0 - - {} 0 audio",
+            hex_encode("delegation"), hex_encode(tool), hex_encode("fixture candidate"));
+        assert_eq!(s.command(&proposal("no-forwarded-audio")), "error:evidence");
+        s.forwarded[0] = 1;
+        assert_eq!(s.command(&proposal("forwarded-audio")), "applied:1:pending:fixture candidate");
+        assert_eq!(s.command(&format!("RREADY {id}")), "reception:not-ready");
+        assert_eq!(s.command(&format!("RFREEZE {id}")), "reception:frozen");
+        assert_eq!(s.command(&proposal("after-freeze")), "error:frozen");
     }
 
     #[test]

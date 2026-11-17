@@ -204,9 +204,9 @@ class SyntheticMedia:
 def check_ready(view):
     budget = view.get('budget') or {}
     if (view.get('phase') != 'idle' or view.get('key_state') != 'saved' or view.get('test_backend') is not False or
-            budget.get('limit_usd') != 35 or budget.get('allowed') is not True or budget.get('reason') != 'within_plan' or
+            budget.get('limit_usd') != int(api_budget.LIMIT) or budget.get('allowed') is not True or budget.get('reason') != 'within_plan' or
             budget.get('pending_attempts') != 0 or (budget.get('plan_registration') or {}).get('status') != 'registered' or
-            budget.get('plan_conditions') != api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)):
+            budget.get('plan_conditions') != api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True, managed_response_stop=True)):
         raise ProbeError('preflight-unconfirmed')
 
 
@@ -256,7 +256,7 @@ def execute(port):
             config = {'key': '', 'use_saved_key': True, 'model': 'gpt-live-1', 'voice': 'harema',
                       'backend': 'responses', 'backend_model': 'gpt-6-luna', 'elapsed': 120, 'usage': 120,
                       'source': 'external-pcm', 'external_audio_consent': True, 'managed_audio': False,
-                      'browser_audio': True, 'private_proxy': True, 'technical_short': True,
+                      'browser_audio': True, 'private_proxy': True, 'technical_short': True, 'managed_response_stop': True,
                       'live_consent': True, 'backend_consent': True, 'spec_reviewed': True}
             receipt['prepare_requested'] = True
             prepared = setup.request('prepare', config)

@@ -14,7 +14,7 @@ from decimal import Decimal, InvalidOperation
 from private_store import PrivateKeyStore
 
 
-LIMIT = Decimal('35')
+LIMIT = Decimal('30')
 RESERVE = Decimal('1')
 LIVE_PER_MINUTE = Decimal('0.05')
 # Observed cumulative seconds, not verified final usage or invoice amounts.
@@ -43,6 +43,10 @@ PRIVATE_RESPONSE_CONDITIONS = {'private_response_calls': PRIVATE_RESPONSE_CALLS,
                                # A disclosed planning reserve, not an official
                                # price or provider-enforced charge ceiling.
                                'private_sideband_reserve_usd': '1'}
+EXTERNAL_SELF_CONFIRMATION = 'external-self-confirmation'
+BROWSER_USER_OPERATION = 'browser-user-operation'
+EXTERNAL_PRICE_EXPIRES_AT = '2026-11-16T14:59:59Z'
+EXTERNAL_RESPONSE_STOP = 10
 CONVERSATION_SECONDS = 300
 CONVERSATION_USAGE_SECONDS = 420
 STARTUP_GRACE_SECONDS = 60
@@ -52,6 +56,9 @@ CLOSE_GRACE_SECONDS = 20
 TECHNICAL_SECONDS = 120
 TECHNICAL_USAGE_SECONDS = 120
 TECHNICAL_MODE = 'private-browser-120-v1'
+# This is an observed stop request, not a provider-side response or cost cap.
+MANAGED_STOP_CONDITIONS = {'managed_stop_mode': 'unique-created-v1', 'managed_stop_observed_responses': 10}
+MANAGED_STOP_DELAY_CALLS = 12
 PLAN_FIELDS = ('input_tokens', 'calls', 'plan_basis', 'delay_seconds', 'delay_calls', 'delay_basis', 'price_confirmed')
 AGGREGATE_FIELDS = {'kind', 'source', 'organization', 'project', 'period_start', 'period_end', 'observed_at',
                     'amount', 'history_included', 'account_confirmed', 'records', 'coverage_evidence'}
@@ -91,7 +98,8 @@ def _runtime_fingerprint():
 _LOADED_FINGERPRINT = _runtime_fingerprint()
 
 
-def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_proxy=False, technical_short=False):
+def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_proxy=False, technical_short=False,
+                              managed_response_stop=False):
     """Public conditions for one captured natural-conversation trial."""
     conditions = {'model': 'gpt-live-1', 'voice': 'harema', 'backend': 'responses',
             'backend_model': 'gpt-6-luna', 'media': 'incoming', 'source': 'external-pcm',
@@ -102,8 +110,10 @@ def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_prox
             'live_usd_per_minute': str(LIVE_PER_MINUTE), 'input_usd_per_million': '0.125',
             'output_usd_per_million': '0.5', 'input_multiplier': '4.4', 'output_multiplier': '3.3',
             'live_multiplier': '1.1', 'runtime_sha256': _LOADED_FINGERPRINT}
-    if type(private_proxy) is not bool or type(technical_short) is not bool:
+    if type(private_proxy) is not bool or type(technical_short) is not bool or type(managed_response_stop) is not bool:
         raise ValueError('invalid private Responses mode')
+    if managed_response_stop and not technical_short:
+        raise ValueError('managed observation stop requires the short private browser trial')
     if technical_short and (scenario != 'browser' or sip_binding is not None or not private_proxy):
         raise ValueError('short technical trial requires browser and private Responses')
     if private_proxy:
@@ -111,6 +121,8 @@ def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_prox
     if technical_short:
         conditions.update(elapsed=TECHNICAL_SECONDS, usage=TECHNICAL_USAGE_SECONDS,
                           timing_mode=TECHNICAL_MODE, close_reserve_seconds=CLOSE_GRACE_SECONDS)
+    if managed_response_stop:
+        conditions.update(MANAGED_STOP_CONDITIONS)
     if scenario == 'pjsip':
         if not isinstance(sip_binding, str) or not re.fullmatch(r'[0-9a-f]{32}', sip_binding):
             raise ValueError('captured PJSIP binding required')
@@ -127,11 +139,12 @@ def developer_plan_conditions(scenario='dots', sip_binding=None, *, private_prox
 def _expected_plan_conditions(conditions):
     private = isinstance(conditions, dict) and bool(set(conditions) & set(PRIVATE_RESPONSE_CONDITIONS))
     technical = isinstance(conditions, dict) and 'timing_mode' in conditions
+    managed_stop = isinstance(conditions, dict) and bool(set(conditions) & set(MANAGED_STOP_CONDITIONS))
     if isinstance(conditions, dict) and conditions.get('source') == 'pjsip':
-        return developer_plan_conditions('pjsip', conditions.get('incoming_sip_profile'), private_proxy=private, technical_short=technical)
+        return developer_plan_conditions('pjsip', conditions.get('incoming_sip_profile'), private_proxy=private, technical_short=technical, managed_response_stop=managed_stop)
     if isinstance(conditions, dict) and conditions.get('source') == 'external-pcm' and conditions.get('managed_audio') is False:
-        return developer_plan_conditions('browser', private_proxy=private, technical_short=technical)
-    return developer_plan_conditions(private_proxy=private, technical_short=technical)
+        return developer_plan_conditions('browser', private_proxy=private, technical_short=technical, managed_response_stop=managed_stop)
+    return developer_plan_conditions(private_proxy=private, technical_short=technical, managed_response_stop=managed_stop)
 
 
 def _now():
@@ -149,6 +162,58 @@ def _utc(value):
 
 def _stamp():
     return _now().isoformat(timespec='seconds').replace('+00:00', 'Z')
+
+
+def external_price_status():
+    """The original, fixed price evidence expires independently of cost consent."""
+    try:
+        expiry = _utc(EXTERNAL_PRICE_EXPIRES_AT)
+        if expiry != _utc('2026-11-16T14:59:59Z'):
+            return 'price_unknown'
+        now = _now()
+        if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+            return 'price_unknown'
+        return 'valid' if now.astimezone(timezone.utc) < expiry else 'price_expired'
+    except (ValueError, TypeError, OverflowError, AttributeError):
+        return 'price_unknown'
+
+
+def _browser_settings_approved(args, mode):
+    """Check the captured browser-caller settings for the specified route."""
+    normal = mode == BROWSER_USER_OPERATION
+    timing = (None, None) if normal else (CONVERSATION_SECONDS, CONVERSATION_USAGE_SECONDS)
+    return (
+        getattr(args, 'budget_mode', None) == mode and
+        getattr(args, 'external_cost_confirmed', None) is True and
+        (args.model, args.voice, args.backend_model, args.max_elapsed, args.max_usage_seconds) ==
+            ('gpt-live-1', 'harema', 'gpt-6-luna', *timing) and
+        (args.media, args.incoming_caller_source, args.incoming_managed_audio, args.incoming_wait,
+         args.incoming_technology, args.incoming_local_caller, args.incoming_external_consent,
+         args.incoming_profile, args.incoming_sip_profile, args.allow_backend_charges,
+         args.incoming_browser_audio, args.incoming_conversation_timed) ==
+            ('incoming', 'external-pcm', False, 30, 'Local', True, True, None, None, True, True, not normal) and
+        OUTPUT_TOKENS == 1024 and
+        (getattr(args, 'personal_browser_grant', False) is False or
+         (getattr(args, 'personal_browser_grant', None) is True and
+          getattr(args, 'incoming_private_proxy', None) is False and
+          getattr(args, 'incoming_technical_short', None) is False and
+          getattr(args, 'incoming_managed_response_stop', None) is False and
+          getattr(args, 'incoming_fixed_test_greeting', None) is False and
+          getattr(args, 'incoming_live_capture_directory', None) is None))
+    )
+
+
+def external_settings_approved(args):
+    return _browser_settings_approved(args, EXTERNAL_SELF_CONFIRMATION)
+
+
+def browser_user_settings_approved(args):
+    return (getattr(args, 'personal_browser_grant', False) is False and
+            getattr(args, 'incoming_technical_short', False) is False and
+            getattr(args, 'incoming_managed_response_stop', False) is False and
+            getattr(args, 'incoming_live_capture_directory', None) is None and
+            getattr(args, 'incoming_fixed_test_greeting', False) is False and
+            _browser_settings_approved(args, BROWSER_USER_OPERATION))
 
 
 def _text(value, minimum=1, maximum=160):
@@ -213,6 +278,13 @@ def _developer_plan(plan):
             _number(plan['delay_seconds']) is None or not 0 < Decimal(str(plan['delay_seconds'])) <= 3600 or
             plan['price_confirmed'] is not True):
         raise ValueError('invalid plan assumptions')
+    if 'managed_stop_mode' in conditions and (
+            'successor' not in plan or not isinstance(plan.get('historical_risk'), dict) or
+            plan['historical_risk'].get('stop_observed_responses') is not None or
+            plan['calls'] != MANAGED_STOP_CONDITIONS['managed_stop_observed_responses'] or
+            plan['input_tokens'] < 30000 or plan['delay_calls'] < MANAGED_STOP_DELAY_CALLS or
+            Decimal(str(plan['delay_seconds'])) < 120):
+        raise ValueError('managed observation stop assumptions incomplete')
     if 'unconfirmed_bounds' in plan:
         bounds = plan['unconfirmed_bounds']
         if not isinstance(bounds, list) or len(bounds) > MAX_RECORDS:
@@ -300,6 +372,8 @@ def _risk_plan_identity(plan):
     # Adding a private-call budget must not make a consumed historical-risk
     # assumption reusable under a new label.
     for key in PRIVATE_RESPONSE_CONDITIONS:
+        conditions.pop(key, None)
+    for key in MANAGED_STOP_CONDITIONS:
         conditions.pop(key, None)
     # Shrinking a future run does not make the same historic exposure reusable.
     if conditions.pop('timing_mode', None) is not None:
@@ -393,11 +467,14 @@ def _successor_parent(plan, data):
                 ('input_tokens', 'private_response_input_tokens'), ('output_tokens', 'private_response_output_tokens'))) or
             _private_uncertain(journal, result['responses'])):
         raise ValueError('successor prior result unavailable')
-    # Only the source fingerprint and the independently captured observation
-    # may change. New prices must still satisfy the normal freshness checks.
-    if ({k: v for k, v in plan['conditions'].items() if k != 'runtime_sha256'} !=
-            {k: v for k, v in prior_conditions.items() if k != 'runtime_sha256'} or
-            any(plan[k] != parent[k] for k in (*PLAN_FIELDS, 'live_price_source', 'responses_price_source', 'price_conditions')) or
+    # The new stop applies only to the next attempt. The parent is kept intact
+    # and is still used, with its original assumptions, for prior exposure.
+    new_stop = ('managed_stop_mode' in plan['conditions'] and 'managed_stop_mode' not in prior_conditions)
+    ignored = {'runtime_sha256'} | (set(MANAGED_STOP_CONDITIONS) if new_stop else set())
+    same_fields = tuple(k for k in PLAN_FIELDS if not (new_stop and k in ('calls', 'plan_basis')))
+    if ({k: v for k, v in plan['conditions'].items() if k not in ignored} !=
+            {k: v for k, v in prior_conditions.items() if k not in ignored} or
+            any(plan[k] != parent[k] for k in (*same_fields, 'live_price_source', 'responses_price_source', 'price_conditions')) or
             {k: v for k, v in plan['historical_risk'].items() if k != 'observation'} !=
             {k: v for k, v in parent['historical_risk'].items() if k != 'observation'}):
         raise ValueError('successor assumptions differ from prior plan')
@@ -413,7 +490,9 @@ def _successor_parent(plan, data):
             Decimal(str(observed['amount'])) < Decimal(str(previous['amount']))):
         raise ValueError('successor observation or boundary differs')
     _, floor_input, floor_calls = _observed_floor(records[:-1], data.get('private_journals'))
-    max_input, max_calls = max(parent['input_tokens'], floor_input), max(parent['calls'], floor_calls)
+    max_input = max(parent['input_tokens'], floor_input)
+    max_calls = (parent['calls'] + parent['delay_calls'] if 'managed_stop_mode' in parent['conditions']
+                 else max(parent['calls'], floor_calls))
     private_ids = {entry['usage']['id_hash'] for entry in journal['attempts'] if entry['usage'] is not None}
     managed = [response for response in result['responses'] if response['id_hash'] not in private_ids]
     if ((result['live_seconds'] is not None and Decimal(str(result['live_seconds'])) >
@@ -459,7 +538,8 @@ def _successor_exposure(plan, data):
         prefix = view['attempts'][:-1]
         _, observed_input, observed_calls = _observed_floor(prefix, journals)
         old_effective = {**parent, 'input_tokens': max(parent['input_tokens'], observed_input),
-                         'calls': max(parent['calls'], observed_calls)}
+                         'calls': (parent['calls'] if 'managed_stop_mode' in parent['conditions']
+                                   else max(parent['calls'], observed_calls))}
         live, responses, delay_live, delay_responses = _delayed_components(old_effective)
         # A sealed journal without leases proves only this private allowance
         # was unused; it does not prove managed or Live usage was zero.
@@ -1120,11 +1200,17 @@ class BudgetLedger:
                 pass
             raise
 
-    def _locked(self, create, operation):
+    def _locked(self, create, operation, *, external=False, allow_unknown=False):
+        # A public WSL launch requires inherited history for the legacy
+        # financial route. The separately confirmed browser route records its
+        # own one-shot intent even when that history was not imported. Keep a
+        # durable distinction so its new local journal cannot later be mistaken
+        # for inherited history by the legacy route.
+        unknown_name = 'external-prior-history-unknown-v1'
         try:
-            directory = self._directory_store._directory(create=create and not self.require_prior)
+            directory = self._directory_store._directory(create=create and (not self.require_prior or external))
         except FileNotFoundError:
-            if self.require_prior:
+            if self.require_prior and not external:
                 raise PriorBudgetRequired('prior budget history is required') from None
             if not create:
                 return operation(None, _empty(), None)
@@ -1134,10 +1220,32 @@ class BudgetLedger:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX)
                 try:
+                    marker = self._file(directory, unknown_name, os.O_RDONLY)
+                except FileNotFoundError:
+                    unknown_prior = False
+                else:
+                    os.close(marker)
+                    unknown_prior = True
+                if unknown_prior and not (external or allow_unknown):
+                    raise PriorBudgetRequired('prior budget history is required')
+                try:
                     fd = self._file(directory, 'ledger.json', os.O_RDONLY)
                 except FileNotFoundError:
-                    if self.require_prior:
+                    if self.require_prior and not external:
                         raise PriorBudgetRequired('prior budget history is required') from None
+                    if self.require_prior and external:
+                        # Do not reconstruct or overwrite partial or unfamiliar
+                        # state. A fresh directory (and our own lock/marker) is
+                        # the only safe missing-history case.
+                        if set(os.listdir(directory)) - {'ledger.lock', unknown_name}:
+                            raise PriorBudgetRequired('existing budget state is incomplete') from None
+                        if create and not unknown_prior:
+                            marker = self._file(directory, unknown_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+                            try:
+                                os.fsync(marker)
+                            finally:
+                                os.close(marker)
+                            os.fsync(directory)
                     data = _empty()
                 else:
                     try:
@@ -1197,9 +1305,9 @@ class BudgetLedger:
         return self._locked(True, add)
 
     def _begin_locked(self, directory, data, active, model, backend_model, risk_identity=None, private_proxy=False,
-                      boundary_identity=None):
+                      boundary_identity=None, *, external=False):
         records = data['attempts']
-        if (self._reconciliation_dirty(directory) or active is not None or len(records) >= MAX_RECORDS or
+        if ((not external and self._reconciliation_dirty(directory)) or active is not None or len(records) >= MAX_RECORDS or
                 any(record['status'] == 'pending' for record in records)):
             raise ValueError('unresolved paid trial')
         ident = secrets.token_hex(16)
@@ -1228,11 +1336,165 @@ class BudgetLedger:
         self._mark_active(directory, ident)
         return ident
 
+    def _external_used(self, directory):
+        if directory is None:
+            return False
+        try:
+            fd = self._file(directory, 'external-self-confirmation-v1', os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+        os.close(fd)
+        return True
+
+    def _external_reason(self, directory, data, active):
+        price = external_price_status()
+        if price != 'valid':
+            return price
+        if _runtime_fingerprint() != _LOADED_FINGERPRINT:
+            return 'runtime_changed'
+        if active is not None or any(record['status'] == 'pending' for record in data['attempts']):
+            return 'pending'
+        if len(data['attempts']) >= MAX_RECORDS:
+            return 'unavailable'
+        if self._external_used(directory):
+            return 'already_used'
+        return 'external_confirmation'
+
+    def external_snapshot(self):
+        # This is a non-financial start condition, not a cost reconciliation.
+        try:
+            reason = self._locked(False, self._external_reason, external=True)
+        except (OSError, ValueError, UnicodeError, TypeError, json.JSONDecodeError, RecursionError):
+            reason = 'unavailable'
+        return {'mode': EXTERNAL_SELF_CONFIRMATION, 'allowed': reason == 'external_confirmation',
+                'reason': reason, 'monetary_cap_guaranteed': False}
+
+    def admit_external(self, args):
+        """Reserve the one explicit browser attempt under the same cross-server lock."""
+        def add(directory, data, active):
+            if self._external_reason(directory, data, active) != 'external_confirmation' or not external_settings_approved(args):
+                raise ValueError('external confirmation start unavailable')
+            # Persist consumption first. A partial write, crash or later failure
+            # must never permit a replay. This is not a financial observation.
+            fd = self._file(directory, 'external-self-confirmation-v1',
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            try:
+                payload = b'reserved-v1'
+                while payload:
+                    count = os.write(fd, payload)
+                    if count <= 0:
+                        raise OSError('external reservation write failed')
+                    payload = payload[count:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(directory)
+            ident = self._begin_locked(directory, data, active, args.model, args.backend_model,
+                                       private_proxy=getattr(args, 'incoming_private_proxy', False),
+                                       external=True)
+            return ident, EXTERNAL_RESPONSE_STOP
+        return self._locked(True, add, external=True)
+
+    def _browser_user_reason(self, directory, data, active):
+        # The old experiment's date and spent markers remain in place, but
+        # they are not authorization conditions for an explicit user start.
+        if _runtime_fingerprint() != _LOADED_FINGERPRINT:
+            return 'runtime_changed'
+        if active is not None or any(record['status'] == 'pending' for record in data['attempts']):
+            return 'pending'
+        if len(data['attempts']) >= MAX_RECORDS:
+            return 'unavailable'
+        return 'user_confirmation'
+
+    def browser_user_snapshot(self):
+        try:
+            reason = self._locked(False, self._browser_user_reason, external=True)
+        except (OSError, ValueError, UnicodeError, TypeError, json.JSONDecodeError, RecursionError):
+            reason = 'unavailable'
+        return {'mode': BROWSER_USER_OPERATION, 'allowed': reason == 'user_confirmation',
+                'reason': reason, 'monetary_cap_guaranteed': False}
+
+    def admit_browser_user(self, args):
+        def add(directory, data, active):
+            if (self._browser_user_reason(directory, data, active) != 'user_confirmation' or
+                    not browser_user_settings_approved(args)):
+                raise ValueError('browser user operation unavailable')
+            ident = self._begin_locked(directory, data, active, args.model, args.backend_model,
+                                       private_proxy=getattr(args, 'incoming_private_proxy', False),
+                                       external=True)
+            # A normal user call has no experiment response-count quota.
+            return ident, None
+        return self._locked(True, add, external=True)
+
+    def _personal_browser_reason(self, directory, data, active):
+        price = external_price_status()
+        if price != 'valid':
+            return price
+        if _runtime_fingerprint() != _LOADED_FINGERPRINT:
+            return 'runtime_changed'
+        if active is not None or any(record['status'] == 'pending' for record in data['attempts']):
+            return 'pending'
+        if len(data['attempts']) >= MAX_RECORDS:
+            return 'unavailable'
+        if directory is None:
+            return 'prior_unavailable'
+        for name, expected in (('external-self-confirmation-v1', b'reserved-v1'),
+                               ('external-synthetic-additional-v1', b'reserved-synthetic-additional-v1')):
+            try:
+                fd = self._file(directory, name, os.O_RDONLY)
+            except FileNotFoundError:
+                return 'prior_unavailable'
+            try:
+                if os.read(fd, 64) != expected:
+                    return 'prior_unavailable'
+            finally:
+                os.close(fd)
+        if len(data['attempts']) < 2 or any(record['status'] != 'finished' for record in data['attempts'][-2:]):
+            return 'prior_unavailable'
+        try:
+            fd = self._file(directory, 'external-personal-browser-20261116-v1', os.O_RDONLY)
+        except FileNotFoundError:
+            return 'external_confirmation'
+        os.close(fd)
+        return 'already_used'
+
+    def personal_browser_snapshot(self):
+        try:
+            reason = self._locked(False, self._personal_browser_reason, external=True)
+        except (OSError, ValueError, UnicodeError, TypeError, json.JSONDecodeError, RecursionError):
+            reason = 'unavailable'
+        return {'mode': EXTERNAL_SELF_CONFIRMATION, 'allowed': reason == 'external_confirmation',
+                'reason': reason, 'monetary_cap_guaranteed': False}
+
+    def admit_personal_browser(self, args):
+        # A separate marker, never a reset of either preceding consumed grant.
+        def add(directory, data, active):
+            if (self._personal_browser_reason(directory, data, active) != 'external_confirmation' or
+                    getattr(args, 'personal_browser_grant', None) is not True or
+                    not external_settings_approved(args)):
+                raise ValueError('personal browser confirmation unavailable')
+            fd = self._file(directory, 'external-personal-browser-20261116-v1',
+                            os.O_WRONLY | os.O_CREAT | os.O_EXCL)
+            try:
+                payload = b'reserved-personal-browser-v1'
+                while payload:
+                    count = os.write(fd, payload)
+                    if count <= 0:
+                        raise OSError('personal browser reservation write failed')
+                    payload = payload[count:]
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(directory)
+            ident = self._begin_locked(directory, data, active, args.model, args.backend_model, external=True)
+            return ident, EXTERNAL_RESPONSE_STOP
+        return self._locked(True, add, external=True)
+
     def admit(self, model, voice, backend_model, elapsed, usage, *, media=None, source=None,
               managed_audio=None, incoming_wait=None, incoming_technology=None, incoming_local_caller=None,
               incoming_external_consent=None, incoming_profile=None, incoming_sip_profile=None,
               allow_backend_charges=None, capture_policy=False, browser_audio=False, private_proxy=False,
-              technical_short=False):
+              technical_short=False, managed_response_stop=False):
         """Check the current ledger and reserve an intent in the same cross-server lock."""
         def add(directory, data, active):
             view = _snapshot(data['attempts'], active, data)
@@ -1252,8 +1514,14 @@ class BudgetLedger:
                 raise ValueError('invalid private Responses mode')
             if technical_short and (not browser_audio or not private_proxy):
                 raise ValueError('short technical trial settings differ from plan')
-            if browser_audio and (not plan or plan['conditions'] != developer_plan_conditions('browser', private_proxy=private_proxy, technical_short=technical_short)):
+            if type(managed_response_stop) is not bool:
+                raise ValueError('invalid managed observation stop')
+            if browser_audio and (not plan or plan['conditions'] != developer_plan_conditions('browser', private_proxy=private_proxy, technical_short=technical_short, managed_response_stop=managed_response_stop)):
                 raise ValueError('browser caller developer plan required')
+            if plan and ('managed_stop_mode' in plan['conditions']) != managed_response_stop:
+                raise ValueError('managed observation stop differs from plan')
+            if managed_response_stop and not browser_audio:
+                raise ValueError('managed observation stop requires browser plan')
             if private_proxy and (not plan or any(plan['conditions'].get(k) != v for k, v in PRIVATE_RESPONSE_CONDITIONS.items())):
                 raise ValueError('private Responses developer plan required')
             if not private_proxy and plan and set(plan['conditions']) & set(PRIVATE_RESPONSE_CONDITIONS):
@@ -1286,7 +1554,8 @@ class BudgetLedger:
                     raise ValueError('historical risk boundary already consumed')
             ident = self._begin_locked(directory, data, active, model, backend_model, risk_identity, private_proxy,
                                        boundary_identity)
-            policy = plan['historical_risk']['stop_observed_responses'] if risk_identity else None
+            policy = (dict(MANAGED_STOP_CONDITIONS) if managed_response_stop else
+                      plan['historical_risk']['stop_observed_responses'] if risk_identity else None)
             return (ident, policy) if capture_policy else ident
         return self._locked(True, add)
 
@@ -1436,7 +1705,7 @@ class BudgetLedger:
             journal['attempts'].append({'id': token, 'settled': False, 'usage': None})
             self._write(directory, data)
             return token
-        return self._locked(False, reserve)
+        return self._locked(False, reserve, allow_unknown=True)
 
     def settle_private(self, ident, token, raw):
         try:
@@ -1454,7 +1723,7 @@ class BudgetLedger:
             self._write(directory, data)
             settled = {**journal, 'attempts': [e for e in journal['attempts'] if e['settled']]}
             return not _private_unknown(settled)
-        return self._locked(False, settle)
+        return self._locked(False, settle, allow_unknown=True)
 
     def seal_private(self, ident):
         def seal(directory, data, active):
@@ -1466,7 +1735,7 @@ class BudgetLedger:
             if not journal['sealed']:
                 journal['sealed'] = True
                 self._write(directory, data)
-        return self._locked(False, seal)
+        return self._locked(False, seal, allow_unknown=True)
 
     def finish(self, ident, result):
         safe = _safe_result(result)
@@ -1489,7 +1758,7 @@ class BudgetLedger:
             # sync succeed. Even a post-rename failure remains unresolved.
             os.unlink('active', dir_fd=directory)
             os.fsync(directory)
-        self._locked(False, finish_record)
+        self._locked(False, finish_record, allow_unknown=True)
 
     def snapshot(self):
         try:
@@ -1641,7 +1910,8 @@ def _snapshot(records, active=None, data=None):
         if 'historical_risk' in plan:
             _, observed_input, observed_calls = _observed_floor(records, journals)
             effective_plan = {**plan, 'input_tokens': max(plan['input_tokens'], observed_input),
-                              'calls': max(plan['calls'], observed_calls)}
+                              'calls': (plan['calls'] if 'managed_stop_mode' in plan['conditions']
+                                        else max(plan['calls'], observed_calls))}
         live, response, delayed_live, delayed_responses = _delayed_components(effective_plan)
         live_seconds = plan.get('conditions', {}).get('usage', CONVERSATION_USAGE_SECONDS)
         view.update(next_live_estimate_usd=float(live), next_live_60s_estimate_usd=float(live) if live_seconds == 60 else None,

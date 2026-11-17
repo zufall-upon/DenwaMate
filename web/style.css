@@ -5,7 +5,7 @@
 .journey{margin-bottom:18px;border-top:4px solid var(--teal)}.journey h1{font-size:25px;margin-bottom:14px}.next-state strong{display:block;font-size:18px}.next-state p{margin:5px 0 12px}.journey .buttons{align-items:center}.text-link,a{color:var(--teal);text-underline-offset:3px}.goal-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px;margin-top:15px}.goal-grid a{display:block;padding:12px;border:1px solid var(--line);border-radius:9px;text-decoration:none;background:#f6faf8;min-width:0}.goal-grid a:hover,.goal-grid a:focus-visible{border-color:var(--teal);background:#e6f3ee}.goal-grid strong,.goal-grid span{display:block}.goal-grid span{font-size:11px;color:var(--muted);margin-top:3px}.columns{grid-template-columns:minmax(0,1fr)}.conversation-and-intake{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(0,1fr);gap:16px;align-items:start}.conversation-and-intake .conversation{margin-top:0}.conversation[hidden]+.reception-panel{grid-column:1/-1}.reception-panel{min-width:0;background:#fbfdfb}.call-actions{align-items:start;margin:0 0 14px}.call-actions>div{flex:1 1 150px;min-width:0}.call-actions button{min-height:44px}.call-actions small{display:block;font-size:11px;color:var(--muted);margin-top:5px;line-height:1.5}.media-details{margin-top:18px}.media-details summary,.setup-panel summary{min-height:30px}.setup-panel summary{overflow-wrap:anywhere}.setup-panel summary .small{display:inline-block}.setup-panel a{display:inline-block;padding:6px 0}.setup-panel #reception-start-reason{margin-top:12px}#technical-info .local-note{margin:14px 0}#technical-info .status-grid{margin-top:16px}#technical-info .timeline-panel{padding:0;border:0}button:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid #78b9a5;outline-offset:3px}body[data-call-active="true"] #goal-nav,body[data-call-active="true"] .journey h1,body[data-call-active="true"] .journey>.eyebrow,body[data-call-active="true"] #phone-setup,body[data-call-active="true"] #reception-setup,body[data-call-active="true"] #api-panel:not([open]){display:none}body[data-call-active="true"] .journey{padding-top:15px;padding-bottom:12px}body[data-call-active="true"] #try-reason{margin-bottom:0}
 @media(max-width:700px){.conversation-and-intake{grid-template-columns:minmax(0,1fr)}.goal-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.journey h1{font-size:22px}.journey .buttons{gap:10px}.goal-grid a{padding:10px}.goal-grid strong{font-size:13px}.next-state strong{font-size:17px}.call-actions>div{flex-basis:120px}}
 .setup-panel input[type=password]{display:block;width:100%;font:inherit;color:var(--ink);padding:9px;border:1px solid var(--line);border-radius:7px;background:#fff}.api-technical{margin:12px 0;border:1px solid var(--line);border-radius:8px;padding:12px}.api-technical summary{cursor:pointer}.api-technical[open]>label:first-of-type{margin-top:12px}
-.budget-history label,#budget-records label{margin:12px 0}.budget-history input,#budget-records input{display:block;width:100%;font:inherit;color:var(--ink);padding:9px;border:1px solid var(--line);border-radius:7px;margin:4px 0 8px}.api-technical p{overflow-wrap:anywhere}
+.api-technical p{overflow-wrap:anywhere}
 /* Keep the existing cancellation route reachable during an active call. */
 body[data-call-active="true"] #api-panel:not([open]){display:block}
 .conversation-details{font-size:11px;color:var(--muted);margin-top:8px}.conversation-details summary{cursor:pointer}
@@ -13,3 +13,60 @@ body[data-call-active="true"] #api-panel:not([open]){display:block}
 @media(max-width:700px){.call-actions{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}.call-actions button{width:100%;padding:8px 5px;font-size:12px}.conversation-list{max-height:240px}}
 .private-proxy{margin:16px 0 20px;padding:16px;border:1px solid #aacfc5;border-radius:10px;background:#f0f8f5}.private-proxy[hidden]{display:none}.private-proxy h3{margin:0;font-size:16px}.private-proxy label{display:block;font-weight:650;margin-bottom:5px}.private-proxy textarea{display:block;width:100%;resize:vertical;min-height:76px;padding:10px;border:1px solid #a7bdb8;border-radius:8px;background:white;color:var(--ink);font:inherit}.private-proxy .buttons{margin:10px 0}.private-proxy p.small{margin:8px 0}
  .history-transcript, .history-confirmation { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32rem; overflow: auto; }
+/* The beginner journey projects the real setup and call state; other features
+   remain available under their own disclosure. */
+.beginner-actions { margin: 14px 0; }
+.beginner-confirm, .beginner-result { margin-top: 22px; padding: 18px; border: 1px solid var(--line); border-radius: 10px; background: #f6faf8; }
+.beginner-confirm[hidden], .beginner-result[hidden], .beginner-actions [hidden], #beginner-reset[hidden] { display: none; }
+.beginner-confirm h2, .beginner-result h2 { margin-top: 0; }
+.beginner-confirm .setup-check { display: block; margin: 14px 0; color: var(--ink); }
+.beginner-confirm .setup-check input { margin-right: 8px; }
+.beginner-result .fields { margin: 14px 0; }
+#beginner-expiry { margin: 16px 0; }
+#other-features > summary { margin-bottom: 14px; }
+#mode-tag { white-space: normal; text-align: right; overflow-wrap: anywhere; }
+body[data-call-active="true"] .journey h1, body[data-call-active="true"] .journey > .eyebrow { display: block; }
+@media(max-width:520px) { .beginner-confirm, .beginner-result { padding: 14px; } .beginner-actions button { max-width: 100%; } }
+
+/* Three work areas share the same live controls and never recreate a call. */
+.workspace-nav { display:flex; gap:6px; padding:0 max(24px,calc((100vw - 1200px)/2)); background:#fff; border-bottom:1px solid var(--line); }
+.workspace-nav button { border:0; border-radius:0; padding:12px 20px; background:transparent; color:var(--muted); font-weight:700; border-bottom:3px solid transparent; }
+.workspace-nav button[aria-current="page"] { color:var(--teal); border-bottom-color:var(--teal); }
+.activity-banner { position:sticky; top:0; z-index:5; display:flex; justify-content:space-between; align-items:center; gap:12px; padding:10px max(24px,calc((100vw - 1200px)/2)); background:#e8f5ef; border-bottom:1px solid #b5d8ca; }
+.activity-banner[hidden], .activity-banner [hidden], #beginner-problem[hidden] { display:none; }
+.activity-banner strong,.activity-banner span { display:block; }
+.activity-banner span { font-size:12px; color:var(--muted); }
+.activity-banner .buttons { margin:0; }
+.workspace-content > summary { display:none; }
+body[data-view="reception"] .workspace-content > :not(summary):not(.columns):not(#mode-notice) { display:none; }
+body[data-view="reception"][data-work-active="false"][data-call-details="false"] .workspace-content { display:none; }
+body[data-view="reception"][data-call-view="false"] .workspace-content > .columns,
+body[data-view="reception"][data-call-view="false"] .workspace-content > #mode-notice { display:none; }
+body[data-view="history"] #journey, body[data-view="settings"] #journey { display:none; }
+body[data-view="history"] .workspace-content > :not(summary):not(#history-intro):not(#reception-history) { display:none; }
+body[data-view="settings"] .workspace-content > .columns,
+body[data-view="settings"] .workspace-content > #history-intro,
+body[data-view="settings"] .workspace-content > #reception-history { display:none; }
+body[data-view="settings"] #goal-nav { margin-bottom:18px; }
+body[data-view="settings"][data-call-active="true"] #goal-nav { display:grid; }
+body[data-view="settings"][data-call-active="true"] #phone-setup,
+body[data-view="settings"][data-call-active="true"] #reception-setup { display:block; }
+body[data-work-active="true"] #beginner-intro,
+body[data-work-active="true"] #beginner-start-explanation,
+body[data-work-active="true"] #start,
+body[data-work-active="true"] #try-reason { display:none; }
+body[data-review-result="true"] #beginner-intro,
+body[data-review-result="true"] #beginner-start-explanation,
+body[data-review-result="true"] #start,
+body[data-review-result="true"] #try-reason { display:none; }
+#history-list { padding-left:1.5em; }
+#history-list li { margin:12px 0; padding:12px; border:1px solid var(--line); border-radius:10px; background:#fff; overflow-wrap:anywhere; }
+#history-list details > summary { cursor:pointer; color:var(--teal); }
+#beginner-problem p { color:inherit; margin-bottom:10px; }
+@media(max-width:700px) {
+  .workspace-nav { padding:0 8px; }
+  .workspace-nav button { flex:1; padding:10px 4px; }
+  .activity-banner { padding:8px 12px; align-items:flex-start; }
+  .activity-banner .buttons { flex-shrink:0; }
+  .activity-banner button { padding:8px; }
+}

@@ -132,6 +132,28 @@ def projection_and_thread_failure_checks(test):
     from unittest.mock import Mock, patch
     import api_setup
 
+    # A prepared setup on another socket must not strand an already-running
+    # mock, and must not make any other mock operation available.
+    active_mock = Mock()
+    active_mock.call, active_mock.state = object(), "mock-ai"
+    prepared = api_setup.TrialSetup(active_mock)
+    prepared.prepare("other-owner", settings())
+    switch = api_setup.ConsoleSwitch(prepared)
+    switch.action({"action": "stop"}, browser=True, trusted_browser=True)
+    active_mock.action.assert_called_once_with({"action": "stop"}, browser=True)
+    test.assertEqual((prepared.phase, prepared.owner, prepared.mock_actions), ("prepared", "other-owner", 0))
+    with test.assertRaises(ValueError):
+        switch.action({"action": "hangup"}, browser=True, trusted_browser=True)
+    active_mock.call = None
+    with test.assertRaises(ValueError):
+        switch.action({"action": "stop"}, browser=True, trusted_browser=True)
+    active_mock.call = object()
+    prepared.phase = "starting"
+    with test.assertRaises(ValueError):
+        switch.action({"action": "stop"}, browser=True, trusted_browser=True)
+    prepared.phase = "prepared"
+    prepared.cancel("other-owner")
+
     mock = Mock()
     mock.action_lock = threading.Lock()
     mock.call, mock.state = None, "idle"
@@ -524,9 +546,9 @@ if __name__ == "__main__":
     class ApiSetupRegressionTests(unittest.TestCase):
         def setUp(self):
             # Separate from the real application-private store and old servers.
-            runs = app.lab.PRIVATE / 'runs'
-            runs.mkdir(parents=True, exist_ok=True)
-            self.root = Path(tempfile.mkdtemp(prefix="plan-bootstrap-api-setup-", dir=runs))
+            fixture_parent = app.lab.PRIVATE / 'ui-regression-fixtures'
+            fixture_parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            self.root = Path(tempfile.mkdtemp(prefix="plan-bootstrap-api-setup-", dir=fixture_parent))
             self.retain_root = False
             self.addCleanup(self.cleanup_root)
             self.store = PrivateKeyStore(self.root / "app-private")
@@ -740,7 +762,11 @@ if __name__ == "__main__":
             return risk
 
         def test_short_private_browser_plan_is_captured_and_admitted_once(self):
-            """Public setup, source-bound budget and runner share the short mode."""
+            """The short-mode settings survive a separate nonbilling injected run.
+
+            Public financial plan registration remains rejected; private ledger
+            projection is exercised below without impersonating the public API.
+            """
             from datetime import timedelta
             ledger = api_budget.BudgetLedger(self.root / 'short-browser-budget')
             port = app.lab.reserve_port(socket.SOCK_STREAM)
@@ -760,13 +786,14 @@ if __name__ == "__main__":
             def runner(args, **kwargs):
                 seen.append((args.incoming_technical_short, args.incoming_conversation_timed,
                              args.max_elapsed, args.max_usage_seconds, args.incoming_started_at,
-                             kwargs['private_budget'] is not None))
+                             kwargs.get('private_budget') is not None))
                 return {'reason': 'incoming-timeout', 'finalization': 'not-started', 'connection_attempts': 0,
                         'usage_seconds': None, 'backend_usage': []}
             with patch('api_setup.live_trial.run', side_effect=runner), \
                     app.run_server(self.mock_console(), port, setup_key_store=self.store,
                                    setup_history_store=ReceptionHistory(self.root / 'short-history')) as server:
                 server.setup.budget_ledger = ledger
+                server.setup.connector = lambda **_options: None
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:
                     with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
@@ -775,8 +802,8 @@ if __name__ == "__main__":
                             body = {'action': action, 'token': token}
                             if value is not None: body['settings'] = value
                             ws.send(json.dumps(body)); return json.loads(ws.recv(timeout=3))
-                        self.assertTrue(request('register-budget-plan', short)['ok'])
-                        self.assertTrue(request('reconcile-budget', observation)['budget']['allowed'])
+                        self.assertFalse(request('register-budget-plan', short)['ok'])
+                        self.assertFalse(request('reconcile-budget', observation)['ok'])
                         config = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
                             elapsed=120, usage=120, source='external-pcm', external_audio_consent=True,
                             managed_audio=False, browser_audio=True, private_proxy=True, technical_short=True)
@@ -786,24 +813,22 @@ if __name__ == "__main__":
                             self.assertEqual(ledger.snapshot()['pending_attempts'], 0)
                         wrong = {**config, 'technical_short': False, 'elapsed': 300, 'usage': 420}
                         self.assertTrue(request('prepare', wrong)['ok'])
-                        self.assertEqual(request('status')['budget']['reason'], 'settings_mismatch')
                         self.assertFalse(request('start')['ok'])
                         self.assertEqual(ledger.snapshot()['pending_attempts'], 0)
                         self.assertTrue(request('cancel')['ok'])
                         prepared = request('prepare', config)
-                        self.assertTrue(prepared['ok']); self.assertTrue(prepared['budget']['allowed'])
+                        self.assertTrue(prepared['ok']); self.assertTrue(prepared['test_backend'])
                         config.update(elapsed=300, usage=420, technical_short=False)
-                        self.assertTrue(request('start')['ok'])
+                        self.assertTrue(request('start-test')['ok'])
                         server.setup.thread.join(3)
                         self.assertFalse(server.setup.thread.is_alive())
                         self.assertEqual(seen[0][:4], (True, False, 120, 120))
                         self.assertIsInstance(seen[0][4], float)
-                        self.assertTrue(seen[0][5])
+                        self.assertFalse(seen[0][5])
                         result = request('status')
-                        self.assertTrue(result['result']['budget_recorded'])
                         self.assertEqual(result['result']['connection_attempts'], 0)
-                        self.assertFalse(request('start')['ok'])
-                        self.assertFalse(result['budget']['monetary_cap_guaranteed'])
+                        self.assertFalse(request('start-test')['ok'])
+                        self.assertEqual(ledger.snapshot()['pending_attempts'], 0)
                 finally:
                     server.shutdown(); thread.join(3)
                     self.assertFalse(thread.is_alive())
@@ -980,6 +1005,132 @@ if __name__ == "__main__":
             self.assertTrue(setup.result['response_stop_requested'])
             budget.seal.assert_called_once()
 
+            # The new, separately captured policy counts managed created IDs,
+            # not private leases or duplicate primary/sideband deliveries.
+            import queue
+            import voice_ai
+            from check_voice_contract import MemoryTransport
+            from private_audio import ReflectedRelay
+            setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store)
+            setup.phase, setup.stop_event = 'starting', threading.Event()
+            budget = Mock(); budget.count.return_value = 4
+            console = SimpleNamespace(cancel=threading.Event())
+            class Sideband:
+                def __init__(self): self.events, self.closed = queue.Queue(), threading.Event()
+                def recv(self, timeout):
+                    try: return json.dumps(self.events.get(timeout=timeout))
+                    except queue.Empty: raise TimeoutError() from None
+                def close(self): self.closed.set()
+            def managed_runner(_args, **kwargs):
+                stop = kwargs['managed_stop']
+                transport = MemoryTransport([{'type': 'session.started', 'session': {'id': 'fixture-session'}}])
+                adapter = voice_ai.OpenAILiveAdapter(transport)
+                adapter.managed_response_stop = stop
+                adapter.start(backend_model='gpt-6-luna', private_proxy_enabled=True); adapter.receive()
+                adapter.managed_response_stop = None  # Later changes cannot replace the captured policy.
+                side = Sideband(); errors = []
+                relay = ReflectedRelay(side, lambda _: None, lambda: errors.append(True), adapter.observe_managed_response)
+                def receive(event): transport.events.append(event); return adapter.receive()
+                def created(n):
+                    return {'type': 'response.event', 'delegation_id': f'd-{n}',
+                            'event': {'type': 'response.created', 'response': {'id': f'r-{n}'}}}
+                try:
+                    for n in range(9):
+                        receive({'type': 'session.delegation.created', 'delegation': {'id': f'd-{n}', 'target': 'responses'}})
+                        receive(created(n)); receive(created(n))
+                        self.assertFalse(adapter.delegations[f'd-{n}']['quarantined'])
+                    kwargs['observer']('poll', console)
+                    self.assertFalse(kwargs['stop_event'].is_set())
+                    budget.count.assert_not_called()
+                    # A second socket replay is not an additional response.
+                    side.events.put(created(0)); side.events.put(created(9))
+                    self.assertTrue(stop.stop_event.wait(3))
+                    self.assertEqual(len(stop.ids), 10)
+                    self.assertTrue(stop.requested); self.assertFalse(stop.failed)
+                    self.assertTrue(adapter._audio_gated)
+                    kwargs['observer']('poll', console)
+                    self.assertTrue(console.cancel.is_set())
+                    reserve, settle = Mock(), Mock()
+                    client = voice_ai.PrivateResponsesTransport('fixture-key', reserve=reserve, settle=settle, managed_stop=stop)
+                    with patch.object(voice_ai.http.client, 'HTTPSConnection') as https:
+                        with self.assertRaises(ValueError):
+                            client(voice_ai.private_proxy_request('gpt-6-luna', 1, 'fixture', []))
+                        https.assert_not_called(); reserve.assert_not_called()
+                    # A later primary replay must not add a count; a late
+                    # completion is still drained from this same session.
+                    receive({'type': 'session.delegation.created', 'delegation': {'id': 'd-9', 'target': 'responses'}})
+                    receive(created(9)); receive(created(9))
+                    adapter.delegations['d-9']['calls'] = 1
+                    transport.events.extend([{'type': 'response.event', 'delegation_id': 'd-9',
+                        'event': {'type': 'response.completed', 'response': {'id': 'r-9', 'usage': {'input_tokens': 13}}}},
+                        {'type': 'session.closed', 'usage': {'seconds': 4}}])
+                    self.assertTrue(adapter.close(timeout=1))
+                    self.assertEqual(adapter.usage_seconds, 4)
+                    self.assertEqual(adapter.backend_usage[-1]['usage']['input_tokens'], 13)
+                    self.assertFalse(any(x['type'] == 'response.create' for x in transport.sent))
+                    self.assertEqual(sum(x['type'] == 'session.close' for x in transport.sent), 1)
+                    self.assertEqual(len(stop.ids), 10)
+                    self.assertEqual(errors, [])
+                    return {'reason': 'interrupted', 'finalization': 'closed', 'connection_attempts': 1}
+                finally:
+                    relay.close()
+            with patch('api_setup.live_trial.run', side_effect=managed_runner):
+                setup._run(SimpleNamespace(), SimpleNamespace(clear=Mock()), None,
+                           response_stop_limit=dict(api_budget.MANAGED_STOP_CONDITIONS), private_budget=budget)
+            self.assertTrue(setup.result['response_stop_requested'])
+            self.assertFalse(setup.result['response_stop_observation_failed'])
+
+            # An unidentified created response fails closed; it is not zero.
+            stop = voice_ai.ManagedResponseStop(10, threading.Event())
+            stop.observe({'event': {'type': 'response.created', 'response': {}}})
+            self.assertTrue(stop.failed); self.assertTrue(stop.stop_event.is_set())
+            stop = voice_ai.ManagedResponseStop(10, threading.Event())
+            transport = MemoryTransport([{'type': 'session.started', 'session': {'id': 'fixture-session'}}])
+            adapter = voice_ai.OpenAILiveAdapter(transport); adapter.managed_response_stop = stop
+            adapter.start(backend_model='gpt-6-luna', private_proxy_enabled=True); adapter.receive()
+            for delegation in ('first', 'conflict'):
+                transport.events.extend([{'type': 'session.delegation.created',
+                    'delegation': {'id': delegation, 'target': 'responses'}},
+                    {'type': 'response.event', 'delegation_id': delegation,
+                     'event': {'type': 'response.created', 'response': {'id': 'same-id'}}}])
+                adapter.receive(); adapter.receive()
+            self.assertTrue(stop.failed); self.assertTrue(stop.stop_event.is_set())
+            self.assertIn({}, adapter.backend_usage)
+            transport.close()
+
+            # A private request that already began remains in flight. A
+            # competing tenth observation cannot let another request start.
+            stop = voice_ai.ManagedResponseStop(10, threading.Event())
+            for n in range(9):
+                stop.observe({'event': {'type': 'response.created', 'response': {'id': str(n)}}})
+            entered, release, observed = threading.Event(), threading.Event(), threading.Event()
+            class HeldHTTPS:
+                def __init__(self, *_args, **_kwargs): pass
+                def request(self, *_args, **_kwargs):
+                    entered.set()
+                    if not release.wait(3): raise TimeoutError()
+                def getresponse(self): raise TimeoutError()
+                def close(self): pass
+            reserve, settle = Mock(return_value='lease'), Mock()
+            client = voice_ai.PrivateResponsesTransport('fixture-key', reserve=reserve, settle=settle, managed_stop=stop)
+            request = voice_ai.private_proxy_request('gpt-6-luna', 1, 'fixture', [])
+            def issue():
+                try: client(request)
+                except RuntimeError: pass
+            def tenth():
+                stop.observe({'event': {'type': 'response.created', 'response': {'id': '10'}}})
+                observed.set()
+            with patch.object(voice_ai.http.client, 'HTTPSConnection', HeldHTTPS):
+                sender = threading.Thread(target=issue); sender.start()
+                self.assertTrue(entered.wait(3))
+                watcher = threading.Thread(target=tenth); watcher.start()
+                self.assertFalse(observed.wait(.05))
+                release.set(); sender.join(3); watcher.join(3)
+                self.assertFalse(sender.is_alive() or watcher.is_alive())
+                self.assertTrue(observed.is_set()); self.assertTrue(stop.requested)
+                with self.assertRaises(ValueError): client(request)
+            reserve.assert_called_once(); settle.assert_called_once_with('lease', None)
+
         def test_short_synthetic_runner_follows_one_call_and_collects_or_stops(self):
             """Exercise the new public-wire driver with a nonbilling loopback peer."""
             import struct
@@ -997,9 +1148,9 @@ if __name__ == "__main__":
                              'owner': 'pending' if scenario == 'pending-buffered' else 'ai',
                              'pending_after_attach': 0, 'ai_transition_frame': None}
                     identity = {'call_record_id': 'fixture-call', 'connection_generation': 7}
-                    budget = {'limit_usd': 35, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
+                    budget = {'limit_usd': 30, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
                               'plan_registration': {'status': 'registered'},
-                              'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)}
+                              'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True, managed_response_stop=True)}
 
                     def view():
                         result = ({'reason': 'test-stop', 'finalization': 'closed', 'channel_end_confirmed': True,
@@ -1099,6 +1250,7 @@ if __name__ == "__main__":
                     self.assertEqual(state['config']['usage'], 120)
                     self.assertTrue(state['config']['private_proxy'])
                     self.assertTrue(state['config']['technical_short'])
+                    self.assertTrue(state['config']['managed_response_stop'])
                     self.assertEqual(receipt['natural_call'], 'not-observed')
                     self.assertEqual(receipt['human_listening'], 'not-observed')
                     self.assertEqual(receipt['final_phase'], 'finished')
@@ -1140,9 +1292,9 @@ if __name__ == "__main__":
             import private_browser_short_trial as probe
             from unittest.mock import Mock
             good = {'phase': 'idle', 'key_state': 'saved', 'test_backend': False,
-                    'budget': {'limit_usd': 35, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
+                    'budget': {'limit_usd': 30, 'allowed': True, 'reason': 'within_plan', 'pending_attempts': 0,
                                'plan_registration': {'status': 'registered'},
-                               'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)}}
+                               'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True, managed_response_stop=True)}}
             probe.check_ready(good)
             for field, value in (('limit_usd', 30), ('pending_attempts', 1), ('allowed', False)):
                 changed = copy.deepcopy(good); changed['budget'][field] = value
@@ -1220,6 +1372,7 @@ if __name__ == "__main__":
             """Real setup, runner and Rust call boundary; only network peers are synthetic."""
             from datetime import datetime, timedelta, timezone
             import struct
+            import queue
             import private_browser_short_trial as probe
             import voice_ai
             import live_trial
@@ -1229,6 +1382,7 @@ if __name__ == "__main__":
             origin = f'http://127.0.0.1:{port}'
             began_a, release_a, began_c, release_c = (threading.Event() for _ in range(4))
             lock, calls, live_commands, sideband_calls = threading.Lock(), [], [], []
+            adapters, sidebands = [], []
             private_text = 'fixture非公開-秘密の事情を相手に伝えない'
             exception_text = 'fixture-exception-secret'
             log = io.StringIO()
@@ -1272,10 +1426,10 @@ if __name__ == "__main__":
 
             self_test = self
             class SilentSideband:
-                def __init__(self): self.closed = threading.Event()
+                def __init__(self): self.closed, self.events = threading.Event(), queue.Queue()
                 def recv(self, timeout):
-                    self.closed.wait(timeout)
-                    raise TimeoutError('synthetic sideband poll')
+                    try: return json.dumps(self.events.get(timeout=timeout))
+                    except queue.Empty: raise TimeoutError('synthetic sideband poll') from None
                 def close(self): self.closed.set()
             def fake_live(**options):
                 self.assertEqual(options['api_key'], 'synthetic-key')
@@ -1293,12 +1447,14 @@ if __name__ == "__main__":
                     return send(message)
                 transport.send = capture
                 adapter = app.OpenAILiveAdapter(transport)
+                adapters.append(adapter)
                 def attach(session_id):
                     sideband_calls.append(session_id)
                     self.assertEqual(len(transport.inputs), 0)
                     threading.Event().wait(1.25)  # Under the actual 1.5s attach bound.
                     self.assertEqual(len(transport.inputs), 0)
-                    return SilentSideband()
+                    side = SilentSideband(); sidebands.append(side)
+                    return side
                 adapter.private_reflection_connect = attach
                 return adapter
 
@@ -1308,7 +1464,8 @@ if __name__ == "__main__":
             planned = self.developer_plan_fixture(conditions=api_budget.developer_plan_conditions('browser', private_proxy=True))
             config = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna', elapsed=300, usage=420,
                               source='external-pcm', external_audio_consent=True, browser_audio=True, private_proxy=True)
-            with patch.object(voice_ai.http.client, 'HTTPSConnection', FakeHTTPS), \
+            with patch('api_budget._now', return_value=datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc)), \
+                 patch.object(voice_ai.http.client, 'HTTPSConnection', FakeHTTPS), \
                  patch.object(live_trial.OpenAILiveAdapter, 'connect_authorized', side_effect=fake_live), \
                  app.run_server(self.mock_console(), port, setup_key_store=self.store,
                                 setup_history_store=ReceptionHistory(self.root / 'public-history')) as server:
@@ -1326,12 +1483,12 @@ if __name__ == "__main__":
                         html = response.read().decode('utf-8')
                     finally:
                         page.close()
-                    self.assertIn('追加費用と観測用接続を含む計画と本人の明示許可が必要', html)
+                    self.assertIn('追加費用と観測用接続を含む本人の外部確認と明示許可が必要', html)
                     self.assertIn('実APIでは指示がクラウドへ届きます', html)
                     self.assertIn('取消後の復帰、AIが私的事情を話さないことや', html)
                     self.assertIn('実APIでは未検証', html)
                     self.assertIn('観測用接続を1本追加', html)
-                    self.assertIn('累積35米ドル', html)
+                    self.assertIn('累積30 USD以内', html)
                     self.assertNotIn('実APIでは利用停止中です', html)
                     with connect(origin.replace('http:', 'ws:') + '/setup', origin=origin, proxy=None) as setup:
                         token = json.loads(setup.recv(timeout=3))['token']
@@ -1342,18 +1499,21 @@ if __name__ == "__main__":
                             reply = json.loads(setup.recv(timeout=5))
                             self.assertNotIn('synthetic-key', json.dumps(reply, ensure_ascii=False))
                             return reply
-                        self.assertTrue(request('register-budget-plan', old)['ok'])
-                        self.assertTrue(request('reconcile-budget', aggregate)['ok'])
+                        self.assertFalse(request('register-budget-plan', old)['ok'])
+                        self.assertFalse(request('reconcile-budget', aggregate)['ok'])
                         self.assertTrue(request('prepare', dict(config))['ok'])
                         self.assertFalse(request('start')['ok'])
                         self.assertEqual(len(calls), 0)
                         self.assertTrue(request('cancel')['ok'])
-                        self.assertTrue(request('register-budget-plan', planned)['ok'])
-                        self.assertTrue(request('reconcile-budget', aggregate)['ok'])
+                        self.assertFalse(request('register-budget-plan', planned)['ok'])
+                        self.assertFalse(request('reconcile-budget', aggregate)['ok'])
+                        config.update(budget_mode='external-self-confirmation', external_cost_confirmed=True)
                         prepared = request('prepare', dict(config))
                         self.assertTrue(prepared['ok']); self.assertTrue(prepared['private_proxy_selected'])
                         config['private_proxy'] = False  # Later form edits do not relabel this prepared call.
-                        self.assertTrue(request('start')['ok'])
+                        setup.send(json.dumps({'action': 'start', 'token': token,
+                                               'nonce': prepared['preparation_nonce']}))
+                        self.assertTrue(json.loads(setup.recv(timeout=5))['ok'])
                         app.lab.wait_for(lambda: server.setup.current is not None and server.setup.current.local_caller is not None,
                                          15, 'synthetic caller unavailable')
                         console = server.setup.current
@@ -1420,6 +1580,64 @@ if __name__ == "__main__":
                                 app.lab.wait_for(lambda: console.proxy_slots._value == 4, 8, 'late stop receipt not retired')
                                 self.assertTrue(ledger.snapshot()['attempt_observations'][-1]['private_responses_unconfirmed'])
                             pcm_stop.set(); pcm_thread.join(3)
+                        # A second, injected-only test exercises the actual
+                        # short runner's captured stop and same-session drain.
+                        self.assertTrue(request('reset')['ok'])
+                        server.setup.connector = fake_live
+                        config = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                            elapsed=120, usage=120, source='external-pcm', external_audio_consent=True,
+                            browser_audio=True, private_proxy=True, technical_short=True, managed_response_stop=True)
+                        self.assertTrue(request('prepare', dict(config))['ok'])
+                        config['managed_response_stop'] = False  # The prepared run keeps its own selection.
+                        command_start = len(live_commands)
+                        self.assertTrue(request('start-test')['ok'])
+                        app.lab.wait_for(lambda: server.setup.current is not None and server.setup.current.local_caller is not None,
+                                         15, 'synthetic short caller unavailable')
+                        console = server.setup.current
+                        binding = {'call_record_id': console.call_record_id, 'connection_generation': console.generation}
+                        with connect(origin.replace('http:', 'ws:') + '/external-caller', origin=origin, proxy=None) as pcm:
+                            pcm.send(json.dumps({'type': 'external-pcm', 'clock': 'browser-v1', **binding}))
+                            self.assertEqual(json.loads(pcm.recv(timeout=3))['frame_samples'], 160)
+                            pcm.send(json.dumps({'type': 'duplex-ready'}))
+                            pcm.send(struct.pack('!d', time.monotonic()) + bytes(320))
+                            pcm_stop = threading.Event()
+                            def feed_short():
+                                while not pcm_stop.wait(.05):
+                                    try: pcm.send(struct.pack('!d', time.monotonic()) + bytes(320))
+                                    except Exception: break
+                            pcm_thread = threading.Thread(target=feed_short, daemon=True); pcm_thread.start()
+                            try:
+                                app.lab.wait_for(lambda: console.call is not None and console.state == 'mock-ai' and
+                                    len(sidebands) == 2 and adapters[-1].state == 'active', 20, 'short managed runner unavailable')
+                                adapter = adapters[-1]
+                                guard = adapter._managed_response_stop
+                                self.assertIsNotNone(guard)
+                                def created(n):
+                                    return {'type': 'response.event', 'delegation_id': f'short-{n}',
+                                            'event': {'type': 'response.created', 'response': {'id': f'short-r-{n}'}}}
+                                for n in range(9):
+                                    adapter.transport.emit({'type': 'session.delegation.created',
+                                        'delegation': {'id': f'short-{n}', 'target': 'responses'}})
+                                    adapter.transport.emit(created(n))
+                                app.lab.wait_for(lambda: len(guard.ids) == 9, 5, 'nine managed responses not observed')
+                                sidebands[-1].events.put(created(0))
+                                sidebands[-1].events.put(created(9))
+                                self.assertTrue(guard.stop_event.wait(5))
+                                app.lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'finished', 25, 'managed stop did not finish')
+                                result = server.setup.snapshot()['result']
+                                self.assertTrue(result['response_stop_requested'])
+                                self.assertFalse(result['response_stop_observation_failed'])
+                                self.assertEqual((result['finalization'], result['connection_attempts']), ('closed', 1))
+                                self.assertTrue(result['channel_end_confirmed'])
+                                self.assertTrue(result['owned_pbx_stopped'])
+                                self.assertFalse(result['elapsed_limit_exceeded'])
+                                self.assertEqual(result['usage_seconds'], 2)
+                                commands = live_commands[command_start:]
+                                self.assertEqual(sum(item['type'] == 'session.start' for item in commands), 1)
+                                self.assertEqual(sum(item['type'] == 'session.close' for item in commands), 1)
+                                self.assertEqual(adapter.session_id, 'loopback-mock')
+                            finally:
+                                pcm_stop.set(); pcm_thread.join(3)
                     logger.debug('fixture capture enabled')
                     self.assertIn('fixture capture enabled', log.getvalue())
                     for secret in (private_text, 'synthetic-key', exception_text):
@@ -1557,32 +1775,29 @@ if __name__ == "__main__":
             self.assertEqual(api_budget._risk_plan_identity(plan), api_budget._risk_plan_identity(other))
             setup.register_budget_plan(other)
             setup.reconcile_budget(observation)
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'settings_mismatch')
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with patch('api_setup.live_trial.run') as denied:
                 with self.assertRaises(ValueError): setup.start('owner')
                 denied.assert_not_called()
             setup.register_budget_plan(plan)
             setup.reconcile_budget(observation)
-            self.assertTrue(setup.snapshot()['budget']['allowed'])
+            self.assertFalse(setup.snapshot()['budget']['allowed'])
             seen = []
             def runner(captured_args, **_kwargs):
                 seen.append((captured_args.incoming_technology, captured_args.incoming_sip_profile.registrar_host,
                              captured_args.incoming_conversation_timed))
                 return {'reason': 'incoming-timeout', 'finalization': 'not-started', 'connection_attempts': 0,
                         'usage_seconds': None, 'backend_usage': []}
-            with patch('api_setup.live_trial.run', side_effect=runner):
-                setup.start('owner')
-                setup.thread.join(3)
-            self.assertFalse(setup.thread.is_alive())
-            self.assertEqual(seen, [('PJSIP', '127.0.0.1', True)])
+            with patch('api_setup.live_trial.run', side_effect=runner) as denied:
+                with self.assertRaises(ValueError): setup.start('owner')
+                denied.assert_not_called()
+            self.assertEqual(seen, [])
+            setup.cancel('owner')
             self.assertIsNone(args.incoming_sip_profile)
-            self.assertFalse(ledger.snapshot()['allowed'])
             self.assertEqual(ledger.snapshot()['record_references'][0]['finalization'], 'unconfirmed')
             self.assertNotIn('fixture-sip-secret', json.dumps(setup.snapshot()))
-            setup.reset()
             reused_for_dots = {**plan, 'conditions': api_budget.developer_plan_conditions()}
-            with self.assertRaises(ValueError):
-                setup.register_budget_plan(reused_for_dots)
+            setup.register_budget_plan(reused_for_dots)
             self.assertFalse(ledger.snapshot()['allowed'])
 
         def test_browser_caller_requires_matching_nonmanaged_budget_plan(self):
@@ -1592,7 +1807,7 @@ if __name__ == "__main__":
             self.assertTrue(ledger.snapshot()['allowed'])  # Legacy arithmetic alone must not admit the new route.
             setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
                 elapsed=300, usage=420, source='external-pcm', external_audio_consent=True, managed_audio=False, browser_audio=True))
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'settings_mismatch')
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with self.assertRaises(ValueError): setup.start('owner')
             setup.cancel('owner')
             at = api_budget._stamp()
@@ -1604,7 +1819,7 @@ if __name__ == "__main__":
             setup.reconcile_budget(observation)
             setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
                 elapsed=300, usage=420, source='external-pcm', external_audio_consent=True, managed_audio=False, browser_audio=True))
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'settings_mismatch')
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with patch('api_setup.live_trial.run') as denied:
                 with self.assertRaises(ValueError): setup.start('owner')
                 denied.assert_not_called()
@@ -1614,105 +1829,72 @@ if __name__ == "__main__":
             setup.reconcile_budget(observation)
             setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
                 elapsed=300, usage=420, source='external-pcm', external_audio_consent=True, managed_audio=False, browser_audio=True))
-            self.assertTrue(setup.snapshot()['budget']['allowed'])
+            self.assertFalse(setup.snapshot()['budget']['allowed'])
             self.assertTrue(setup.prepared[0].incoming_conversation_timed)
             seen = []
             def runner(args, **_):
                 seen.append((args.incoming_caller_source, args.incoming_managed_audio, args.incoming_conversation_timed))
                 return {'reason': 'incoming-timeout', 'finalization': 'not-started', 'connection_attempts': 0,
                         'usage_seconds': None, 'backend_usage': []}
-            with patch('api_setup.live_trial.run', side_effect=runner):
-                setup.start('owner'); setup.thread.join(3)
+            with patch('api_setup.live_trial.run', side_effect=runner) as denied:
+                with self.assertRaises(ValueError): setup.start('owner')
+                denied.assert_not_called()
+            setup.cancel('owner')
+            from datetime import datetime, timezone
+            with patch('api_budget._now', return_value=datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc)), \
+                 patch('api_setup.live_trial.run', side_effect=runner):
+                setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                    elapsed=300, usage=420, source='external-pcm', external_audio_consent=True, managed_audio=False,
+                    browser_audio=True, budget_mode='external-self-confirmation', external_cost_confirmed=True))
+                setup.start('owner', nonce=setup.preparation_nonce); setup.thread.join(3)
             self.assertEqual(seen, [('external-pcm', False, True)])
             self.assertFalse(ledger.snapshot()['allowed'])
 
         def test_browser_plan_tool_registers_through_public_setup(self):
+            """The former public plan caller now refuses before any connection.
+
+            Retain this published name; the direct ledger risk/observation
+            fixtures below continue to exercise the historical calculations.
+            """
+            import copy
             import plan_browser_trial
-            from datetime import timedelta
-            port = app.lab.reserve_port(socket.SOCK_STREAM)
-            with app.run_server(self.mock_console(), port, setup_key_store=self.store,
-                                 setup_history_store=ReceptionHistory(self.root / 'browser-plan-history')) as server:
-                thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-                try:
-                    with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
-                        token = json.loads(ws.recv(timeout=3))['token']
-                        def request(action, value=None):
-                            body = {'action': action, 'token': token}
-                            if value is not None: body['settings'] = value
-                            ws.send(json.dumps(body)); return json.loads(ws.recv(timeout=3))
-                        for label, amount, allowed in (('fresh-same', '2.00', True),
-                                                       ('fresh-higher', '2.02', True),
-                                                       ('fresh-over-budget', '36.00', False)):
-                            with self.subTest(observation=label):
-                                ledger = api_budget.BudgetLedger(self.root / ('browser-plan-' + label))
-                                server.setup.budget_ledger = ledger
-                                with patch('api_budget._now', return_value=api_budget._now() - timedelta(seconds=40)):
-                                    prior = ledger.begin('gpt-live-1', 'gpt-6-luna')
-                                    ledger.finish(prior, {'connection_attempts': 1, 'finalization': 'unconfirmed',
-                                                         'usage_seconds': 12, 'backend_usage': []})
-                                attempts = json.loads((ledger.directory / 'ledger.json').read_text())['attempts']
-                                old_at = (api_budget._now() - timedelta(seconds=30)).isoformat(timespec='seconds').replace('+00:00', 'Z')
-                                original = self.aggregate_fixture(ledger, period_end=old_at, observed_at=old_at)
-                                plan = self.developer_plan_fixture(input_tokens=922000, calls=10, delay_seconds='60', delay_calls=1,
-                                    historical_risk=self.historical_risk_fixture(original), price_observed_at=old_at)
-                                plan.pop('conditions')
-                                before = json.dumps(plan, sort_keys=True)
-                                with self.assertRaises(ValueError):
-                                    plan_browser_trial.submit(port, plan)  # No provider observation saved.
-                                self.assertTrue(request('reconcile-budget', original)['ok'])
-                                with self.assertRaises(ValueError):
-                                    plan_browser_trial.submit(port, plan)  # An imported/original observation is not a new check.
-                                self.assertIsNone(json.loads((ledger.directory / 'ledger.json').read_text()).get('developer_plan'))
-                                latest = self.aggregate_fixture(ledger, amount=amount)
-                                observed = request('reconcile-budget', latest)
-                                self.assertTrue(observed['ok']); self.assertFalse(observed['budget']['allowed'])
-                                plan_browser_trial.submit(port, plan)
-                                # Registering alone neither attests the new observation nor starts a trial.
-                                self.assertFalse(ledger.snapshot()['allowed'])
-                                saved = request('reconcile-budget', latest)
-                                self.assertTrue(saved['ok'])
-                                self.assertEqual(saved['budget']['allowed'], allowed)
-                                self.assertEqual(saved['budget']['reason'], 'within_plan' if allowed else 'insufficient')
-                                self.assertEqual(saved['budget']['plan_conditions'], api_budget.developer_plan_conditions('browser'))
-                                self.assertEqual(saved['budget']['actual_total_usd'], float(amount))
-                                stored = json.loads((ledger.directory / 'ledger.json').read_text())
-                                registered = stored['developer_plan']
-                                self.assertEqual(registered['historical_risk']['observation'],
-                                                 {key: latest[key] for key in api_budget.OBSERVATION_FIELDS})
-                                self.assertEqual({key: registered['historical_risk'][key] for key in plan['historical_risk'] if key != 'observation'},
-                                                 {key: value for key, value in plan['historical_risk'].items() if key != 'observation'})
-                                for key in plan.keys() - {'historical_risk'}:
-                                    self.assertEqual(registered[key], plan[key])
-                                self.assertTrue(any(item['observed_at'] == old_at for item in stored['reconciliation_history']))
-                                self.assertEqual(json.dumps(plan, sort_keys=True), before)
-                                self.assertEqual(stored['attempts'], attempts)
-                                self.assertEqual(saved['budget']['record_references'][0]['finalization'], 'unconfirmed')
-                                with self.assertRaises(ValueError):
-                                    plan_browser_trial.submit(port, {**plan, 'conditions': api_budget.developer_plan_conditions()})
-                                # A failed registration dirties only the plan, not the
-                                # already saved observation. Recover through the same
-                                # public helper and require reconciliation again.
-                                bad = {**plan, 'conditions': api_budget.developer_plan_conditions('browser'), 'input_tokens': 0}
-                                refused_plan = request('register-budget-plan', bad)
-                                self.assertFalse(refused_plan['ok'])
-                                self.assertEqual(refused_plan['budget']['plan_registration']['status'], 'unconfirmed')
-                                plan_browser_trial.submit(port, plan)
-                                self.assertFalse(ledger.snapshot()['allowed'])
-                                self.assertEqual(request('reconcile-budget', latest)['budget']['allowed'], allowed)
-                                mismatched = request('reconcile-budget', {**latest, 'amount': str(float(amount) + 1)})
-                                self.assertFalse(mismatched['ok'])
-                                durable = (ledger.directory / 'ledger.json').read_bytes()
-                                with self.assertRaises(ValueError):
-                                    plan_browser_trial.submit(port, plan)  # A failed UI update must not revive old evidence.
-                                self.assertEqual((ledger.directory / 'ledger.json').read_bytes(), durable)
-                                self.assertFalse(ledger.snapshot()['allowed'])
-                finally:
-                    server.shutdown(); thread.join(3)
+            plan = self.developer_plan_fixture()
+            plan.pop('conditions')
+            observation = {'kind': 'synthetic-observation', 'amount': '2.00'}
+            original = copy.deepcopy((plan, observation))
+            with patch('socket.socket.connect', side_effect=AssertionError('unexpected connection')) as network:
+                for options in ({}, {'private_proxy': True},
+                                {'private_proxy': True, 'technical_short': True, 'successor': True,
+                                 'managed_response_stop': True}):
+                    with self.subTest(options=options), self.assertRaisesRegex(ValueError, 'unavailable'):
+                        plan_browser_trial.submit(8765, plan, observation, **options)
+                network.assert_not_called()
+            self.assertEqual((plan, observation), original)
+            self.assertFalse((self.root / 'budget-private').exists())
+
+        def test_external_observation_plan_reconciliation(self):
+            """CLI refuses without reading plan/observation files or reporting success."""
+            import plan_browser_trial
+            plan = self.root / 'missing-plan.json'
+            observation = self.root / 'missing-observation.json'
+            result = self.run_child([sys.executable, '-B', str(Path(__file__).with_name('plan_browser_trial.py')),
+                                     '--port', '1', '--plan', str(plan), '--observation', str(observation)],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(plan_browser_trial.REFUSAL, result.stdout)
+            self.assertIn('30 USD', result.stdout)
+            self.assertIn('does not calculate or verify', result.stdout)
+            self.assertIn('expired price deadline', result.stdout)
+            self.assertNotIn('Plan registered', result.stdout)
+            self.assertFalse(plan.exists())
+            self.assertFalse(observation.exists())
+            self.assertFalse((self.root / 'budget-private').exists())
 
         def test_pjsip_public_firefox_prepares_without_registration_or_secret_display(self):
             from check_foolproof_ui import fixture
             connector = lambda **_kwargs: self.fail('preparing must not connect')
             with fixture(setup_connector=connector) as (_, server, driver):
+                driver.click('#nav-settings')
                 driver.click('#api-panel summary')
                 driver.js("const e=document.querySelector('#api-mode');e.value='live';e.dispatchEvent(new Event('change'));return true")
                 driver.click('#api-technical summary')
@@ -1756,7 +1938,7 @@ if __name__ == "__main__":
             setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
             setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
                 elapsed=300, usage=420, source='pjsip', sip_profile=profile, sip_consent=True))
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'settings_mismatch')
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with patch('api_setup.live_trial.run') as runner:
                 with self.assertRaises(ValueError): setup.start('owner')
                 runner.assert_not_called()
@@ -1776,12 +1958,12 @@ if __name__ == "__main__":
             setup.register_budget_plan(self.developer_plan_fixture(
                 conditions=api_budget.developer_plan_conditions('pjsip', first_binding)))
             setup.reconcile_budget(self.aggregate_fixture(ledger))
-            self.assertTrue(setup.snapshot()['budget']['allowed'])
+            self.assertFalse(setup.snapshot()['budget']['allowed'])
             setup.cancel('owner')
             self.assertIsNone(first_args.incoming_sip_profile)
             prepare()
             self.assertNotEqual(setup.snapshot()['pjsip_plan_binding'], first_binding)
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'settings_mismatch')
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with patch('api_setup.live_trial.run') as runner:
                 with self.assertRaises(ValueError): setup.start('owner')
                 runner.assert_not_called()
@@ -1848,96 +2030,54 @@ if __name__ == "__main__":
                 caller.close(); live.close()
 
         def test_public_historical_stress_one_shot_and_preserved_unknown(self):
+            """Historical risk remains private; public requests cannot alter it."""
             from datetime import timedelta
             ledger = api_budget.BudgetLedger(self.root / 'historical-risk')
-            before = api_budget._now() - timedelta(seconds=20)
-            with patch('api_budget._now', return_value=before):
+            with patch('api_budget._now', return_value=api_budget._now() - timedelta(seconds=20)):
                 previous = ledger.begin('gpt-live-1', 'gpt-6-luna')
-                ledger.finish(previous, {'connection_attempts': 1, 'finalization': 'unconfirmed',
-                    'usage_seconds': 44, 'backend_usage': [{'response_id': 'earlier', 'usage': {'input_tokens': 100}}]})
+                ledger.finish(previous, {'connection_attempts': 1, 'finalization': 'unconfirmed', 'usage_seconds': 44,
+                    'backend_usage': [{'response_id': 'earlier', 'usage': {'input_tokens': 100}}]})
             observed = api_budget._stamp()
             aggregate = self.aggregate_fixture(ledger, amount='0.337190295', period_end=observed, observed_at=observed)
             plan = self.developer_plan_fixture(input_tokens=922000, calls=10, delay_seconds='60', delay_calls=1,
                 historical_risk=self.historical_risk_fixture(aggregate), price_observed_at=observed)
-            entered, release, stops = threading.Event(), threading.Event(), []
-
-            class FixtureAudio:
-                phase = 'idle'
-                def snapshot(self): return {'phase': self.phase}
-                def prepare(self): self.phase = 'prepared'
-                def arm_desktop(self): pass
-                def usable(self): return self.phase == 'prepared'
-                def release(self): self.phase = 'idle'
-
-            def runner(args, **kwargs):
-                entered.set()
-                if not release.wait(3): raise RuntimeError('fixture did not release')
-                class ObservedConsole:
-                    local_caller = None
-                    def __init__(self): self.cancel, self.count = threading.Event(), 9
-                    def status(self):
-                        return {'delegation_observation': {'availability': 'observed',
-                                'counts': {'response_created': self.count}}}
-                console = ObservedConsole()
-                for count in (9, 10):
-                    console.count = count
-                    kwargs['observer']('poll', console)
-                    stops.append((kwargs['stop_event'].is_set(), console.cancel.is_set()))
-                return {'reason': 'test-stop', 'finalization': 'closed', 'connection_attempts': 1,
-                        'usage_seconds': 12, 'backend_usage': []}
-
+            ledger.register_plan(plan); ledger.reconcile(aggregate)
+            view = ledger.snapshot()
+            self.assertTrue(view['allowed']); self.assertEqual(view['reason'], 'within_plan')
+            self.assertEqual(view['record_references'][0]['finalization'], 'unconfirmed')
+            self.assertEqual(view['historical_risk']['classification'], 'assumption_not_bound')
+            self.assertFalse(view['monetary_cap_guaranteed'])
+            self.assertAlmostEqual(view['planned_total_usd'], 12.830271895)
+            self.assertAlmostEqual(view['planned_headroom_usd'], float(api_budget.LIMIT) - 12.830271895)
             port = app.lab.reserve_port(socket.SOCK_STREAM)
-            with patch('api_setup.live_trial.run', side_effect=runner), \
-                    app.run_server(self.mock_console(), port, setup_key_store=self.store,
-                                   setup_history_store=ReceptionHistory(self.root / 'history')) as server:
-                server.setup.budget_ledger, server.setup.audio = ledger, FixtureAudio()
+            with patch('api_setup.live_trial.run') as runner, app.run_server(self.mock_console(), port,
+                    setup_key_store=self.store, setup_history_store=ReceptionHistory(self.root / 'history-risk')) as server:
+                server.setup.budget_ledger = ledger
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:
                     with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
                         token = json.loads(ws.recv(timeout=3))['token']
-                        def request(action, value=None):
-                            body = {'action': action, 'token': token}
-                            if value is not None: body['settings'] = value
-                            ws.send(json.dumps(body)); return json.loads(ws.recv(timeout=3))
-                        self.assertTrue(request('register-budget-plan', plan)['ok'])
-                        saved = request('reconcile-budget', aggregate)
-                        self.assertTrue(saved['ok']); view = saved['budget']
-                        self.assertTrue(view['allowed']); self.assertEqual(view['reason'], 'within_plan')
-                        self.assertEqual(view['record_references'][0]['finalization'], 'unconfirmed')
-                        self.assertEqual(view['historical_risk']['classification'], 'assumption_not_bound')
-                        self.assertFalse(view['monetary_cap_guaranteed'])
-                        self.assertAlmostEqual(view['historical_risk_live_usd'] + view['historical_risk_responses_usd'], 5.456396)
-                        self.assertIsNone(view['next_live_60s_estimate_usd'])
-                        self.assertAlmostEqual(view['next_live_estimate_usd'] + view['next_responses_estimate_usd'], 5.472896)
-                        self.assertAlmostEqual(view['stop_margin_usd'], .5637896)
-                        self.assertAlmostEqual(view['planned_total_usd'], 12.830271895)
-                        self.assertAlmostEqual(view['planned_headroom_usd'], float(api_budget.LIMIT) - 12.830271895)
-                        self.assertTrue(request('audio-prepare')['ok'])
-                        self.assertTrue(request('prepare', settings(model='gpt-live-1', voice='harema',
-                            backend_model='gpt-6-luna', elapsed=300, usage=420, source='external-pcm',
-                            managed_audio=True, external_audio_consent=True))['ok'])
-                        self.assertTrue(request('start')['ok']); self.assertTrue(entered.wait(3))
-                        self.assertEqual(request('status')['budget']['reason'], 'pending')
-                        self.assertFalse(request('start')['ok'])
-                        release.set(); server.setup.thread.join(3); self.assertFalse(server.setup.thread.is_alive())
-                        self.assertEqual(stops, [(False, False), (False, False)])
-                        self.assertNotIn('response_stop_requested', request('status')['result'])
-                        self.assertEqual(request('status')['budget']['record_references'][0]['finalization'], 'unconfirmed')
-                        self.assertEqual(request('status')['budget']['reason'], 'unreflected_unknown')
-                        self.assertTrue(request('reset')['ok'])
-                        # A fresh timestamp and new prose do not make the same economic plan reusable.
-                        relabelled = {**plan, 'plan_basis': 'Changed wording cannot renew an already consumed risk plan.'}
-                        self.assertFalse(request('register-budget-plan', relabelled)['ok'])
-                        changed_route = {**plan, 'conditions': api_budget.developer_plan_conditions('pjsip', 'f' * 32)}
-                        self.assertFalse(request('register-budget-plan', changed_route)['ok'])
-                        self.assertFalse(request('status')['budget']['allowed'])
-                        restarted = api_budget.BudgetLedger(ledger.directory).snapshot()
-                        self.assertFalse(restarted['allowed'])
-                        self.assertEqual(restarted['record_references'][0]['finalization'], 'unconfirmed')
+                        before = (ledger.directory / 'ledger.json').read_bytes()
+                        for action, value in (('register-budget-plan', plan), ('reconcile-budget', aggregate)):
+                            ws.send(json.dumps({'action':action, 'token':token, 'settings':value}))
+                            self.assertFalse(json.loads(ws.recv(timeout=3))['ok'])
+                        self.assertEqual((ledger.directory / 'ledger.json').read_bytes(), before)
+                        runner.assert_not_called()
                 finally:
-                    release.set(); server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
+                    server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
+            conditions = plan['conditions']
+            names = ('media','source','managed_audio','incoming_wait','incoming_technology','incoming_local_caller',
+                     'incoming_external_consent','incoming_profile','incoming_sip_profile','allow_backend_charges')
+            kwargs = {k:conditions[k] for k in names}
+            ident = ledger.admit('gpt-live-1','harema','gpt-6-luna',300,420,**kwargs)
+            self.assertEqual(ledger.snapshot()['reason'], 'pending')
+            with self.assertRaises(ValueError): ledger.admit('gpt-live-1','harema','gpt-6-luna',300,420,**kwargs)
+            ledger.finish(ident, {'connection_attempts':1,'finalization':'closed','usage_seconds':12,'backend_usage':[]})
+            self.assertEqual(ledger.snapshot()['record_references'][0]['finalization'], 'unconfirmed')
+            self.assertFalse(ledger.snapshot()['allowed'])
 
         def test_historical_stress_uplift_scope_expiry_insufficient_and_storage_failure(self):
+            """Historical calculations are tested on an isolated private ledger, not public setup."""
             from datetime import timedelta
             ledger = api_budget.BudgetLedger(self.root / 'historical-uplift')
             before = api_budget._now() - timedelta(seconds=20)
@@ -1948,53 +2088,38 @@ if __name__ == "__main__":
                                      [{'response_id': f'extra-{n}', 'usage': {'input_tokens': 100}} for n in range(10)]})
             at = api_budget._stamp()
             aggregate = self.aggregate_fixture(ledger, amount='1.00', period_end=at, observed_at=at)
-            risk = self.historical_risk_fixture(aggregate)
             plan = self.developer_plan_fixture(input_tokens=922000, calls=10, delay_seconds='60', delay_calls=1,
-                                               price_observed_at=at, historical_risk=risk)
-            port = app.lab.reserve_port(socket.SOCK_STREAM)
-            with app.run_server(self.mock_console(), port, setup_key_store=self.store,
-                                setup_history_store=ReceptionHistory(self.root / 'history-uplift')) as server:
-                server.setup.budget_ledger = ledger
-                thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-                try:
-                    with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
-                        token = json.loads(ws.recv(timeout=3))['token']
-                        def request(action, value=None):
-                            body = {'action': action, 'token': token}
-                            if value is not None: body['settings'] = value
-                            ws.send(json.dumps(body)); return json.loads(ws.recv(timeout=3))
-                        self.assertTrue(request('register-budget-plan', plan)['ok'])
-                        saved = request('reconcile-budget', aggregate)
-                        self.assertTrue(saved['ok']); view = saved['budget']
-                        self.assertTrue(view['allowed'])
-                        self.assertEqual(view['historical_risk']['effective']['live_seconds'], 662)
-                        self.assertEqual(view['historical_risk']['effective']['response_input_tokens'], 950000)
-                        self.assertEqual(view['historical_risk']['effective']['response_output_tokens'], 1300)
-                        self.assertEqual(view['historical_risk']['effective']['response_calls'], 11)
-                        self.assertEqual(view['historical_risk']['next_input_tokens'], 950000)
-                        self.assertEqual(view['historical_risk']['next_calls'], 11)
-                        self.assertEqual(view['record_references'][0]['id'], ident)
-                        with patch('api_budget._now', return_value=api_budget._now() + timedelta(hours=25)):
-                            expired = request('status')['budget']
-                            self.assertFalse(expired['allowed'])
-                            self.assertEqual(expired['plan_registration']['status'], 'expired_or_changed')
-                        mismatch = request('reconcile-budget', {**aggregate, 'amount': '2.00'})
-                        self.assertFalse(mismatch['ok'])
-                        self.assertEqual(mismatch['budget']['reason'], 'reconciliation_unconfirmed')
-                        self.assertTrue(request('reconcile-budget', aggregate)['budget']['allowed'])
-                        with patch('api_budget.os.replace', side_effect=OSError('fixture risk plan storage failure')):
-                            self.assertFalse(request('register-budget-plan', plan)['ok'])
-                        failed = api_budget.BudgetLedger(ledger.directory).snapshot()
-                        self.assertFalse(failed['allowed']); self.assertIsNone(failed['historical_risk_live_usd'])
-                        self.assertTrue(request('register-budget-plan', plan)['ok'])
-                        self.assertTrue(request('reconcile-budget', aggregate)['budget']['allowed'])
-                        costly = self.aggregate_fixture(ledger, amount='36.00', period_end=at, observed_at=at)
-                        expensive_plan = {**plan, 'historical_risk': self.historical_risk_fixture(costly)}
-                        self.assertTrue(request('register-budget-plan', expensive_plan)['ok'])
-                        expensive = request('reconcile-budget', costly)['budget']
-                        self.assertFalse(expensive['allowed']); self.assertEqual(expensive['reason'], 'insufficient')
-                finally:
-                    server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
+                price_observed_at=at, historical_risk=self.historical_risk_fixture(aggregate))
+            ledger.register_plan(plan)
+            ledger.reconcile(aggregate)
+            view = ledger.snapshot()
+            self.assertTrue(view['allowed'])
+            self.assertEqual(view['historical_risk']['effective']['live_seconds'], 662)
+            self.assertEqual(view['historical_risk']['effective']['response_input_tokens'], 950000)
+            self.assertEqual(view['historical_risk']['effective']['response_output_tokens'], 1300)
+            self.assertEqual(view['historical_risk']['effective']['response_calls'], 11)
+            self.assertEqual(view['record_references'][0]['id'], ident)
+            with patch('api_budget._now', return_value=api_budget._now() + timedelta(hours=25)):
+                expired = ledger.snapshot()
+                self.assertFalse(expired['allowed'])
+                self.assertEqual(expired['plan_registration']['status'], 'expired_or_changed')
+            with self.assertRaises(ValueError): ledger.reconcile({**aggregate, 'amount': '2.00'})
+            self.assertEqual(ledger.snapshot()['reason'], 'reconciliation_unconfirmed')
+            ledger.reconcile(aggregate)
+            self.assertTrue(ledger.snapshot()['allowed'])
+            with patch('api_budget.os.replace', side_effect=OSError('fixture risk plan storage failure')):
+                with self.assertRaises(OSError): ledger.register_plan(plan)
+            failed = api_budget.BudgetLedger(ledger.directory).snapshot()
+            self.assertFalse(failed['allowed'])
+            self.assertIsNone(failed['historical_risk_live_usd'])
+            ledger.register_plan(plan); ledger.reconcile(aggregate)
+            self.assertTrue(ledger.snapshot()['allowed'])
+            costly = self.aggregate_fixture(ledger, amount='36.00', period_end=at, observed_at=at)
+            ledger.register_plan({**plan, 'historical_risk': self.historical_risk_fixture(costly)})
+            ledger.reconcile(costly)
+            expensive = ledger.snapshot()
+            self.assertFalse(expensive['allowed'])
+            self.assertEqual(expensive['reason'], 'insufficient')
 
         def test_five_minute_risk_plan_retains_pre_trial_observation_and_reserves_new_usage(self):
             from datetime import timedelta
@@ -2038,12 +2163,14 @@ if __name__ == "__main__":
             def stamp(value):
                 return value.isoformat(timespec='seconds').replace('+00:00', 'Z')
             base = api_budget._now()
-            def successor_fixture(name, amount='2.10', private_lease=None):
+            def successor_fixture(name, amount='2.10', private_lease=None, controlled=False):
                 account = api_budget.BudgetLedger(self.root / name)
                 first_at = stamp(base - timedelta(seconds=60))
                 original = self.aggregate_fixture(account, period_end=first_at, observed_at=first_at)
                 conditions = api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True)
-                original_plan = self.developer_plan_fixture(conditions=conditions, calls=8, price_observed_at=first_at,
+                original_plan = self.developer_plan_fixture(conditions=conditions, calls=60 if controlled else 8,
+                    input_tokens=30000 if controlled else 2100, delay_seconds='120' if controlled else '15',
+                    delay_calls=12 if controlled else 1, price_observed_at=first_at,
                     historical_risk=self.historical_risk_fixture(original))
                 settings = dict(media='incoming', source='external-pcm', managed_audio=False, incoming_wait=30,
                     incoming_technology='Local', incoming_local_caller=True, incoming_external_consent=True,
@@ -2197,6 +2324,121 @@ if __name__ == "__main__":
                                        'usage_seconds': None, 'backend_usage': []})
             self.assertEqual(account.snapshot()['record_references'][-3]['id'], first)
 
+            # A new observed-stop successor changes only the future control;
+            # both prior plans and their individual reservations stay intact.
+            controlled, reviewed, current, root_view, controlled_settings, _ = successor_fixture(
+                'managed-stop-two-exposures', controlled=True)
+            prior = copy.deepcopy(reviewed)
+            plan_browser_trial._capture_observation(prior, controlled.snapshot())
+            prior['successor'] = controlled.snapshot()['successor_context']
+            controlled.register_plan(prior); controlled.reconcile(current)
+            one = controlled.snapshot()
+            second = controlled.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **controlled_settings)
+            lease = controlled.reserve_private(second)
+            self.assertTrue(controlled.settle_private(second, lease, {'response_id': 'second-private-fixture',
+                'usage': {'input_tokens': 20, 'output_tokens': 3, 'total_tokens': 23,
+                          'input_tokens_details': {'cached_tokens': 0, 'cache_write_tokens': 0}}}))
+            controlled.finish(second, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                       'usage_seconds': None, 'backend_usage': []})
+            with patch('api_budget._now', return_value=future):
+                after = self.aggregate_fixture(controlled, amount='2.20', period_end=stamp(future), observed_at=stamp(future))
+                controlled.reconcile(after)
+                candidate = copy.deepcopy(reviewed)
+                plan_browser_trial._capture_observation(candidate, controlled.snapshot())
+                candidate.update(successor=controlled.snapshot()['successor_context'], calls=10,
+                    plan_basis='Unique managed response IDs request a stop at ten; late and active responses remain in the separate reserve.',
+                    conditions=api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True, managed_response_stop=True))
+                before = json.loads((controlled.directory / 'ledger.json').read_text())
+                for changed in (
+                    {**candidate, 'calls': 9}, {**candidate, 'input_tokens': 29999},
+                    {**candidate, 'delay_calls': 11}, {**candidate, 'delay_seconds': '119'},
+                    {**candidate, 'conditions': {**candidate['conditions'], 'runtime_sha256': '0' * 64}},
+                    {**candidate, 'conditions': {**candidate['conditions'], 'managed_stop_observed_responses': 9}},
+                    {**candidate, 'conditions': {**candidate['conditions'], 'managed_stop_mode': 'other'}},
+                    {**candidate, 'historical_risk': None},
+                    {**candidate, 'historical_risk': {**candidate['historical_risk'], 'stop_observed_responses': 10}},
+                ):
+                    with self.assertRaises(ValueError): controlled.register_plan(changed)
+                    self.assertFalse(controlled.snapshot()['allowed'])
+                controlled.register_plan(candidate); controlled.reconcile(after)
+                view = api_budget.BudgetLedger(controlled.directory).snapshot()
+                self.assertTrue(view['allowed'], view)
+                self.assertEqual(view['historical_risk_live_usd'], root_view['historical_risk_live_usd'])
+                self.assertEqual(view['historical_risk_responses_usd'], root_view['historical_risk_responses_usd'])
+                self.assertEqual(view['historical_risk']['next_calls'], 10)
+                self.assertEqual(view['historical_risk']['next_input_tokens'], 30000)
+                self.assertIsNone(view['historical_risk']['assumed']['stop_observed_responses'])
+                self.assertAlmostEqual(view['previous_exposure_live_usd'], 2 * one['previous_exposure_live_usd'])
+                private_reserve = ((api_budget.PRIVATE_RESPONSE_INPUT_TOKENS * .55 + api_budget.OUTPUT_TOKENS * 1.65) *
+                                   api_budget.PRIVATE_RESPONSE_CALLS / 1000000)
+                self.assertAlmostEqual(view['previous_exposure_responses_usd'], 2 * one['previous_exposure_responses_usd'] + private_reserve)
+                saved = json.loads((controlled.directory / 'ledger.json').read_text())
+                self.assertEqual(saved['attempts'], before['attempts'])
+                self.assertEqual(saved['private_journals'], before['private_journals'])
+                self.assertEqual(saved['consumed_risk_plans'], before['consumed_risk_plans'])
+                setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=controlled)
+                config = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                    elapsed=120, usage=120, source='external-pcm', external_audio_consent=True,
+                    browser_audio=True, private_proxy=True, technical_short=True, managed_response_stop=False)
+                setup.prepare('owner', dict(config))
+                self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
+                with self.assertRaises(ValueError): setup.start('owner')
+                self.assertEqual(controlled.snapshot()['pending_attempts'], 0)
+                setup.cancel('owner')
+                config['managed_response_stop'] = True
+                setup.prepare('owner', dict(config))
+                config['managed_response_stop'] = False
+                self.assertFalse(setup.snapshot()['budget']['allowed'])
+                self.assertTrue(setup.prepared[0].incoming_managed_response_stop)
+                setup.cancel('owner')
+                with self.assertRaises(ValueError):
+                    controlled.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **controlled_settings)
+                controlled_settings['managed_response_stop'] = True
+                barrier, wins, losses = threading.Barrier(2), [], []
+                def compete_controlled():
+                    barrier.wait(timeout=3)
+                    try:
+                        wins.append(api_budget.BudgetLedger(controlled.directory).admit(
+                            'gpt-live-1', 'harema', 'gpt-6-luna', 120, 120,
+                            capture_policy=True, **controlled_settings))
+                    except ValueError:
+                        losses.append(True)
+                threads = [threading.Thread(target=compete_controlled) for _ in range(2)]
+                for thread in threads: thread.start()
+                for thread in threads: thread.join(5); self.assertFalse(thread.is_alive())
+                self.assertEqual((len(wins), len(losses)), (1, 1))
+                ident, policy = wins[0]
+                self.assertEqual(policy, api_budget.MANAGED_STOP_CONDITIONS)
+                with self.assertRaises(ValueError):
+                    controlled.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **controlled_settings)
+                controlled.finish(ident, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                          'usage_seconds': None, 'backend_usage': []})
+
+            high_controlled, reviewed, current, _, high_settings, _ = successor_fixture(
+                'managed-stop-over-limit', controlled=True)
+            prior = copy.deepcopy(reviewed)
+            plan_browser_trial._capture_observation(prior, high_controlled.snapshot())
+            prior['successor'] = high_controlled.snapshot()['successor_context']
+            high_controlled.register_plan(prior); high_controlled.reconcile(current)
+            ident = high_controlled.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120, **high_settings)
+            high_controlled.finish(ident, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                           'usage_seconds': None, 'backend_usage': []})
+            with patch('api_budget._now', return_value=future):
+                after = self.aggregate_fixture(high_controlled, amount='34.90', period_end=stamp(future), observed_at=stamp(future))
+                high_controlled.reconcile(after)
+                candidate = copy.deepcopy(reviewed)
+                plan_browser_trial._capture_observation(candidate, high_controlled.snapshot())
+                candidate.update(successor=high_controlled.snapshot()['successor_context'], calls=10,
+                    plan_basis='Unique managed response IDs request a stop at ten; late and active responses remain in the separate reserve.',
+                    conditions=api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True, managed_response_stop=True))
+                high_controlled.register_plan(candidate); high_controlled.reconcile(after)
+                self.assertFalse(high_controlled.snapshot()['allowed'])
+                self.assertEqual(high_controlled.snapshot()['reason'], 'insufficient')
+                with self.assertRaises(ValueError):
+                    high_controlled.admit('gpt-live-1', 'harema', 'gpt-6-luna', 120, 120,
+                                          managed_response_stop=True, **high_settings)
+                self.assertEqual(high_controlled.snapshot()['pending_attempts'], 0)
+
             # An observation that makes a two-exposure successor exceed the
             # cumulative ceiling must block the next start as well.
             high, high_original, high_latest, _, high_settings, _ = successor_fixture('successor-two-high')
@@ -2257,31 +2499,30 @@ if __name__ == "__main__":
                 target.register_plan({**legacy_plan, 'calls': legacy_plan['calls'] + 1})
             self.assertFalse(target.snapshot()['allowed'])
 
-            # Exercise the actual helper and setup protocol, including the
-            # captured short/private mode rather than the next selected mode.
-            wire, wire_plan, wire_latest, _, _, _ = successor_fixture('successor-public-wire')
-            wire_plan = {key: value for key, value in wire_plan.items() if key != 'conditions'}
-            port = app.lab.reserve_port(socket.SOCK_STREAM)
-            with app.run_server(self.mock_console(), port, setup_key_store=self.store,
-                                setup_history_store=ReceptionHistory(self.root / 'successor-wire-history')) as server:
-                server.setup.budget_ledger = wire
-                thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
-                try:
-                    with self.assertRaises(ValueError):
-                        plan_browser_trial.submit(port, wire_plan, private_proxy=True, successor=True)
-                    self.assertFalse(wire.snapshot()['allowed'])
-                    plan_browser_trial.submit(port, wire_plan, private_proxy=True, technical_short=True, successor=True)
-                    self.assertFalse(wire.snapshot()['allowed'])
-                    with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
-                        token = json.loads(ws.recv(timeout=3))['token']
-                        ws.send(json.dumps({'action': 'reconcile-budget', 'token': token, 'settings': wire_latest}))
-                        response = json.loads(ws.recv(timeout=3))
-                        self.assertTrue(response['ok'])
-                        self.assertTrue(response['budget']['allowed'])
-                        self.assertEqual(response['budget']['plan_conditions'],
-                            api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True))
-                finally:
-                    server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
+            # Public legacy submission must not manufacture a successor for
+            # either captured private mode; the direct ledger tests above keep
+            # their separate historical coverage.
+            for controlled in (False, True):
+                wire, wire_plan, wire_latest, _, _, _ = successor_fixture(
+                    'successor-public-' + str(controlled), controlled=controlled)
+                wire_plan = {key: value for key, value in wire_plan.items() if key != 'conditions'}
+                port = app.lab.reserve_port(socket.SOCK_STREAM)
+                with app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                                    setup_history_store=ReceptionHistory(self.root / ('wire-history-' + str(controlled)))) as server:
+                    server.setup.budget_ledger = wire
+                    thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
+                    try:
+                        before = (wire.directory / 'ledger.json').read_bytes()
+                        with self.assertRaises(ValueError):
+                            plan_browser_trial.submit(port, wire_plan, private_proxy=True, technical_short=True,
+                                                      successor=True, managed_response_stop=controlled)
+                        with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
+                            token = json.loads(ws.recv(timeout=3))['token']
+                            ws.send(json.dumps({'action': 'reconcile-budget', 'token': token, 'settings': wire_latest}))
+                            self.assertFalse(json.loads(ws.recv(timeout=3))['ok'])
+                        self.assertEqual((wire.directory / 'ledger.json').read_bytes(), before)
+                    finally:
+                        server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
 
         def test_explicit_api_capture_paths_preserve_prior_observations(self):
             cases = (
@@ -2321,155 +2562,38 @@ if __name__ == "__main__":
                             case.doCleanups()
 
         def test_developer_plan_public_fresh_reloads_reconciles_and_admits_once(self):
-            """No legacy reconciliation, raw-ledger injection, actual API or Dots is used."""
-            from datetime import datetime, timedelta, timezone
+            """Public financial writes refuse; synthetic private observations survive reload."""
             ledger = api_budget.BudgetLedger(self.root / 'fresh-budget')
+            plan, aggregate = self.developer_plan_fixture(), self.aggregate_fixture(ledger)
             port = app.lab.reserve_port(socket.SOCK_STREAM)
-            entered, release, seen = threading.Event(), threading.Event(), []
-
-            class FixtureAudio:
-                phase = 'idle'
-                def snapshot(self): return {'phase': self.phase}
-                def prepare(self): self.phase = 'prepared'
-                def arm_desktop(self): pass
-                def usable(self): return self.phase == 'prepared'
-                def release(self): self.phase = 'idle'
-
-            def runner(args, **kwargs):
-                seen.append((args.model, args.voice, args.backend_model, args.incoming_caller_source,
-                             args.incoming_managed_audio, kwargs['stdin'].readline(8193) == 'synthetic-key\n'))
-                entered.set()
-                if not release.wait(3): raise RuntimeError('fixture did not release')
-                return {'reason': 'test-stop', 'finalization': 'unconfirmed', 'connection_attempts': 1,
-                        'usage_seconds': 12, 'backend_usage': []}
-
-            with patch('api_setup.live_trial.run', side_effect=runner), \
-                    app.run_server(self.mock_console(), port, setup_key_store=self.store,
-                                   setup_history_store=ReceptionHistory(self.root / "history")) as server:
-                server.setup.budget_ledger, server.setup.audio = ledger, FixtureAudio()
+            with patch('api_setup.live_trial.run') as runner, app.run_server(self.mock_console(), port,
+                    setup_key_store=self.store, setup_history_store=ReceptionHistory(self.root / 'fresh-history')) as server:
+                server.setup.budget_ledger = ledger
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:
                     with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
-                        hello = json.loads(ws.recv(timeout=3)); token = hello['token']
-                        def request(action, value=None):
-                            body = {'action': action, 'token': token}
-                            if value is not None: body['settings'] = value
-                            ws.send(json.dumps(body))
-                            return json.loads(ws.recv(timeout=3))
-                        # This synthetic aggregate represents an observation made
-                        # before registration, not five invented trial dates.
-                        observed = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(timespec='seconds').replace('+00:00', 'Z')
-                        aggregate = self.aggregate_fixture(ledger, period_end=observed, observed_at=observed)
-                        plan = self.developer_plan_fixture()
-                        registered = request('register-budget-plan', plan)
-                        self.assertTrue(registered['ok'])
-                        self.assertLess(aggregate['observed_at'], registered['budget']['plan_registration']['captured_at'])
-                        self.assertEqual(registered['budget']['reason'], 'unreconciled')
-                        self.assertEqual(registered['budget']['plan_registration']['status'], 'registered')
-                        self.assertFalse(registered['budget']['allowed'])
-                        self.assertIsNone(registered['budget']['actual_total_usd'])
-                        self.assertEqual(registered['key_state'], 'not_saved')
-                        plan['conditions']['source'] = 'passive'  # Caller mutations do not change the saved plan.
-                        server.setup.budget_ledger = api_budget.BudgetLedger(ledger.directory)
-                        reloaded = request('status')
-                        self.assertEqual(reloaded['budget']['plan_registration']['status'], 'registered')
-                        self.assertFalse(reloaded['budget']['allowed'])
-                        self.assertFalse(request('reconcile-budget', self.aggregate_fixture(ledger, project='other-project'))['ok'])
-                        self.assertFalse(request('reconcile-budget', self.aggregate_fixture(ledger, account_confirmed=False))['ok'])
-                        future = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec='seconds').replace('+00:00', 'Z')
-                        future_cost = request('reconcile-budget', {**aggregate, 'period_end': future, 'observed_at': future})
-                        self.assertFalse(future_cost['ok'])
-                        self.assertFalse(future_cost['budget']['allowed'])
-                        self.assertEqual(future_cost['budget']['reason'], 'reconciliation_unconfirmed')
-                        saved = request('reconcile-budget', aggregate)
-                        self.assertTrue(saved['ok']); self.assertTrue(saved['budget']['allowed'])
-                        self.assertEqual(saved['budget']['actual_total_usd'], 2.0)
-                        self.assertEqual(saved['budget']['reconciliation']['observed_at'], observed)
-                        self.assertEqual(saved['budget']['attempts'], 5)
-                        self.assertEqual(saved['budget']['pending_attempts'], 0)
-                        self.assertGreater(saved['budget']['next_responses_estimate_usd'], 0)
-                        self.assertGreater(saved['budget']['unreflected_reserve_usd'], 0)
-                        self.assertFalse(saved['budget']['monetary_cap_guaranteed'])
-                        self.assertEqual(request('status')['budget']['reconciliation']['observed_at'], observed)
-                        self.assertTrue(request('audio-prepare')['ok'])
-                        prepared = request('prepare', settings(model='gpt-live-1', voice='harema',
-                            backend_model='gpt-6-luna', elapsed=300, usage=420, source='external-pcm',
-                            managed_audio=True, external_audio_consent=True))
-                        self.assertTrue(prepared['ok']); self.assertTrue(prepared['budget']['allowed'])
-                        self.assertTrue(request('start')['ok'])
-                        self.assertTrue(entered.wait(3))
-                        self.assertEqual(request('status')['budget']['reason'], 'pending')
-                        self.assertFalse(request('reconcile-budget', self.aggregate_fixture(ledger))['ok'])
-                        self.assertFalse(request('start')['ok'])
-                        release.set(); server.setup.thread.join(3)
-                        self.assertFalse(server.setup.thread.is_alive())
-                        self.assertEqual(seen, [('gpt-live-1', 'harema', 'gpt-6-luna', 'external-pcm', True, True)])
-                        self.assertEqual(request('status')['budget']['reason'], 'unreflected_unknown')
-                        original = request('status')['result']
-                        self.assertEqual(original['finalization'], 'unconfirmed')
-                        later = api_budget._now() + timedelta(seconds=2)
-                        at = later.isoformat(timespec='seconds').replace('+00:00', 'Z')
-                        with patch('api_budget._now', return_value=later):
-                            after = self.aggregate_fixture(ledger, amount='2.10', period_end=at, observed_at=at)
-                            saved = request('reconcile-budget', after)
-                            self.assertTrue(saved['ok'])
-                            self.assertEqual(saved['phase'], 'finished')
-                            self.assertEqual(saved['result'], original)
-                            self.assertEqual(saved['budget']['actual_total_usd'], 2.1)
-                            self.assertFalse(saved['budget']['allowed'])
-                            self.assertEqual(saved['budget']['record_references'][0]['finalization'], 'unconfirmed')
-                            self.assertEqual(saved['budget']['reconciliation_history'][0]['observed_at'], observed)
-                            # A current plan without attempt-specific bounds cannot turn unknown into zero.
-                            self.assertTrue(request('reset')['ok'])  # Only the isolated synthetic runner.
-                            self.assertTrue(request('register-budget-plan', self.developer_plan_fixture(price_observed_at=at))['ok'])
-                            saved = request('reconcile-budget', after)
-                            self.assertTrue(saved['ok']); self.assertFalse(saved['budget']['allowed'])
-                            self.assertEqual(saved['budget']['reason'], 'termination_unconfirmed')
-                            self.assertIsNone(saved['budget']['unreflected_reserve_usd'])
-                            ident = saved['budget']['record_references'][0]['id']
-                            bound = self.unconfirmed_bound_fixture(ident, observed_at=at)
-                            plan = self.developer_plan_fixture(price_observed_at=at, unconfirmed_bounds=[bound])
-                            self.assertTrue(request('register-budget-plan', plan)['ok'])
-                            saved = request('reconcile-budget', after)
-                            self.assertTrue(saved['ok']); self.assertTrue(saved['budget']['allowed'])
-                            self.assertGreater(saved['budget']['unreflected_live_usd'], 0)
-                            self.assertGreater(saved['budget']['unreflected_responses_usd'], 0)
-                            self.assertEqual(saved['budget']['unconfirmed_bounds'], [bound])
-                            self.assertEqual(saved['budget']['record_references'][0]['finalization'], 'unconfirmed')
-                            outdated = self.aggregate_fixture(ledger, period_end=observed, observed_at=observed)
-                            refused = request('reconcile-budget', outdated)
-                            self.assertFalse(refused['ok']); self.assertFalse(refused['budget']['allowed'])
-                            self.assertEqual(refused['budget']['reason'], 'reconciliation_unconfirmed')
-                            self.assertEqual(refused['budget']['attempts'], 6)
-                            self.assertEqual(refused['budget']['pending_attempts'], 0)
-
-                        # A later synthetic attempt with the same second stamp as
-                        # an earlier observation has an ambiguous ordering.
-                        same_second = api_budget.BudgetLedger(self.root / 'same-second-budget')
-                        server.setup.budget_ledger = same_second
-                        instant = api_budget._now().replace(microsecond=0)
-                        with patch('api_budget._now', return_value=instant):
-                            at = instant.isoformat(timespec='seconds').replace('+00:00', 'Z')
-                            cost_before_attempt = self.aggregate_fixture(same_second, period_end=at, observed_at=at)
-                            ident = same_second.begin('gpt-live-1', 'gpt-6-luna')
-                            same_second.finish(ident, {'connection_attempts': 1, 'finalization': 'closed',
-                                                       'usage_seconds': 12, 'backend_usage': []})
-                        later = instant + timedelta(seconds=2)
-                        with patch('api_budget._now', return_value=later):
-                            price_at = later.isoformat(timespec='seconds').replace('+00:00', 'Z')
-                            self.assertTrue(request('register-budget-plan', self.developer_plan_fixture(price_observed_at=price_at))['ok'])
-                            cost_before_attempt['records'] = [ident]
-                            ambiguous = request('reconcile-budget', cost_before_attempt)
-                            self.assertFalse(ambiguous['ok'])
-                            self.assertFalse(ambiguous['budget']['allowed'])
-                            self.assertEqual(ambiguous['budget']['reason'], 'reconciliation_unconfirmed')
-                            self.assertEqual(ambiguous['budget']['attempts'], 6)
+                        token = json.loads(ws.recv(timeout=3))['token']
+                        for action, value in (('register-budget-plan', plan), ('reconcile-budget', aggregate)):
+                            ws.send(json.dumps({'action':action,'token':token,'settings':value}))
+                            reply = json.loads(ws.recv(timeout=3))
+                            self.assertFalse(reply['ok']); self.assertNotIn('actual_total_usd', reply['budget'])
+                        self.assertFalse(ledger.directory.exists())
+                        runner.assert_not_called()
                 finally:
-                    release.set()
                     server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
+            ledger.register_plan(plan)
+            reloaded = api_budget.BudgetLedger(ledger.directory)
+            self.assertEqual(reloaded.snapshot()['plan_registration']['status'], 'registered')
+            self.assertFalse(reloaded.snapshot()['allowed'])
+            reloaded.reconcile(self.aggregate_fixture(reloaded))
+            self.assertTrue(reloaded.snapshot()['allowed'])
+            self.assertEqual(reloaded.snapshot()['actual_total_usd'], 2.0)
+            saved = (ledger.directory / 'ledger.json').read_bytes()
+            self.assertEqual(api_budget.BudgetLedger(ledger.directory).snapshot()['actual_total_usd'], 2.0)
+            self.assertEqual((ledger.directory / 'ledger.json').read_bytes(), saved)
 
         def test_developer_plan_firefox_mismatch_returns_to_dots_preparation(self):
-            """A fresh public plan must explain recovery, not suggest another cost entry."""
+            """Legacy Dots preparation remains blocked without another cost entry."""
             import base64
             from check_foolproof_ui import fixture, save_capture_exclusive
 
@@ -2508,8 +2632,9 @@ if __name__ == "__main__":
                                                ('reconcile-budget', lambda: self.aggregate_fixture(ledger))):
                         value = make_value()
                         ws.send(json.dumps({'action': action, 'token': token, 'settings': value}))
-                        self.assertTrue(json.loads(ws.recv(timeout=3))['ok'])
-                self.assertTrue(ledger.snapshot()['allowed'])
+                        self.assertFalse(json.loads(ws.recv(timeout=3))['ok'])
+                self.assertFalse(ledger.snapshot()['allowed'])
+                driver.click('#nav-settings')
                 driver.click('#api-panel summary')
                 driver.js("const e=document.querySelector('#api-mode');e.value='live';e.dispatchEvent(new Event('change'));return true")
                 driver.fill('#api-key', 'synthetic-recovery-key')
@@ -2517,14 +2642,11 @@ if __name__ == "__main__":
                 app.lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 5, 'prepare unavailable')
                 driver.click('#api-check')
                 app.lab.wait_for(lambda: server.setup.phase == 'prepared', 5, 'preparation unavailable')
-                app.lab.wait_for(lambda: '計画と' in driver.text('#api-start-reason'), 5, 'mismatch not rendered')
-                self.assertEqual(server.setup.snapshot()['budget']['reason'], 'settings_mismatch')
+                app.lab.wait_for(lambda: '開始できません' in driver.text('#api-start-reason'), 5, 'refusal not rendered')
+                self.assertEqual(server.setup.snapshot()['budget']['reason'], 'external_confirmation_required')
                 self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
                 self.assertEqual(seen, [])
-                reason = driver.text('#api-start-reason')
-                for step in ('取消・試験停止', 'Dotsと会話して試す', '手動確認', '4. 実AIの設定へ'):
-                    self.assertIn(step, reason)
-                self.assertNotIn('キーや設定の再入力だけでは解除されません', reason)
+                self.assertNotIn('開始ボタンを押すまで接続しません', driver.text('#api-start-reason'))
 
                 def capture(stage):
                     output = Path(os.environ.get('DENWAMATE_PLAN_RECOVERY_CAPTURES', self.root / 'recovery-captures'))
@@ -2551,16 +2673,17 @@ if __name__ == "__main__":
                 app.lab.wait_for(lambda: not driver.js("return document.querySelector('#dots-ai').disabled"), 5, 'manual steps not confirmed')
                 driver.click('#dots-ai')
                 driver.fill('#api-key', 'synthetic-recovery-key')
+                for ident in ('api-spec', 'api-live-consent', 'api-backend-consent'):
+                    if not driver.js(f"return document.querySelector('#{ident}').checked"): driver.click('#' + ident)
                 app.lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 5, 'recovery prepare unavailable')
                 driver.click('#api-check')
-                app.lab.wait_for(lambda: server.setup.phase == 'prepared' and not driver.js("return document.querySelector('#api-start').disabled"), 5, 'Dots preparation did not resolve mismatch')
-                self.assertEqual(ledger.snapshot()['actual_total_usd'], 2.0)
+                app.lab.wait_for(lambda: server.setup.phase == 'prepared', 5, 'Dots preparation did not complete')
+                self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
+                self.assertIsNone(ledger.snapshot()['actual_total_usd'])
                 self.assertEqual(ledger.snapshot()['attempts'], 5)
                 self.assertEqual(seen, [])  # Neither navigation nor readiness starts the runner.
                 capture('ready')
-                driver.click('#api-start')
-                app.lab.wait_for(lambda: server.setup.phase == 'finished', 5, 'synthetic runner did not finish')
-                self.assertEqual(seen, [('external-pcm', True, True)])
+                self.assertEqual(seen, [])
                 self.assertFalse(ledger.snapshot()['allowed'])
                 self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
 
@@ -2657,7 +2780,7 @@ if __name__ == "__main__":
                               elapsed=60, usage=60, source='passive')
             setup.prepare('owner', chosen)
             chosen.update(source='external-pcm', managed_audio=True, external_audio_consent=True)
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'settings_mismatch')
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with patch('api_setup.live_trial.run') as runner:
                 with self.assertRaises(ValueError): setup.start('owner')
                 runner.assert_not_called()
@@ -2703,68 +2826,56 @@ if __name__ == "__main__":
                 self.assertTrue(other.snapshot()['allowed'])
 
         def test_public_aggregate_plan_scope_failure_and_recovery(self):
-            """Public setup caller: aggregate evidence is not itself a spending plan."""
+            """Public rejection has no side effects; legacy ledger checks stay private."""
             from datetime import timedelta
             ledger = api_budget.BudgetLedger(self.root / 'budget-private')
             port = app.lab.reserve_port(socket.SOCK_STREAM)
             with app.run_server(self.mock_console(), port, setup_key_store=self.store,
-                                setup_history_store=ReceptionHistory(self.root / "history")) as server:
+                                setup_history_store=ReceptionHistory(self.root / 'history')) as server:
                 server.setup.budget_ledger = ledger
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:
                     with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
                         token = json.loads(ws.recv(timeout=3))['token']
-                        def request(action, value=None):
-                            body = {'action': action, 'token': token}
-                            if value is not None: body['settings'] = value
-                            ws.send(json.dumps(body, ensure_ascii=False))
-                            return json.loads(ws.recv(timeout=3))
-
                         fixture = self.aggregate_fixture(ledger)
-                        view = request('reconcile-budget', fixture)
-                        self.assertTrue(view['ok'])
-                        self.assertFalse(view['budget']['allowed'])
-                        self.assertEqual(view['budget']['reason'], 'plan_unconfirmed')
-                        self.assertEqual(view['budget']['actual_total_usd'], 2.0)
-                        self.assertIsNone(view['budget']['next_responses_estimate_usd'])
-
-                        # Only an already validated development plan with current
-                        # pricing and matching scope can be reused by this form.
-                        ledger.reconcile(self.budget_fixture(ledger))
-                        # The legacy plan has its own capture time. Reusing the
-                        # earlier aggregate across a wall-clock second would
-                        # falsely make this fixture's plan newer than its cost.
-                        fixture = self.aggregate_fixture(ledger)
-                        saved = request('reconcile-budget', fixture)
-                        self.assertTrue(saved['ok'])
-                        self.assertTrue(saved['budget']['allowed'])
-                        self.assertGreater(saved['budget']['next_responses_estimate_usd'], 0)
-                        for change in ({'history_included': False}, {'account_confirmed': False},
-                                       {'coverage_evidence': ''}, {'project': 'unknown'}, {'project': 'mixed'},
-                                       {'project': 'all-projects'}, {'project': '複数のproject'},
-                                       {'project': 'other-project'}, {'period_end': '2026-11-11T16:00:00Z'},
-                                       {'amount': '0.10'}, {'records': ['0' * 32]},
-                                       {'plan': {'input_tokens': 1}}):
-                            with self.subTest(change=change):
-                                refused = request('reconcile-budget', {**fixture, **change})
-                                self.assertFalse(refused['ok'])
-                                self.assertFalse(refused['budget']['allowed'])
-                                self.assertEqual(refused['budget']['reason'], 'reconciliation_unconfirmed')
-                                self.assertTrue(request('reconcile-budget', fixture)['budget']['allowed'])
-                        with patch('api_budget._now', return_value=api_budget._now() + timedelta(hours=25)):
-                            self.assertEqual(request('status')['budget']['reason'], 'stale')
-                            self.assertFalse(request('reconcile-budget', fixture)['ok'])
-                        self.assertFalse(ledger.snapshot()['allowed'])
-                        self.assertTrue(request('reconcile-budget', self.aggregate_fixture(ledger))['budget']['allowed'])
-                        with patch('api_budget.os.replace', side_effect=OSError('fixture failure')):
-                            self.assertFalse(request('reconcile-budget', self.aggregate_fixture(ledger))['ok'])
-                        self.assertEqual(api_budget.BudgetLedger(ledger.directory).snapshot()['reason'], 'reconciliation_unconfirmed')
-                        self.assertTrue(request('reconcile-budget', self.aggregate_fixture(ledger))['budget']['allowed'])
-                        self.assertTrue(request('reconcile-budget', self.aggregate_fixture(ledger, amount='36.00'))['ok'])
-                        self.assertEqual(ledger.snapshot()['reason'], 'insufficient')
-                        self.assertFalse(ledger.snapshot()['allowed'])
+                        def files():
+                            return {p.name:p.read_bytes() for p in ledger.directory.iterdir() if p.is_file()} if ledger.directory.exists() else {}
+                        before = files()
+                        ws.send(json.dumps({'action':'reconcile-budget', 'token':token, 'settings':fixture}, ensure_ascii=False))
+                        reply = json.loads(ws.recv(timeout=3))
+                        self.assertFalse(reply['ok'])
+                        self.assertNotIn('actual_total_usd', reply['budget'])
+                        self.assertEqual(before, files())
                 finally:
                     server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
+            ledger.reconcile(fixture)
+            view = ledger.snapshot()
+            self.assertFalse(view['allowed']); self.assertEqual(view['reason'], 'plan_unconfirmed')
+            self.assertEqual(view['actual_total_usd'], 2.0)
+            ledger.reconcile(self.budget_fixture(ledger))
+            fixture = self.aggregate_fixture(ledger)
+            ledger.reconcile(fixture)
+            self.assertTrue(ledger.snapshot()['allowed'])
+            for change in ({'history_included': False}, {'account_confirmed': False}, {'coverage_evidence': ''},
+                           {'project': 'unknown'}, {'project': 'mixed'}, {'project': 'all-projects'},
+                           {'project': '複数のproject'}, {'project': 'other-project'},
+                           {'period_end': '2026-11-11T16:00:00Z'}, {'amount': '0.10'},
+                           {'records': ['0' * 32]}, {'plan': {'input_tokens': 1}}):
+                with self.subTest(change=change):
+                    with self.assertRaises(ValueError): ledger.reconcile({**fixture, **change})
+                    self.assertEqual(ledger.snapshot()['reason'], 'reconciliation_unconfirmed')
+                    ledger.reconcile(fixture)
+                    self.assertTrue(ledger.snapshot()['allowed'])
+            with patch('api_budget._now', return_value=api_budget._now() + timedelta(hours=25)):
+                self.assertEqual(ledger.snapshot()['reason'], 'stale')
+                with self.assertRaises(ValueError): ledger.reconcile(fixture)
+            ledger.reconcile(self.aggregate_fixture(ledger))
+            with patch('api_budget.os.replace', side_effect=OSError('fixture failure')):
+                with self.assertRaises(OSError): ledger.reconcile(self.aggregate_fixture(ledger))
+            self.assertEqual(api_budget.BudgetLedger(ledger.directory).snapshot()['reason'], 'reconciliation_unconfirmed')
+            ledger.reconcile(self.aggregate_fixture(ledger, amount='36.00'))
+            self.assertEqual(ledger.snapshot()['reason'], 'insufficient')
+            self.assertFalse(ledger.snapshot()['allowed'])
 
         def test_aggregate_new_attempt_pending_conflict_and_atomic_admission(self):
             from datetime import timedelta
@@ -2886,99 +2997,54 @@ if __name__ == "__main__":
                 self.assertEqual(ledger.snapshot()['reason'], 'pending')
 
         def test_partial_usage_bound_refusal_preserves_public_cost_observation(self):
+            """Partial usage bounds stay private; public writes never create observations."""
             from datetime import timedelta
-
-            class PartialUsageAudioFixture:
-                phase = 'idle'
-                def snapshot(self): return {'phase': self.phase}
-                def prepare(self): self.phase = 'prepared'
-                def arm_desktop(self): pass
-                def usable(self): return self.phase == 'prepared'
-                def release(self): self.phase = 'idle'
-
             cases = (
                 ('input-from-total', 'unconfirmed', {'total_tokens': 900000, 'output_tokens': 1}, 922000, False),
                 ('output-from-total', 'unconfirmed', {'total_tokens': 1200, 'input_tokens': 100}, 922000, False),
                 ('total-without-split', 'unconfirmed', {'total_tokens': 3125}, 922000, False),
-                ('cache-input-floor', 'unconfirmed', {'input_tokens_details': {
-                    'cached_tokens': 1100, 'cache_write_tokens': 1100}}, 922000, False),
+                ('cache-input-floor', 'unconfirmed', {'input_tokens_details': {'cached_tokens': 1100, 'cache_write_tokens': 1100}}, 922000, False),
                 ('closed-plan-input-floor', 'closed', {'total_tokens': 900000, 'output_tokens': 1}, 2100, False),
                 ('consistent-partial', 'unconfirmed', {'total_tokens': 3000, 'output_tokens': 1000,
-                    'input_tokens_details': {'cached_tokens': 900, 'cache_write_tokens': 1000}}, 2100, True),
-            )
+                    'input_tokens_details': {'cached_tokens': 900, 'cache_write_tokens': 1000}}, 2100, True))
             port = app.lab.reserve_port(socket.SOCK_STREAM)
             with app.run_server(self.mock_console(), port, setup_key_store=self.store,
-                                setup_history_store=ReceptionHistory(self.root / 'history')) as server:
-                server.setup.audio = PartialUsageAudioFixture()
+                                setup_history_store=ReceptionHistory(self.root / 'partial-history')) as server:
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:
                     with connect(f'ws://127.0.0.1:{port}/setup', origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
                         token = json.loads(ws.recv(timeout=3))['token']
-                        def request(action, value=None):
-                            body = {'action': action, 'token': token}
-                            if value is not None: body['settings'] = value
-                            ws.send(json.dumps(body))
-                            return json.loads(ws.recv(timeout=3))
-
                         for name, finalization, usage, plan_input, accepted in cases:
                             with self.subTest(usage=name):
                                 ledger = api_budget.BudgetLedger(self.root / name)
                                 server.setup.budget_ledger = ledger
-                                before = api_budget._now() - timedelta(seconds=10)
-                                before_at = before.isoformat(timespec='seconds').replace('+00:00', 'Z')
-                                raw = {'reason': 'test-stop', 'connection_attempts': 1,
-                                       'finalization': finalization, 'usage_seconds': 12,
-                                       'backend_usage': [{'response_id': 'fixture-' + name, 'usage': usage}]}
-                                with patch('api_budget._now', return_value=before), \
-                                        patch('api_setup.live_trial.run', return_value=raw) as runner:
-                                    self.assertTrue(request('register-budget-plan', self.developer_plan_fixture(
-                                        input_tokens=922000, price_observed_at=before_at))['ok'])
-                                    self.assertTrue(request('reconcile-budget', self.aggregate_fixture(
-                                        ledger, period_end=before_at, observed_at=before_at))['budget']['allowed'])
-                                    self.assertTrue(request('audio-prepare')['ok'])
-                                    self.assertTrue(request('prepare', settings(model='gpt-live-1', voice='harema',
-                                        backend_model='gpt-6-luna', elapsed=300, usage=420, source='external-pcm',
-                                        managed_audio=True, external_audio_consent=True))['ok'])
-                                    self.assertTrue(request('start')['ok'])
-                                    server.setup.thread.join(3)
-                                    self.assertFalse(server.setup.thread.is_alive())
-                                    self.assertEqual(runner.call_count, 1)
-                                original = request('status')['result']
+                                with patch('api_budget._now', return_value=api_budget._now() - timedelta(seconds=10)):
+                                    ident = ledger.begin('gpt-live-1','gpt-6-luna')
+                                    ledger.finish(ident, {'reason':'test-stop','connection_attempts':1,'finalization':finalization,
+                                        'usage_seconds':12,'backend_usage':[{'response_id':'fixture-'+name,'usage':usage}]})
                                 observed = api_budget._now()
-                                at = observed.isoformat(timespec='seconds').replace('+00:00', 'Z')
-                                with patch('api_budget._now', return_value=observed):
-                                    cost = self.aggregate_fixture(ledger, amount='28.40', period_end=at, observed_at=at)
-                                    saved = request('reconcile-budget', cost)
-                                    self.assertTrue(saved['ok'])
-                                    self.assertEqual(saved['phase'], 'finished')
-                                    self.assertEqual(saved['result'], original)
-                                    self.assertEqual(saved['budget']['actual_total_usd'], 28.4)
-                                    self.assertFalse(saved['budget']['allowed'])
-                                    references = saved['budget']['record_references']
-                                    self.assertEqual(references[0]['finalization'], finalization)
-                                    self.assertTrue(saved['budget']['attempt_observations'][0]['response_records_partial'])
-                                    self.assertTrue(request('reset')['ok'])
-                                    extras = ({'unconfirmed_bounds': [self.unconfirmed_bound_fixture(
-                                        references[0]['id'], observed_at=at)]} if finalization == 'unconfirmed' else {})
-                                    registered = request('register-budget-plan', self.developer_plan_fixture(
-                                        input_tokens=plan_input, price_observed_at=at, **extras))
-                                    self.assertEqual(registered['ok'], accepted)
-                                    # Neither a rejected bound nor another cost entry may erase the
-                                    # observation, rewrite termination, or revive the previous plan.
-                                    self.assertEqual(registered['budget']['actual_total_usd'], 28.4)
-                                    self.assertEqual(registered['budget']['record_references'], references)
-                                    current = request('reconcile-budget', cost)
-                                    self.assertTrue(current['ok'])
-                                    self.assertEqual(current['budget']['allowed'], accepted)
-                                    self.assertEqual(current['budget']['actual_total_usd'], 28.4)
-                                    self.assertEqual(current['budget']['record_references'], references)
-                                    if not accepted:
-                                        self.assertTrue(request('prepare', settings(model='gpt-live-1', voice='harema',
-                                            backend_model='gpt-6-luna', elapsed=60, usage=60))['ok'])
-                                        with patch('api_setup.live_trial.run') as refused_runner:
-                                            self.assertFalse(request('start')['ok'])
-                                            refused_runner.assert_not_called()
-                                        self.assertTrue(request('cancel')['ok'])
+                                at = observed.isoformat(timespec='seconds').replace('+00:00','Z')
+                                cost = self.aggregate_fixture(ledger, amount='28.40', period_end=at, observed_at=at)
+                                before = (ledger.directory / 'ledger.json').read_bytes()
+                                ws.send(json.dumps({'action':'reconcile-budget','token':token,'settings':cost}))
+                                self.assertFalse(json.loads(ws.recv(timeout=3))['ok'])
+                                self.assertEqual((ledger.directory / 'ledger.json').read_bytes(), before)
+                                ledger.reconcile(cost)
+                                view = ledger.snapshot()
+                                self.assertEqual(view['actual_total_usd'], 28.4)
+                                self.assertTrue(view['attempt_observations'][0]['response_records_partial'])
+                                references = view['record_references']
+                                self.assertEqual(references[0]['finalization'], finalization)
+                                extras = ({'unconfirmed_bounds':[self.unconfirmed_bound_fixture(ident, observed_at=at)]}
+                                          if finalization == 'unconfirmed' else {})
+                                plan = self.developer_plan_fixture(input_tokens=plan_input, price_observed_at=at, **extras)
+                                if accepted: ledger.register_plan(plan)
+                                else:
+                                    with self.assertRaises(ValueError): ledger.register_plan(plan)
+                                self.assertEqual(ledger.snapshot()['actual_total_usd'], 28.4)
+                                self.assertEqual(ledger.snapshot()['record_references'], references)
+                                ledger.reconcile(cost)
+                                self.assertEqual(ledger.snapshot()['allowed'], accepted)
                 finally:
                     server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
 
@@ -3158,7 +3224,7 @@ if __name__ == "__main__":
         def test_budget_unknown_boundary_and_paid_start(self):
             ledger = api_budget.BudgetLedger(self.root / "budget-private")
             budget = ledger.snapshot()
-            self.assertEqual(budget['limit_usd'], 35)
+            self.assertEqual(budget['limit_usd'], 30)
             self.assertEqual(budget["attempts"], 5)
             self.assertEqual(budget["live_usage_seconds"], [None, 0, 54, 54, 54])
             self.assertEqual(budget["observed_live_estimate_usd"], .135)
@@ -3169,16 +3235,16 @@ if __name__ == "__main__":
             self.assertFalse(api_budget.decide(None, 0)["allowed"])
             self.assertFalse(api_budget.decide(0, None)["allowed"])
             self.assertFalse(api_budget.decide(float('nan'), .05)["allowed"])
-            self.assertTrue(api_budget.decide('33.95', '.05')["allowed"])
-            self.assertFalse(api_budget.decide('33.96', '.05')["allowed"])
-            self.assertEqual(api_budget.decide('33.96', '.05')["shortfall_usd"], .01)
+            self.assertTrue(api_budget.decide('28.95', '.05')["allowed"])
+            self.assertFalse(api_budget.decide('28.96', '.05')["allowed"])
+            self.assertEqual(api_budget.decide('28.96', '.05')["shortfall_usd"], .01)
             setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
             for invalid in (settings(elapsed=421), settings(usage=421), settings(elapsed=True), settings(usage=10**400)):
                 with self.assertRaises(ValueError): setup.prepare("owner", invalid)
                 self.assertEqual(setup.phase, "idle")
             setup.prepare("owner", settings(elapsed=60, usage=60))
-            # An incompatible setting cannot conceal the independent unknown-cost stop.
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'unreconciled')
+            # The public legacy route requires the external confirmation contract.
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with patch("api_setup.live_trial.run") as runner:
                 with self.assertRaises(ValueError): setup.start("owner")
                 runner.assert_not_called()
@@ -3207,7 +3273,7 @@ if __name__ == "__main__":
             self.assertGreater(view['next_responses_estimate_usd'], 0)
             self.assertFalse(view['monetary_cap_guaranteed'])
             live, responses, delayed = api_budget._projection(fixture)
-            boundary = Decimal('35') - api_budget.RESERVE - live - responses - delayed
+            boundary = Decimal('30') - api_budget.RESERVE - live - responses - delayed
             exact = {**fixture, 'amount': str(boundary)}
             ledger.reconcile(exact)
             self.assertTrue(ledger.snapshot()['allowed'])
@@ -3289,22 +3355,12 @@ if __name__ == "__main__":
                                 self.assertLess(len(raw.encode('utf-8')), api_budget.MAX_BYTES)
                             ws.send(raw)
                             return json.loads(ws.recv(timeout=3))
-                        saved = request('reconcile-budget', fixture)
-                        self.assertTrue(saved['ok'])
-                        self.assertEqual(saved['budget']['actual_total_usd'], 2.01)
-                        self.assertTrue(saved['budget']['allowed'])
-                        # A schema rejection must reach the ledger's dirty marker,
-                        # not drop the socket and retain the old eligible amount.
-                        rejected = request('reconcile-budget', {**fixture, 'price_confirmed': False})
-                        self.assertFalse(rejected['ok'])
-                        self.assertFalse(rejected['budget']['allowed'])
-                        self.assertEqual(rejected['budget']['reason'], 'reconciliation_unconfirmed')
-                        saved = request('reconcile-budget', {**fixture, 'amount': '36.00'})
-                        self.assertTrue(saved['ok'])
-                        self.assertEqual(saved['budget']['actual_total_usd'], 36)
-                        self.assertEqual(saved['budget']['reason'], 'insufficient')
-                        self.assertFalse(saved['budget']['allowed'])
-                        self.assertFalse(api_budget.BudgetLedger(ledger.directory).snapshot()['allowed'])
+                        before = {p.name: p.read_bytes() for p in ledger.directory.iterdir() if p.is_file()}
+                        for value in (fixture, {**fixture, 'price_confirmed': False}, {**fixture, 'amount': '36.00'}):
+                            rejected = request('reconcile-budget', value)
+                            self.assertFalse(rejected['ok'])
+                            self.assertNotIn('actual_total_usd', rejected['budget'])
+                        self.assertEqual(before, {p.name: p.read_bytes() for p in ledger.directory.iterdir() if p.is_file()})
                         self.assertTrue(request('prepare', settings(model='gpt-live-1', voice='harema',
                             backend_model='gpt-6-luna', elapsed=60))['ok'])
                         with patch('api_setup.live_trial.run') as runner:
@@ -3349,26 +3405,29 @@ if __name__ == "__main__":
             self.assertTrue(restarted.snapshot()['allowed'])
 
         def test_paid_plan_applies_to_captured_settings_not_later_mutations(self):
+            from datetime import datetime, timezone
+            clock = patch('api_budget._now', return_value=datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc))
+            clock.start(); self.addCleanup(clock.stop)
             ledger = api_budget.BudgetLedger(self.root / 'budget-private')
-            ledger.reconcile(self.budget_fixture(ledger))
-            ledger.reconcile(self.aggregate_fixture(ledger))
             setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
             values = settings(model='gpt-live-1', voice='wrong-voice', backend_model='gpt-6-luna', elapsed=60)
             setup.prepare('owner', values)
             values['voice'] = 'harema'
-            self.assertEqual(setup.snapshot()['budget']['reason'], 'settings_mismatch')
+            self.assertEqual(setup.snapshot()['budget']['reason'], 'external_confirmation_required')
             with patch('api_setup.live_trial.run') as runner:
                 with self.assertRaises(ValueError): setup.start('owner')
                 runner.assert_not_called()
             self.assertEqual(ledger.snapshot()['attempts'], 5)
             setup.cancel('owner')
-            current = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna', elapsed=300, usage=420)
+            current = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna', elapsed=300, usage=420,
+                source='external-pcm', external_audio_consent=True, managed_audio=False, browser_audio=True,
+                budget_mode='external-self-confirmation', external_cost_confirmed=True)
             setup.prepare('owner', current)
             current.update(model='changed-after-capture', voice='wrong-voice', elapsed=10)
             self.assertTrue(setup.snapshot()['budget']['allowed'])
             result = {'reason': 'test-stop', 'finalization': 'not-started', 'connection_attempts': 0, 'backend_usage': []}
             with patch('api_setup.live_trial.run', return_value=result) as runner:
-                setup.start('owner'); setup.thread.join(3)
+                setup.start('owner', nonce=setup.preparation_nonce); setup.thread.join(3)
             self.assertFalse(setup.thread.is_alive())
             self.assertEqual(runner.call_count, 1)
             captured = runner.call_args.args[0]
@@ -3481,6 +3540,9 @@ if __name__ == "__main__":
             self.assertIsNone(api_budget.BudgetLedger(directory).snapshot()["live_usage_seconds"][-1])
 
         def test_budget_paid_runner_intent_concurrency_and_failed_write(self):
+            from datetime import datetime, timezone
+            clock = patch('api_budget._now', return_value=datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc))
+            clock.start(); self.addCleanup(clock.stop)
             directory = self.root / "budget-private"
             ledger1 = api_budget.BudgetLedger(directory)
             ledger2 = api_budget.BudgetLedger(directory)
@@ -3495,18 +3557,20 @@ if __name__ == "__main__":
                 return {"reason": "test-stop", "connection_attempts": 1, "finalization": "closed",
                         "usage_seconds": 12, "backend_usage": [{"response_id": "response-fixture",
                             "usage": {"input_tokens": 9, "output_tokens": 3}}]}
-            ledger1.reconcile(self.budget_fixture(ledger1))
-            first_settings = settings(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", elapsed=300, usage=420)
+            first_settings = settings(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", elapsed=300, usage=420,
+                                      source='external-pcm', external_audio_consent=True, managed_audio=False, browser_audio=True,
+                                      budget_mode='external-self-confirmation', external_cost_confirmed=True)
+            second_settings = dict(first_settings)
             first.prepare("first", first_settings)
             first_settings.update(model="different-after-preparation", backend_model="different-backend")
-            second.prepare("second", settings(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", elapsed=300, usage=420))
-            # The synthetic runner proves the actual reconciled admission; no real connector runs.
+            second.prepare("second", second_settings)
+            # The synthetic runner proves the externally confirmed admission; no real connector runs.
             try:
                 with patch("api_setup.live_trial.run", side_effect=runner):
-                    first.start("first")
+                    first.start("first", nonce=first.preparation_nonce)
                     self.assertTrue(entered.wait(3))
                     with self.assertRaisesRegex(ValueError, "budget is unresolved"):
-                        second.start("second")
+                        second.start("second", nonce=second.preparation_nonce)
                     self.assertEqual(len(seen), 1)
             finally:
                 release.set()
@@ -3529,7 +3593,7 @@ if __name__ == "__main__":
                     ledger1.finish(third, {"usage_seconds": 60})
             self.assertEqual(api_budget.BudgetLedger(directory).snapshot()["pending_attempts"], 1)
             with self.assertRaises(ValueError): ledger2.begin("gpt-live-1", "gpt-6-luna")
-            self.assertEqual(sorted(p.name for p in directory.iterdir()), ["active", "ledger.json", "ledger.lock"])
+            self.assertEqual(sorted(p.name for p in directory.iterdir()), ["active", "external-self-confirmation-v1", "ledger.json", "ledger.lock"])
 
         def test_budget_directory_sync_failure_after_replace_remains_pending(self):
             ledger = api_budget.BudgetLedger(self.root / 'budget-private')
@@ -3570,16 +3634,20 @@ if __name__ == "__main__":
             self.assertEqual(target.read_text(), "untouched")
 
         def test_paid_runner_record_failure_keeps_pending_and_hides_exception(self):
+            from datetime import datetime, timezone
+            clock = patch('api_budget._now', return_value=datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc))
+            clock.start(); self.addCleanup(clock.stop)
             ledger = api_budget.BudgetLedger(self.root / 'budget-private')
             setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
-            ledger.reconcile(self.budget_fixture(ledger))
-            setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna', elapsed=300, usage=420))
+            setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna', elapsed=300, usage=420,
+                source='external-pcm', external_audio_consent=True, managed_audio=False, browser_audio=True,
+                budget_mode='external-self-confirmation', external_cost_confirmed=True))
             key_input = setup.prepared[1]
             result = {'reason': 'test-stop', 'finalization': 'closed', 'connection_attempts': 1,
                       'usage_seconds': 10, 'backend_usage': []}
             with patch.object(ledger, 'finish', side_effect=OSError('synthetic-key')), \
                  patch('api_setup.live_trial.run', return_value=result):
-                setup.start('owner')
+                setup.start('owner', nonce=setup.preparation_nonce)
                 setup.thread.join(3)
             self.assertFalse(setup.thread.is_alive())
             self.assertIsNone(key_input.key)
@@ -3589,7 +3657,7 @@ if __name__ == "__main__":
             with self.assertRaises(ValueError): ledger.begin('gpt-live-1', 'gpt-6-luna')
 
         def test_public_budget_snapshot_and_firefox_failure_display(self):
-            from datetime import timedelta
+            from datetime import datetime, timedelta, timezone
             from check_browser import Driver
             from check_foolproof_ui import require_firefox_fixture
             require_firefox_fixture()
@@ -3621,7 +3689,8 @@ if __name__ == "__main__":
                     capability = driver.request('/session', {"capabilities": {"alwaysMatch": {"browserName": "firefox",
                         "moz:firefoxOptions": {"binary": str(firefox_binary), "args": ["-headless"]}}}})
                     driver.session = capability['sessionId']
-                    with app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                    with patch('api_budget._now', return_value=datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc)), \
+                         app.run_server(self.mock_console(), port, setup_key_store=self.store,
                                         setup_history_store=ReceptionHistory(self.root / "history")) as server:
                         server.setup.budget_ledger = ledger
                         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -3629,15 +3698,16 @@ if __name__ == "__main__":
                         try:
                             with connect(f"ws://127.0.0.1:{port}/setup", origin=origin, proxy=None) as ws:
                                 hello = json.loads(ws.recv(timeout=3))
-                                self.assertEqual((hello['budget']['attempts'], hello['budget']['observed_responses']['partial']), (6, 1))
-                                self.assertFalse(hello['budget']['allowed'])
+                                self.assertNotIn('attempts', hello['budget'])
+                                self.assertNotIn('observed_responses', hello['budget'])
+                                self.assertEqual(hello['budget']['reason'], 'external_confirmation')
                                 ws.send(json.dumps({"token": hello['token'], "action": "prepare", "settings": settings()}))
                                 self.assertTrue(json.loads(ws.recv(timeout=3))['ok'])
                                 driver.call('/url', {"url": origin + '/'})
-                                app.lab.wait_for(lambda: '試行記録 6 件' in driver.text('#api-budget'), 8, "budget not rendered")
+                                app.lab.wait_for(lambda: '開始できません' in driver.text('#api-start-reason'), 8, "start refusal not rendered")
+                                self.assertTrue(driver.js("return !document.querySelector('#api-budget,#budget-panel,[id^=budget-]')"))
                                 self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
-                                # Render the same risk data returned by the public setup,
-                                # without changing the earlier observation or browser controls.
+                                # Risk data remain in the backend but are not rendered in the user UI.
                                 risk_ledger = api_budget.BudgetLedger(self.root / 'browser-historical-risk')
                                 with patch('api_budget._now', return_value=api_budget._now() - timedelta(seconds=20)):
                                     old = risk_ledger.begin('gpt-live-1', 'gpt-6-luna')
@@ -3649,25 +3719,22 @@ if __name__ == "__main__":
                                     price_observed_at=at, historical_risk=self.historical_risk_fixture(observation))
                                 risk_ledger.register_plan(plan); risk_ledger.reconcile(observation)
                                 server.setup.budget_ledger = risk_ledger
-                                app.lab.wait_for(lambda: '過去の仮定付き引当' in driver.text('#api-budget'), 8, 'risk not rendered')
-                                text = driver.text('#api-budget')
-                                self.assertIn('上限の証明ではなく未反映も不明', text)
-                                self.assertIn('停止後余裕', text); self.assertIn('残高ではない', text)
-                                self.assertIn('次回Live', text); self.assertIn('既存余裕', text)
+                                self.assertTrue(risk_ledger.snapshot()['allowed'])
+                                self.assertNotIn('過去の仮定付き引当', driver.js('return document.body.innerText'))
                                 server.setup.budget_ledger = ledger
                                 ledger.begin('gpt-live-1', 'gpt-6-luna')
-                                app.lab.wait_for(lambda: '費用記録が未完了' in driver.text('#api-budget'), 8, "pending budget not rendered")
+                                self.assertEqual(ledger.external_snapshot()['reason'], 'pending')
+                                self.assertEqual(server.setup.snapshot()['budget']['reason'], 'external_confirmation_required')
                                 self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
                                 (ledger.directory / 'ledger.json').write_text('{broken')
-                                app.lab.wait_for(lambda: '予算記録を確認できません' in driver.text('#api-budget'), 8, "budget error not rendered")
+                                self.assertEqual(ledger.external_snapshot()['reason'], 'unavailable')
+                                self.assertNotIn('ledger_status', server.setup.snapshot()['budget'])
                                 self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
-                                # A portable console with no inherited history must
-                                # display a distinct refusal, not an empty campaign.
+                                # Missing inherited history remains a distinct backend refusal.
                                 with patch.dict(os.environ, {'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1'}), \
                                         patch.object(api_budget, 'DEFAULT_DIRECTORY', self.root / 'missing-prior-budget'):
                                     server.setup.budget_ledger = api_budget.BudgetLedger()
-                                app.lab.wait_for(lambda: '過去の費用記録を引き継げていません' in driver.text('#api-budget'),
-                                                 8, "prior history refusal not rendered")
+                                self.assertEqual(server.setup.snapshot()['budget']['reason'], 'external_confirmation_required')
                                 self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
                                 view = server.setup.budget_ledger.snapshot()
                                 self.assertEqual((view['reason'], view['attempts'], view['actual_total_usd']),
@@ -3685,7 +3752,8 @@ if __name__ == "__main__":
 
         def test_budget_form_real_firefox_pc_narrow_and_public_start(self):
             import base64
-            from datetime import datetime, timedelta, timezone
+            import plan_browser_trial
+            from datetime import datetime, timezone
             from check_browser import Driver
             from check_foolproof_ui import save_capture_exclusive
             from check_foolproof_ui import require_firefox_fixture
@@ -3717,22 +3785,20 @@ if __name__ == "__main__":
                     cap = driver.request('/session', {'capabilities': {'alwaysMatch': {'browserName': 'firefox',
                         'webSocketUrl': True, 'moz:firefoxOptions': {'binary': str(firefox_binary), 'args': ['-headless']}}}})
                     driver.session, driver.bidi_url = cap['sessionId'], cap['capabilities']['webSocketUrl']
-                    earlier = (api_budget._now() - timedelta(seconds=10)).isoformat(timespec='seconds').replace('+00:00', 'Z')
                     with app.run_server(self.mock_console(), port, setup_key_store=self.store,
                                         setup_history_store=ReceptionHistory(self.root / "history")) as server, \
-                         patch('api_setup.live_trial.run', side_effect=runner), \
-                         patch('api_budget._stamp', return_value=earlier):
+                         patch('api_budget._now', return_value=datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc)), \
+                         patch('api_setup.live_trial.run', side_effect=runner):
                         server.setup.budget_ledger = ledger
                         thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                         try:
                             driver.viewport(1360, 1000)
                             driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
+                            driver.click('#nav-settings')
                             driver.click('#api-panel summary')
                             driver.js("const e=document.querySelector('#api-mode');e.value='live';e.dispatchEvent(new Event('change'));return true")
-                            self.assertIn('累積35米ドル', driver.js("return document.querySelector('#api-fields').textContent"))
-                            app.lab.wait_for(lambda: '累積上限 $35' in driver.text('#api-budget'), 8, 'current budget limit missing')
-                            driver.click('#budget-panel summary')
-                            app.lab.wait_for(lambda: not driver.js("return document.querySelector('#budget-save').disabled"), 8, 'budget form unavailable')
+                            app.lab.wait_for(lambda: driver.js("return document.querySelector('#api-start').disabled"), 8, 'start refusal unavailable')
+                            self.assertTrue(driver.js("return !document.querySelector('#api-budget,#budget-panel,[id^=budget-]')"))
                             # Routine checks must not overwrite retained evidence.
                             # A caller may explicitly select a capture directory.
                             capture_dir = os.environ.get('DENWAMATE_BUDGET_CAPTURE_DIR')
@@ -3740,125 +3806,40 @@ if __name__ == "__main__":
                                        os.environ.get('DENWAMATE_TRANSIENT_CAPTURES') != '1' else
                                        self.root / 'budget-captures')
                             archive.mkdir(parents=True, exist_ok=True)
-                            for width, name in ((1360, 'desktop'), (390, '390')):
-                                driver.viewport(width, 1000)
-                                self.assertTrue(driver.js('return document.documentElement.scrollWidth <= innerWidth'))
-                                driver.js("document.querySelector('#budget-panel').scrollIntoView();return true")
-                                save_capture_exclusive(archive / f'budget-first-{name}.png', base64.b64decode(driver.call('/screenshot')))
-                            driver.viewport(1360, 1000)
-                            now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
-                            values = {'budget-org': 'fixture-org', 'budget-project': 'fixture-project',
-                                      'budget-amount': '2.00'}
-                            for ident, value in values.items(): driver.fill('#' + ident, value)
-                            dates = {'budget-start': '2026-11-10T00:00', 'budget-end': now, 'budget-observed': now}
-                            for ident, value in dates.items():
-                                driver.js(f"document.getElementById({json.dumps(ident)}).value={json.dumps(value)};return true")
-                            # Method correction: shared aggregate evidence replaces
-                            # five manufactured timestamps and technical estimates,
-                            # while missing inclusion still fails closed.
-                            self.assertTrue(driver.js("return !document.querySelector('#budget-input,#budget-calls,#budget-history-1-time')"))
-                            self.assertTrue(driver.js("return document.querySelector('#budget-panel a').href === 'https://platform.openai.com/usage'"))
-                            driver.click('#budget-account-confirmed'); driver.click('#budget-history-included')
-                            driver.click('#budget-save')
-                            app.lab.wait_for(lambda: '照合できません' in driver.text('#budget-message'), 8, 'missing aggregate evidence was not rejected')
+                            def capture(first, second):
+                                for width, filename in ((1360, first), (390, second)):
+                                    driver.viewport(width, 1000)
+                                    self.assertTrue(driver.js('return document.documentElement.scrollWidth <= innerWidth'))
+                                    driver.js("document.querySelector('#api-panel').scrollIntoView();return true")
+                                    save_capture_exclusive(archive / filename, base64.b64decode(driver.call('/screenshot')))
+                                driver.viewport(1360, 1000)
+                            capture('budget-first-desktop.png', 'budget-first-390.png')
                             self.assertFalse(ledger.snapshot()['allowed'])
-                            driver.fill('#budget-coverage-evidence', 'Fixture dashboard rows for all five trials and the same project were checked')
-                            driver.click('#budget-save')
-                            app.lab.wait_for(lambda: '集計観測の照合を保存' in driver.text('#budget-message'), 8, 'form save failed')
-                            app.lab.wait_for(lambda: '開発側の計画未確認' in driver.text('#api-start-reason'), 8, 'missing plan was not explained')
-                            self.assertIn('開発側の計画未確認', driver.text('#budget-message'))
-                            self.assertEqual(ledger.snapshot()['reason'], 'plan_unconfirmed')
-                            self.assertEqual(ledger.snapshot()['actual_total_usd'], 2.0)
                             self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
-                            for width, name in ((1360, 'desktop'), (390, '390')):
-                                driver.viewport(width, 1000)
-                                driver.js("document.querySelector('#budget-message').scrollIntoView({block:'center'});return true")
-                                self.assertTrue(driver.js("return document.querySelector('#budget-message').checkVisibility()"))
-                                save_capture_exclusive(archive / f'budget-no-plan-{name}.png', base64.b64decode(driver.call('/screenshot')))
-                            driver.viewport(1360, 1000)
-                            # A separate developer-established fixture plan, not
-                            # a user guess, enables the same ordinary UI flow.
-                            ledger.reconcile(self.budget_fixture(ledger))
-                            now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
-                            for ident in ('budget-end', 'budget-observed'):
-                                driver.js(f"document.getElementById({json.dumps(ident)}).value={json.dumps(now)};return true")
-                            driver.click('#budget-save')
-                            app.lab.wait_for(lambda: ledger.snapshot()['allowed'], 8, 'applicable plan was not reused')
-                            self.assertTrue(ledger.snapshot()['allowed'])
-                            app.lab.wait_for(lambda: '想定上は計画内' in driver.text('#budget-message'), 8, 'result not visible beside the action')
-                            for width, filename in ((1360, 'budget-form-desktop.png'), (390, 'budget-form-390.png')):
-                                driver.viewport(width, 1000)
-                                self.assertTrue(driver.js('return document.documentElement.scrollWidth <= innerWidth'))
-                                if width == 390:
-                                    driver.js("const e=document.querySelector('#budget-source');e.value='csv-view';e.dispatchEvent(new Event('change'));return true")
-                                    driver.fill('#budget-amount', '2.01')
-                                    driver.click('#budget-save')
-                                    app.lab.wait_for(lambda: ledger.snapshot()['actual_total_usd'] == 2.01, 8, 'narrow form save failed')
-                                    self.assertEqual(ledger.snapshot()['reconciliation']['source'], 'csv-view')
-                                driver.js("document.querySelector('#budget-panel').scrollIntoView();return true")
-                                save_capture_exclusive(archive / filename, base64.b64decode(driver.call('/screenshot')))
-                                driver.js("document.querySelector('#budget-save').scrollIntoView({block:'end'});return true")
-                                plan_name = 'budget-plan-desktop.png' if width == 1360 else 'budget-plan-390.png'
-                                save_capture_exclusive(archive / plan_name, base64.b64decode(driver.call('/screenshot')))
-                            # Ordinary controls, without opening technical settings.
-                            # Replace the runner before any key or network is used.
-                            self.assertFalse(driver.js("return document.querySelector('#api-technical').open"))
+                            capture('budget-no-plan-desktop.png', 'budget-no-plan-390.png')
+
+                            # Legacy CLI submission cannot stand in for self-confirmation.
+                            plan = self.developer_plan_fixture()
+                            plan.pop('conditions')
+                            observation = self.aggregate_fixture(ledger)
+                            with self.assertRaises(ValueError): plan_browser_trial.submit(port, plan, observation)
+                            capture('budget-form-desktop.png', 'budget-form-390.png')
+                            driver.click('#api-technical summary')
+                            driver.js("const e=document.querySelector('#api-source');e.value='browser-pcm';e.dispatchEvent(new Event('change'));return true")
                             driver.fill('#api-key', 'synthetic-key')
-                            for ident in ('api-spec', 'api-live-consent', 'api-backend-consent'): driver.click('#' + ident)
-                            driver.fill('#budget-amount', '2.02')
-                            self.assertTrue(driver.js("return document.querySelector('#api-check').disabled"))
-                            self.assertIn('未保存', driver.text('#api-check-reason'))
-                            self.assertEqual(ledger.snapshot()['actual_total_usd'], 2.01)
-                            driver.click('#budget-save')
-                            app.lab.wait_for(lambda: ledger.snapshot()['actual_total_usd'] == 2.02, 8, 'edited amount not reconciled')
-                            app.lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 8, 'saved form still treated as dirty')
+                            for ident in ('api-spec', 'api-live-consent', 'api-backend-consent', 'api-external-consent',
+                                          'api-external-cost-confirmed'): driver.click('#' + ident)
+                            app.lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 8, 'configuration unavailable')
                             driver.click('#api-check')
-                            app.lab.wait_for(lambda: server.setup.phase == 'prepared', 8, 'form prepare failed')
+                            app.lab.wait_for(lambda: server.setup.phase == 'prepared', 8, 'configuration prepare failed')
                             app.lab.wait_for(lambda: not driver.js("return document.querySelector('#api-start').disabled"), 8, 'eligible public start disabled')
+                            capture('budget-plan-desktop.png', 'budget-plan-390.png')
                             driver.click('#api-start')
                             app.lab.wait_for(lambda: server.setup.phase == 'finished', 8, 'synthetic public runner did not finish')
                             self.assertEqual(seen, [('gpt-live-1', 'harema', 'gpt-6-luna', 'synthetic-key\n')])
                             self.assertFalse(ledger.snapshot()['allowed'])
                             self.assertNotIn('synthetic-key', driver.js('return document.body.innerText'))
-                            # Finished is not a running attempt: the same public
-                            # form can record the observation without resetting
-                            # or changing the retained result.
-                            original = server.setup.snapshot()['result'].copy()
-                            app.lab.wait_for(lambda: not driver.js("return document.querySelector('#budget-save').disabled"), 8, 'finished budget form unavailable')
-                            app.lab.wait_for(lambda: '追加試行1' in driver.text('#budget-records'), 8, 'finished attempt not rendered')
-                            driver.js("document.querySelector('#api-panel').open=true;document.querySelector('#budget-panel').open=true;return true")
-                            now = datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S')
-                            for ident in ('budget-end', 'budget-observed'):
-                                driver.js(f"const e=document.getElementById({json.dumps(ident)});e.value={json.dumps(now)};e.dispatchEvent(new Event('input'));return true")
-                            driver.fill('#budget-amount', '2.03')
-                            driver.click('#budget-save')
-                            app.lab.wait_for(lambda: ledger.snapshot()['actual_total_usd'] == 2.03, 8, 'finished form save failed')
-                            self.assertEqual(server.setup.snapshot()['result'], original)
-                            self.assertEqual(server.setup.snapshot()['phase'], 'finished')
                             self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
-                            self.assertIn('転記された公式観測', driver.text('#api-budget'))
-                            self.assertIn('引当 Live', driver.text('#api-budget'))
-                            # Only synthetic numbers are rendered here. Ensure the
-                            # successor's prior exposure is not hidden in the total.
-                            display = {'phase': 'idle', 'budget': {'ledger_status': 'ready', 'limit_usd': 35,
-                                'attempts': 6, 'actual_total_usd': 2, 'historical_risk': {},
-                                'historical_risk_live_usd': .2, 'historical_risk_responses_usd': .3,
-                                'previous_exposure_live_usd': 1.2, 'previous_exposure_responses_usd': .4,
-                                'stop_margin_usd': .1, 'planned_headroom_usd': 20, 'reserve_usd': 1,
-                                'next_live_estimate_usd': 1.1, 'next_responses_estimate_usd': .5,
-                                'plan_conditions': {'private_sideband_reserve_usd': '1'}}}
-                            display['budget']['historical_risk'] = {'classification': 'assumption_not_bound'}
-                            driver.js('setupRender(' + json.dumps(display) + ');return true')
-                            text = driver.text('#api-budget')
-                            for label in ('転記された公式観測', '過去の仮定付き引当', '前回未確定の予約持越し',
-                                          '次回の停止後余裕', '次回Live・sideband余裕', '確定額ではない'):
-                                self.assertIn(label, text)
-                            for width, name in ((1360, 'desktop'), (390, '390')):
-                                driver.viewport(width, 1000)
-                                self.assertTrue(driver.js('return document.documentElement.scrollWidth <= innerWidth'))
-                                driver.js("document.querySelector('#api-budget').scrollIntoView({block:'center'});return true")
-                                save_capture_exclusive(archive / f'budget-successor-{name}.png',
-                                                       base64.b64decode(driver.call('/screenshot')))
                         finally:
                             server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
                 finally:
@@ -3868,10 +3849,1319 @@ if __name__ == "__main__":
                         except Exception: pass
                     self.stop_firefox(process)
 
+        def test_beginner_private_choice_and_controls_in_firefox(self):
+            """Real DOM and public setup, with an isolated nonbilling runner."""
+            from datetime import datetime, timezone
+            from check_foolproof_ui import fixture
+            now = datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc)
+            (app.lab.PRIVATE / 'runs').mkdir(mode=0o700, parents=True, exist_ok=True)
+            entered, release, seen = threading.Event(), threading.Event(), []
+            def runner(args, **_hooks):
+                seen.append((args.incoming_private_proxy, args.model, args.voice, args.backend_model,
+                             args.incoming_browser_audio))
+                entered.set()
+                if not release.wait(10):
+                    raise RuntimeError('fixture did not release')
+                return {'reason': 'test-stop', 'finalization': 'not-started',
+                        'connection_attempts': 0, 'usage_seconds': None, 'backend_usage': []}
+            with patch('api_budget._now', return_value=now), patch('api_setup.live_trial.run', side_effect=runner):
+                with fixture(setup_connector=lambda **_: None) as (_console, server, driver):
+                    try:
+                        server.setup.key_store.save('synthetic-key')
+                        # WebDriver scripts use a sandbox; install the synthetic
+                        # clock and observations in the page's own realm.
+                        fixture_setup = driver.js("""
+                            const script = document.createElement('script');
+                            script.textContent = `try {
+                              Date.now = () => Date.parse('2026-11-15T03:00:00Z');
+                              window.fixtureActions = [];
+                              const sendSetup = setupSocket.send.bind(setupSocket);
+                              setupSocket.send = data => { window.fixtureActions.push(JSON.parse(data).action); sendSetup(data); };
+                              window.fixtureMicRequests = 0;
+                              Object.defineProperty(navigator, 'mediaDevices', {configurable:true, value:{
+                                getUserMedia: async () => { window.fixtureMicRequests++; throw new Error('fixture'); }
+                              }});
+                              window.fixtureProject = available => {
+                                browserCallerSelected=true;
+                                callerBinding={call_record_id:'fixture-call',connection_generation:7};
+                                callerStream={getTracks:()=>[{readyState:'live',stop(){}}]};
+                                render({...lastStatus, entrypoint:'incoming', incoming_mode:'live',
+                                  connector_kind:'injected-test', state:'mock-ai',
+                                  binding:{call_record_id:'fixture-call',connection_generation:7,owner:'ai'},
+                                  external_caller:{available:false,ready:true,counts:{}},
+                                  private_proxy:{available,revision:available ? 0 : null,state:available ? 'idle' : 'unavailable',uncertain:false},
+                                  reception_mode:'responses'});
+                              };
+                              renderJourney(); window.fixtureSetupResult = 'ok';
+                            } catch (error) { window.fixtureSetupResult = error.name + ': ' + error.message; }`;
+                            document.head.append(script); script.remove(); return window.fixtureSetupResult;
+                        """)
+                        self.assertEqual(fixture_setup, 'ok')
+                        app.lab.wait_for(lambda: '保存済み' in driver.text('#beginner-key') and
+                                         not driver.js("return document.querySelector('#beginner-start').disabled"),
+                                         5, 'saved-key beginner screen unavailable')
+                        driver.js("document.querySelector('#api-private-proxy').checked=true;return true")
+                        driver.click('#beginner-start')
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-terms').checked"))
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-cost').checked"))
+                        self.assertTrue(driver.js("return document.querySelector('#beginner-confirm-start').disabled"))
+                        self.assertFalse(driver.js("return fixtureActions.some(x => x !== 'status')"))
+                        driver.click('#beginner-terms')
+                        self.assertTrue(driver.js("return document.querySelector('#beginner-confirm-start').disabled"))
+                        self.assertEqual(seen, [])
+                        driver.click('#beginner-cost')
+                        driver.click('#beginner-confirm-start')
+                        self.assertTrue(entered.wait(5))
+                        self.assertEqual(seen, [(False, 'gpt-live-1', 'harema', 'gpt-6-luna', True)])
+                        self.assertEqual(driver.js('return fixtureMicRequests'), 0)
+                        self.assertEqual(driver.js("return document.querySelector('#api-key').value"), '')
+                        unavailable = driver.js("""
+                            document.querySelector('#api-private-proxy').checked=true;
+                            fixtureProject(false);
+                            return {disabled:document.querySelector('#private-proxy-input').disabled,
+                              next:document.querySelector('#journey-next').textContent};
+                        """)
+                        self.assertTrue(unavailable['disabled'])
+                        self.assertIn('非公開の文字指示は利用できません', unavailable['next'])
+                        self.assertNotIn('AIに指示できます', unavailable['next'])
+                        for width in (1360, 390):
+                            driver.viewport(width, 1000)
+                            projection = driver.js("""
+                                document.querySelector('#api-private-proxy').checked=false;
+                                fixtureProject(true);
+                                const p=document.querySelector('#private-proxy');
+                                return {inside: !!p.closest('#journey'), view:document.body.dataset.view,
+                                  shown:p.getClientRects().length > 0, enabled:!document.querySelector('#private-proxy-input').disabled,
+                                  fits:document.documentElement.scrollWidth <= innerWidth,
+                                  next:document.querySelector('#journey-next').textContent};
+                            """)
+                            self.assertIn('非公開の文字でAIに指示できます', projection.pop('next'))
+                            self.assertEqual(projection, {'inside': True, 'view': 'reception', 'shown': True,
+                                                          'enabled': True, 'fits': True})
+                    finally:
+                        release.set()
+                        if server.setup.thread:
+                            server.setup.thread.join(5)
+                            self.assertFalse(server.setup.thread.is_alive())
+
+        def test_browser_caller_mode_survives_reload_and_does_not_leak(self):
+            """Public setup projects the captured audio mode, never a later form or prior call."""
+            entered, release, observed = threading.Event(), threading.Event(), []
+
+            def runner(args, **_hooks):
+                observed.append(args.incoming_browser_audio)
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('fixture runner was not released')
+                return {'reason': 'test-stop', 'finalization': 'not-started',
+                        'connection_attempts': 0, 'usage_seconds': None, 'backend_usage': []}
+
+            port = app.lab.reserve_port(socket.SOCK_STREAM)
+            origin = f'http://127.0.0.1:{port}'
+            with patch('api_setup.live_trial.run', side_effect=runner), \
+                 app.run_server(self.mock_console(), port, setup_connector=lambda **_: None,
+                                setup_key_store=self.store,
+                                setup_history_store=ReceptionHistory(self.root / 'browser-mode-history')) as server:
+                server.setup.budget_ledger = api_budget.BudgetLedger(self.root / 'browser-mode-budget')
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with connect(f'ws://127.0.0.1:{port}/setup', origin=origin, proxy=None) as ws:
+                        hello = json.loads(ws.recv(timeout=3))
+                        token = hello['token']
+                        self.assertFalse(hello['browser_audio_selected'])
+
+                        def request(action, **values):
+                            ws.send(json.dumps({'action': action, 'token': token, **values}))
+                            return json.loads(ws.recv(timeout=3))
+
+                        for selected in (True, False):
+                            entered.clear()
+                            release.clear()
+                            values = settings(source='external-pcm', external_audio_consent=True,
+                                              managed_audio=False, browser_audio=selected)
+                            prepared = request('prepare', settings=values)
+                            self.assertTrue(prepared['ok'])
+                            self.assertIs(prepared['browser_audio_selected'], selected)
+                            values['browser_audio'] = not selected
+                            self.assertIs(server.setup.prepared[0].incoming_browser_audio, selected)
+                            started = request('start-test')
+                            self.assertTrue(started['ok'])
+                            self.assertTrue(entered.wait(3))
+                            self.assertIs(started['browser_audio_selected'], selected)
+                            # A second page opens while the runner is still active.
+                            with connect(f'ws://127.0.0.1:{port}/setup', origin=origin, proxy=None) as reloaded:
+                                reloaded_hello = json.loads(reloaded.recv(timeout=3))
+                                self.assertIs(reloaded_hello['browser_audio_selected'], selected)
+                            self.assertIs(request('status')['browser_audio_selected'], selected)
+                            release.set()
+                            server.setup.thread.join(5)
+                            self.assertFalse(server.setup.thread.is_alive())
+                            self.assertFalse(request('status')['browser_audio_selected'])
+                            self.assertTrue(request('reset')['ok'])
+                            self.assertFalse(request('status')['browser_audio_selected'])
+                        self.assertEqual(observed, [True, False])
+                finally:
+                    release.set()
+                    if server.setup.thread is not None:
+                        server.setup.thread.join(5)
+                    server.shutdown()
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
+        def test_external_browser_private_choice_survives_public_prepare_and_start(self):
+            """The browser selection binds the actual run, not a later form edit."""
+            from datetime import datetime, timezone
+            now = datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc)
+            for selected in (True, False):
+                with self.subTest(private_proxy=selected):
+                    ledger = api_budget.BudgetLedger(self.root / ('choice-private' if selected else 'choice-ordinary'))
+                    observed = []
+                    def runner(args, **hooks):
+                        capability = hooks.get('private_budget')
+                        observed.append((args.incoming_private_proxy, capability is not None))
+                        if capability is not None:
+                            # Persist an unresolved synthetic reservation to verify
+                            # this is the real per-call capability, not a UI label.
+                            capability.reserve()
+                        return {'reason': 'test-stop', 'finalization': 'not-started',
+                                'connection_attempts': 0, 'usage_seconds': None, 'backend_usage': []}
+                    port = app.lab.reserve_port(socket.SOCK_STREAM)
+                    origin = f'http://127.0.0.1:{port}'
+                    with patch('api_budget._now', return_value=now), \
+                         patch('api_setup.live_trial.run', side_effect=runner), \
+                         app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                             setup_history_store=ReceptionHistory(self.root / ('history-private' if selected else 'history-ordinary'))) as server:
+                        server.setup.budget_ledger = ledger
+                        thread = threading.Thread(target=server.serve_forever, daemon=True)
+                        thread.start()
+                        try:
+                            with connect(f'ws://127.0.0.1:{port}/setup', origin=origin, proxy=None) as ws:
+                                token = json.loads(ws.recv(timeout=3))['token']
+                                def request(action, **values):
+                                    ws.send(json.dumps({'action': action, 'token': token, **values}))
+                                    raw = ws.recv(timeout=3)
+                                    self.assertNotIn('synthetic-key', raw)
+                                    return json.loads(raw)
+                                values = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                                    elapsed=300, usage=420, source='external-pcm', external_audio_consent=True,
+                                    managed_audio=False, browser_audio=True, budget_mode='external-self-confirmation',
+                                    external_cost_confirmed=True, private_proxy=selected)
+                                prepared = request('prepare', settings=values)
+                                self.assertTrue(prepared['ok'])
+                                self.assertEqual(prepared['private_proxy_selected'], selected)
+                                self.assertTrue(prepared['budget']['allowed'])
+                                values['private_proxy'] = not selected
+                                self.assertEqual(server.setup.prepared[0].incoming_private_proxy, selected)
+                                self.assertFalse(request('start')['ok'])
+                                self.assertEqual(observed, [])
+                                started = request('start', nonce=prepared['preparation_nonce'])
+                                self.assertTrue(started['ok'])
+                                server.setup.thread.join(5)
+                                self.assertFalse(server.setup.thread.is_alive())
+                                self.assertEqual(observed, [(selected, selected)])
+                                self.assertTrue(server.setup.result['budget_recorded'])
+                                data = json.loads((ledger.directory / 'ledger.json').read_text())
+                                journals = data.get('private_journals', {})
+                                self.assertEqual(bool(journals), selected)
+                                if selected:
+                                    journal = next(iter(journals.values()))
+                                    self.assertTrue(journal['sealed'])
+                                    self.assertEqual(len(journal['attempts']), 1)
+                                    self.assertFalse(journal['attempts'][0]['settled'])
+                                self.assertNotIn('synthetic-key', json.dumps(data))
+                        finally:
+                            server.shutdown()
+                            thread.join(3)
+                            self.assertFalse(thread.is_alive())
+
+        def test_external_self_confirmation_public_wsl_missing_prior(self):
+            """Public WSL prior-history mode must not require an imported cost file for this route."""
+            from datetime import datetime, timezone
+            clock = patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 0, tzinfo=timezone.utc))
+            clock.start()
+            self.addCleanup(clock.stop)
+            directory = self.root / 'public-wsl-external-budget'
+            observed = []
+
+            def runner(args, **hooks):
+                capability = hooks.get('private_budget')
+                observed.append((args.incoming_private_proxy, capability is not None))
+                if capability is not None:
+                    capability.reserve()
+                return {'reason': 'test-stop', 'finalization': 'not-started',
+                        'connection_attempts': 0, 'usage_seconds': None, 'backend_usage': []}
+
+            port = app.lab.reserve_port(socket.SOCK_STREAM)
+            with patch.dict(os.environ, {'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1'}), \
+                 patch.object(api_budget, 'DEFAULT_DIRECTORY', directory), \
+                 patch('api_setup.live_trial.run', side_effect=runner), \
+                 app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                                setup_history_store=ReceptionHistory(self.root / 'public-wsl-history')) as server:
+                ledger = server.setup.budget_ledger
+                self.assertTrue(ledger.require_prior)
+                self.assertEqual(ledger.snapshot()['reason'], 'prior_history_required')
+                self.assertEqual(ledger.external_snapshot()['reason'], 'external_confirmation')
+                self.assertFalse(directory.exists())  # Opening/status alone creates no journal.
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with connect(f'ws://127.0.0.1:{port}/setup',
+                                 origin=f'http://127.0.0.1:{port}', proxy=None) as ws:
+                        hello = json.loads(ws.recv(timeout=3))
+                        token = hello['token']
+                        self.assertEqual(hello['budget']['reason'], 'external_confirmation')
+                        values = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                                          elapsed=300, usage=420, source='external-pcm',
+                                          external_audio_consent=True, managed_audio=False, browser_audio=True,
+                                          budget_mode='external-self-confirmation', external_cost_confirmed=True,
+                                          private_proxy=True)
+                        def request(action, **extra):
+                            ws.send(json.dumps({'action': action, 'token': token, **extra}))
+                            reply = ws.recv(timeout=3)
+                            self.assertNotIn('synthetic-key', reply)
+                            return json.loads(reply)
+                        prepared = request('prepare', settings=values)
+                        self.assertTrue(prepared['ok'])
+                        self.assertTrue(prepared['budget']['allowed'])
+                        self.assertFalse(directory.exists())
+                        self.assertFalse(request('start', nonce='wrong')['ok'])
+                        self.assertEqual(observed, [])
+                        self.assertTrue(request('start', nonce=prepared['preparation_nonce'])['ok'])
+                        server.setup.thread.join(5)
+                        self.assertFalse(server.setup.thread.is_alive())
+                        self.assertEqual(observed, [(True, True)])
+                        self.assertTrue(server.setup.result['budget_recorded'])
+                        self.assertEqual(ledger.external_snapshot()['reason'], 'already_used')
+                        self.assertTrue((directory / 'external-prior-history-unknown-v1').is_file())
+                        self.assertEqual(ledger.snapshot()['reason'], 'prior_history_required')
+                        with patch.dict(os.environ, {'DENWAMATE_REQUIRE_PRIOR_BUDGET': '0'}):
+                            self.assertTrue(ledger.require_prior)  # Captured at construction.
+                            without_flag = api_budget.BudgetLedger()
+                            self.assertFalse(without_flag.require_prior)
+                            self.assertEqual(without_flag.snapshot()['reason'], 'prior_history_required')
+                        self.assertFalse(without_flag.require_prior)  # Later environment changes do not relabel it.
+                        self.assertEqual(without_flag.external_snapshot()['reason'], 'already_used')
+                finally:
+                    server.shutdown()
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
+            # Never turn a partial or pending existing history into a fresh one.
+            partial = self.root / 'public-wsl-partial-budget'
+            partial.mkdir(mode=0o700)
+            marker = partial / 'reconciliation-pending'
+            marker.write_bytes(b'fixture')
+            marker.chmod(0o600)
+            with patch.dict(os.environ, {'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1'}), \
+                 patch.object(api_budget, 'DEFAULT_DIRECTORY', partial):
+                self.assertEqual(api_budget.BudgetLedger().external_snapshot()['reason'], 'unavailable')
+                self.assertEqual(marker.read_bytes(), b'fixture')
+                self.assertFalse((partial / 'ledger.json').exists())
+
+            prior = self.root / 'public-wsl-existing-budget'
+            existing = api_budget.BudgetLedger(prior)
+            existing.begin('gpt-live-1', 'gpt-6-luna')
+            before = (prior / 'ledger.json').read_bytes()
+            with patch.dict(os.environ, {'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1'}), \
+                 patch.object(api_budget, 'DEFAULT_DIRECTORY', prior):
+                self.assertEqual(api_budget.BudgetLedger().external_snapshot()['reason'], 'pending')
+                self.assertEqual((prior / 'ledger.json').read_bytes(), before)
+                self.assertFalse((prior / 'external-prior-history-unknown-v1').exists())
+
+            completed = self.root / 'public-wsl-imported-budget'
+            existing = api_budget.BudgetLedger(completed)
+            ident = existing.begin('gpt-live-1', 'gpt-6-luna')
+            existing.finish(ident, {'connection_attempts': 0, 'finalization': 'not-started',
+                                    'usage_seconds': None, 'backend_usage': []})
+            before = (completed / 'ledger.json').read_bytes()
+            with patch.dict(os.environ, {'DENWAMATE_REQUIRE_PRIOR_BUDGET': '1'}), \
+                 patch.object(api_budget, 'DEFAULT_DIRECTORY', completed):
+                inherited = api_budget.BudgetLedger()
+                self.assertNotEqual(inherited.snapshot()['reason'], 'prior_history_required')
+                self.assertEqual(inherited.external_snapshot()['reason'], 'external_confirmation')
+                self.assertEqual((completed / 'ledger.json').read_bytes(), before)
+                self.assertFalse((completed / 'external-prior-history-unknown-v1').exists())
+
+        def test_personal_browser_grant_is_single_use_and_bound(self):
+            """Public setup and fake media only: durable, owned, one-shot admission."""
+            from contextlib import ExitStack
+            from datetime import datetime, timedelta, timezone
+            from unittest.mock import Mock
+            from websockets.exceptions import ConnectionClosed
+            import incoming_trial
+
+            now = datetime(2026, 11, 16, 14, 59, tzinfo=timezone.utc)
+            for arguments in (['--personal-browser-grant', '--port', '8765'],
+                              ['--personal-browser-grant', '--port', '8766', '--adopt-prepared-desktop']):
+                with patch.object(sys, 'argv', ['poc_server.py', *arguments]), patch('sys.stderr', new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as denied:
+                        app.main()
+                self.assertEqual(denied.exception.code, 2)
+            chosen = dict(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                          elapsed=300, usage=420, source='external-pcm', external_audio_consent=True,
+                          managed_audio=False, browser_audio=True, budget_mode='external-self-confirmation',
+                          external_cost_confirmed=True)
+            old_names = ('external-self-confirmation-v1', 'external-synthetic-additional-v1')
+            old_payloads = (b'reserved-v1', b'reserved-synthetic-additional-v1')
+
+            def prior_directory(name):
+                directory = self.root / name
+                ledger = api_budget.BudgetLedger(directory)
+                for _ in range(2):
+                    ident = ledger.begin('gpt-live-1', 'gpt-6-luna')
+                    ledger.finish(ident, {'connection_attempts': 1, 'finalization': 'closed',
+                                          'usage_seconds': 1, 'backend_usage': []})
+                for marker, payload in zip(old_names, old_payloads):
+                    path = directory / marker
+                    path.write_bytes(payload)
+                    path.chmod(0o600)
+                return directory
+
+            directory = prior_directory('personal-prior')
+            prior = json.loads((directory / 'ledger.json').read_text())
+            entered, release = threading.Event(), threading.Event()
+            adapter = SimpleNamespace(finalized=True, state='new', transport=SimpleNamespace(),
+                                      usage_seconds=0, backend_usage=[], delegation_mode='responses',
+                                      private_reflection_connect=None)
+            connector = Mock(return_value=adapter)
+
+            class FakeMicrophone:
+                source = 'external-pcm'
+                MAX_AGE = 1
+                def __init__(self):
+                    self.stop = threading.Event()
+                    self.external_ready = threading.Event()
+                    self.external_gated = False
+                    self.attachments = 0
+                def attach_external(self, hello):
+                    if self.attachments:
+                        raise ValueError('already attached')
+                    self.attachments += 1
+                def external_receive(self, message):
+                    return message == b'fake-frame'
+                def mark_external_ready(self):
+                    self.external_ready.set()
+                def external_next_output(self):
+                    return None
+                def detach_external(self, *_):
+                    pass
+                def gate_external(self):
+                    self.external_gated = True
+
+            mic = FakeMicrophone()
+            binding = {'call_record_id': 'fake-call', 'connection_generation': 1}
+            target = SimpleNamespace(local_caller=mic, cancel=threading.Event(), call=None,
+                                     status=lambda: {'state': 'idle'},
+                                     browser_binding_current=lambda value: all(value.get(k) == v for k, v in binding.items()))
+
+            def receive(_options, **hooks):
+                self.assertIs(hooks['adapter_factory'](), adapter)
+                with self.assertRaisesRegex(RuntimeError, 'single incoming'):
+                    hooks['adapter_factory']()
+                hooks['observer']('running', target)
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError('fake runner not released')
+                return {'reason': 'incoming-timeout', 'channel_end_confirmed': True}
+
+            servers, threads = [], []
+            with patch('api_budget._now', return_value=now), ExitStack() as stack:
+                stack.enter_context(patch('incoming_trial.run', side_effect=receive))
+                # Exercise the real setup -> live_trial -> incoming runner
+                # forwarding; only the actual connector and media are fakes.
+                stack.enter_context(patch.object(api_setup.live_trial.OpenAILiveAdapter,
+                                                 'connect_authorized', connector))
+                def start_server(name, ledger_dir, cap):
+                    port = app.lab.reserve_port(socket.SOCK_STREAM)
+                    server = stack.enter_context(app.run_server(self.mock_console(), port,
+                        setup_key_store=PrivateKeyStore(self.root / ('keys-' + name)),
+                        setup_history_store=ReceptionHistory(self.root / ('history-' + name)),
+                        personal_browser_capability=cap))
+                    server.setup.budget_ledger = api_budget.BudgetLedger(ledger_dir)
+                    thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    thread.start()
+                    servers.append(server)
+                    threads.append(thread)
+                    ws = stack.enter_context(connect(f'ws://127.0.0.1:{port}/setup',
+                        origin=f'http://127.0.0.1:{port}', proxy=None))
+                    return port, server, ws, json.loads(ws.recv(timeout=3))['token']
+
+                def request(endpoint, action, **fields):
+                    ws, token = endpoint[2:]
+                    ws.send(json.dumps({'action': action, 'token': token, **fields}))
+                    raw = ws.recv(timeout=3)
+                    self.assertNotIn('synthetic-key', raw)
+                    return json.loads(raw)
+
+                try:
+                    caps = ['A' * 43, 'B' * 43]
+                    endpoints = [start_server(str(i), directory, caps[i]) for i in range(2)]
+                    ordinary = start_server('ordinary', directory, None)
+                    self.assertFalse(request(ordinary, 'claim-personal-browser', capability=caps[0])['ok'])
+                    self.assertEqual(request(ordinary, 'status')['budget']['reason'], 'already_used')
+                    for i, endpoint in enumerate(endpoints):
+                        self.assertEqual(request(endpoint, 'status')['budget']['reason'], 'already_used')
+                        self.assertFalse(request(endpoint, 'claim-personal-browser', capability='wrong')['ok'])
+                        self.assertFalse(request(endpoint, 'claim-personal-browser', capability='架空')['ok'])
+                        claimed = request(endpoint, 'claim-personal-browser', capability=caps[i])
+                        self.assertTrue(claimed['ok'])
+                        self.assertTrue(claimed['budget']['allowed'])
+                        self.assertFalse(claimed['budget']['monetary_cap_guaranteed'])
+                    for changes in ({'model': 'other'}, {'voice': 'other'}, {'backend_model': 'other'},
+                                    {'elapsed': 299}, {'usage': 419}, {'external_cost_confirmed': False},
+                                    {'browser_audio': False}, {'private_proxy': True},
+                                    {'source': 'phone-free', 'browser_audio': False, 'external_audio_consent': False}):
+                        self.assertFalse(request(endpoints[0], 'prepare', settings=settings(**{**chosen, **changes}))['ok'])
+                    with patch('api_budget._now', return_value=now + timedelta(minutes=2)):
+                        self.assertFalse(request(endpoints[0], 'prepare', settings=settings(**chosen))['ok'])
+                    prepared = [request(endpoint, 'prepare', settings=settings(**chosen)) for endpoint in endpoints]
+                    self.assertTrue(all(item['ok'] for item in prepared))
+                    nonces = [item['preparation_nonce'] for item in prepared]
+                    self.assertFalse(request(endpoints[0], 'start', nonce='wrong')['ok'])
+                    endpoints[0][1].setup.prepared[0].personal_browser_grant = False
+                    self.assertFalse(request(endpoints[0], 'start', nonce=nonces[0])['ok'])
+                    endpoints[0][1].setup.prepared[0].personal_browser_grant = True
+                    with patch('api_budget._now', return_value=now + timedelta(minutes=2)):
+                        self.assertFalse(request(endpoints[0], 'start', nonce=nonces[0])['ok'])
+                    with connect(f'ws://127.0.0.1:{endpoints[0][0]}/setup',
+                                 origin=f'http://127.0.0.1:{endpoints[0][0]}', proxy=None) as other:
+                        other_token = json.loads(other.recv(timeout=3))['token']
+                        other.send(json.dumps({'action': 'claim-personal-browser', 'token': other_token,
+                                               'capability': caps[0]}))
+                        self.assertFalse(json.loads(other.recv(timeout=3))['ok'])
+                        other.send(json.dumps({'action': 'start', 'token': other_token, 'nonce': nonces[0]}))
+                        self.assertFalse(json.loads(other.recv(timeout=3))['ok'])
+                    self.assertEqual(connector.call_count, 0)
+                    barrier, replies = threading.Barrier(2), [None, None]
+                    def compete(index):
+                        barrier.wait(timeout=3)
+                        replies[index] = request(endpoints[index], 'start', nonce=nonces[index])
+                    contenders = [threading.Thread(target=compete, args=(i,)) for i in range(2)]
+                    for thread in contenders: thread.start()
+                    for thread in contenders:
+                        thread.join(5)
+                        self.assertFalse(thread.is_alive())
+                    self.assertEqual(sum(bool(reply and reply['ok']) for reply in replies), 1)
+                    self.assertTrue(entered.wait(5))
+                    winner = next(i for i, reply in enumerate(replies) if reply['ok'])
+                    port = endpoints[winner][0]
+                    origin = f'http://127.0.0.1:{port}'
+                    url = f'ws://127.0.0.1:{port}/external-caller'
+                    hello = {'type': 'external-pcm', 'clock': 'browser-v1', **binding}
+                    with connect(url, origin=origin, proxy=None) as foreign_media:
+                        foreign_media.send(json.dumps(hello))
+                        with self.assertRaises(ConnectionClosed):
+                            foreign_media.recv(timeout=3)
+                    self.assertEqual(mic.attachments, 0)
+                    with connect(url, origin=origin, proxy=None) as fake_media:
+                        fake_media.send(json.dumps({**hello, 'personal_browser_capability': caps[winner]}))
+                        self.assertEqual(json.loads(fake_media.recv(timeout=3))['type'], 'ready')
+                        fake_media.send(json.dumps({'type': 'duplex-ready'}))
+                        fake_media.send(b'fake-frame')
+                        self.assertTrue(mic.external_ready.wait(3))
+                        mic.stop.set()
+                    release.set()
+                    endpoints[winner][1].setup.thread.join(5)
+                    self.assertFalse(endpoints[winner][1].setup.thread.is_alive())
+                    self.assertEqual(connector.call_count, 1)
+                    self.assertEqual(mic.attachments, 1)
+                    self.assertFalse(request(endpoints[winner], 'start', nonce=nonces[winner])['ok'])
+                    self.assertTrue(request(endpoints[winner], 'reset')['ok'])
+                    again = request(endpoints[winner], 'prepare', settings=settings(**chosen))
+                    self.assertTrue(again['ok'])
+                    self.assertEqual(again['budget']['reason'], 'already_used')
+                    self.assertFalse(request(endpoints[winner], 'start', nonce=again['preparation_nonce'])['ok'])
+                    self.assertTrue(request(endpoints[winner], 'cancel')['ok'])
+                    after = json.loads((directory / 'ledger.json').read_text())
+                    self.assertEqual(after['attempts'][:2], prior['attempts'])
+                    self.assertEqual(after['reconciliation'], prior['reconciliation'])
+                    self.assertEqual(len(after['attempts']), len(prior['attempts']) + 1)
+                    for marker, payload in zip(old_names, old_payloads):
+                        self.assertEqual((directory / marker).read_bytes(), payload)
+                    restarted = start_server('restarted', directory, 'C' * 43)
+                    self.assertEqual(request(restarted, 'claim-personal-browser', capability='C' * 43)['budget']['reason'],
+                                     'already_used')
+                    child = self.run_child([sys.executable, '-c',
+                        "import sys;from datetime import datetime,timezone;sys.path.insert(0,sys.argv[1]);import api_budget;api_budget._now=lambda:datetime(2026,11,16,14,59,tzinfo=timezone.utc);print(api_budget.BudgetLedger(sys.argv[2]).personal_browser_snapshot()['reason'])",
+                        str(Path(__file__).parent.resolve()), str(directory)], capture_output=True, timeout=10)
+                    self.assertEqual(child.returncode, 0)
+                    self.assertEqual(child.stdout.decode().strip(), 'already_used')
+
+                    failed_dir = prior_directory('personal-partial')
+                    failed = start_server('partial', failed_dir, 'D' * 43)
+                    self.assertTrue(request(failed, 'claim-personal-browser', capability='D' * 43)['ok'])
+                    item = request(failed, 'prepare', settings=settings(**chosen))
+                    self.assertTrue(item['ok'])
+                    with patch.object(failed[1].setup.budget_ledger, '_begin_locked', side_effect=OSError('fixture failure')):
+                        self.assertFalse(request(failed, 'start', nonce=item['preparation_nonce'])['ok'])
+                    self.assertEqual(request(failed, 'status')['budget']['reason'], 'already_used')
+                    self.assertFalse(request(failed, 'start', nonce=item['preparation_nonce'])['ok'])
+                    failure_restart = start_server('partial-restart', failed_dir, 'E' * 43)
+                    self.assertEqual(request(failure_restart, 'claim-personal-browser', capability='E' * 43)['budget']['reason'],
+                                     'already_used')
+                    retry = request(failure_restart, 'prepare', settings=settings(**chosen))
+                    self.assertTrue(retry['ok'])
+                    self.assertFalse(request(failure_restart, 'start', nonce=retry['preparation_nonce'])['ok'])
+
+                    # The runner captures this mode separately from the mutable
+                    # settings object and rechecks it at the connector boundary.
+                    late_dir = prior_directory('personal-late-mutation')
+                    late = start_server('late-mutation', late_dir, 'F' * 43)
+                    self.assertTrue(request(late, 'claim-personal-browser', capability='F' * 43)['ok'])
+                    late_prepared = request(late, 'prepare', settings=settings(**chosen))
+                    self.assertTrue(late_prepared['ok'])
+                    late_args = late[1].setup.prepared[0]
+                    def mutate(_options, **inner):
+                        late_args.personal_browser_grant = False
+                        with self.assertRaisesRegex(RuntimeError, 'price or settings'):
+                            inner['adapter_factory']()
+                        return {'reason': 'incoming-timeout'}
+                    with patch('incoming_trial.run', side_effect=mutate):
+                        self.assertTrue(request(late, 'start', nonce=late_prepared['preparation_nonce'])['ok'])
+                        late[1].setup.thread.join(5)
+                        self.assertFalse(late[1].setup.thread.is_alive())
+                    self.assertEqual(request(late, 'status')['budget']['reason'], 'already_used')
+                    self.assertEqual(connector.call_count, 1)
+                finally:
+                    release.set()
+                    mic.stop.set()
+                    for server in servers: server.shutdown()
+                    for thread in threads:
+                        thread.join(5)
+                        self.assertFalse(thread.is_alive())
+
+        def test_external_browser_user_operation_after_old_grants(self):
+            """Actual client payload and public setup, with only local fakes."""
+            from contextlib import ExitStack
+            from datetime import datetime, timezone
+            from unittest.mock import Mock
+            from uuid import uuid4
+            import incoming_trial
+
+            root = Path(__file__).resolve().parents[1]
+            bundled = Path('/home/user/_dev/HermesAgents/runtime/tools/node-26.12.1-linux-x64/bin/node')
+            node = str(bundled) if bundled.is_file() else (shutil.which('node') or shutil.which('node.exe'))
+            self.assertTrue(node, 'Node is required for the actual client payload fixture')
+            completed = subprocess.run([node, 'tools/check_budgetless_ui.cjs', '--emit-normal'],
+                                       cwd=root, capture_output=True, text=True, timeout=20, check=True)
+            lines = [line.removeprefix('NORMAL_CAPTURE=') for line in completed.stdout.splitlines()
+                     if line.startswith('NORMAL_CAPTURE=')]
+            self.assertEqual(len(lines), 1)
+            capture = json.loads(lines[0])
+            chosen = capture['prepare']['settings']
+            self.assertEqual(chosen['budget_mode'], api_budget.BROWSER_USER_OPERATION)
+            self.assertFalse(chosen['private_proxy'])
+            self.assertTrue(chosen['use_saved_key'])
+            self.assertEqual(chosen['key'], '')
+
+            directory = self.root / 'normal-old-grants'
+            ledger = api_budget.BudgetLedger(directory)
+            for _ in range(3):
+                ident = ledger.begin('gpt-live-1', 'gpt-6-luna')
+                ledger.finish(ident, {'connection_attempts': 1, 'finalization': 'closed',
+                                      'usage_seconds': 1, 'backend_usage': []})
+            markers = {'external-self-confirmation-v1': b'reserved-v1',
+                       'external-synthetic-additional-v1': b'reserved-synthetic-additional-v1',
+                       'external-personal-browser-20261116-v1': b'reserved-personal-browser-v1'}
+            for name, payload in markers.items():
+                path = directory / name
+                path.write_bytes(payload)
+                path.chmod(0o600)
+            before = json.loads((directory / 'ledger.json').read_text())
+            history = ReceptionHistory(self.root / 'normal-history')
+            store = PrivateKeyStore(self.root / 'normal-keys')
+            store.save('synthetic-key')
+            self.addCleanup(store.close)
+            entered, release = threading.Event(), threading.Event()
+            gated = []
+            adapter = SimpleNamespace(finalized=True, state='new', transport=SimpleNamespace(),
+                                      usage_seconds=0, backend_usage=[], delegation_mode='responses',
+                                      private_reflection_connect=None)
+            connector = Mock(return_value=adapter)
+            call_ids = [str(uuid4()), str(uuid4())]
+            captured_args = [None]
+            projections = []
+
+            def retain_normal_projection(reply):
+                self.assertEqual(reply['budget']['mode'], api_budget.BROWSER_USER_OPERATION)
+                self.assertNotIn(reply['budget']['reason'], ('price_expired', 'price_unknown', 'already_used'))
+                # Only non-sensitive public state goes to the real UI fixture,
+                # never an owner token, nonce, key, transcript or ledger.
+                projections.append({name: reply[name] for name in
+                                    ('phase', 'budget', 'browser_user_budget')})
+
+            def fake_incoming(_options, **hooks):
+                self.assertFalse(hooks['private_proxy_admitted'])
+                args = captured_args[0]
+                args.external_cost_confirmed = False
+                with self.assertRaisesRegex(RuntimeError, 'price or settings'):
+                    hooks['adapter_factory']()
+                args.external_cost_confirmed = True
+                args.budget_mode = api_budget.EXTERNAL_SELF_CONFIRMATION
+                with self.assertRaisesRegex(RuntimeError, 'price or settings'):
+                    hooks['adapter_factory']()
+                args.budget_mode = api_budget.BROWSER_USER_OPERATION
+                self.assertEqual(connector.call_count, 0 if not entered.is_set() else 1)
+                self.assertIs(hooks['adapter_factory'](), adapter)
+                with self.assertRaisesRegex(RuntimeError, 'single incoming'):
+                    hooks['adapter_factory']()
+                console = object.__new__(incoming_trial.IncomingConsole)
+                console.cancel = threading.Event()
+                console.local_caller = SimpleNamespace(gate_external=lambda: gated.append('caller'))
+                console.resources = {'ai': SimpleNamespace(gate=lambda: gated.append('ai'))}
+                console.status = lambda: {'state': 'idle', 'delegation_observation': {
+                    'availability': 'observed', 'counts': {'response_created': 12}}}
+                console.summary = {'end_reason': 'local-end', 'channel_observation': {'ended': True}}
+                console.live_mode = True
+                console.connector_kind = 'injected-test'
+                console.reception_snapshot_kind = 'terminal'
+                console.reception_snapshot = {'fields': {name: {'state': 'missing', 'value': '', 'revision': 0}
+                                                         for name in ('name', 'purpose', 'callback')}}
+                console.reception_confirmations = {}
+                console.history_store = hooks['history_store']
+                self.assertIsNone(_options.max_elapsed)
+                self.assertIsNone(hooks['max_usage_seconds'])
+                self.assertTrue(hooks['unlimited_conversation'])
+                hooks['on_connected'](time.monotonic())
+                hooks['observer']('running', console)
+                hooks['observer']('poll', console)
+                self.assertFalse(hooks['stop_event'].is_set(), 'normal call inherited the ten-response experiment stop')
+                self.assertFalse(console.cancel.is_set())
+                entered.set()
+                if not release.wait(8):
+                    raise RuntimeError('fixture release missing')
+                self.assertTrue(hooks['stop_event'].is_set())
+                self.assertTrue(console.cancel.is_set())
+                with self.assertRaisesRegex(RuntimeError, 'single incoming'):
+                    hooks['adapter_factory']()
+                # Exercise the actual terminal receipt method with a synthetic
+                # snapshot; this is not a real provider or telephony call.
+                console.after_finish({'call_record_id': call_ids[connector.call_count - 1]})
+                self.assertEqual(console.history_save, 'saved')
+                return {'reason': 'local-end', 'end_reason': 'local-end',
+                        'channel_end_confirmed': True, 'owned_pbx_stopped': True}
+
+            servers, threads = [], []
+            with patch('api_budget._now', return_value=datetime(2026, 11, 18, tzinfo=timezone.utc)), ExitStack() as stack:
+                stack.enter_context(patch('incoming_trial.run', side_effect=fake_incoming))
+                stack.enter_context(patch.object(api_setup.live_trial.OpenAILiveAdapter, 'connect_authorized', connector))
+                try:
+                    endpoints = []
+                    for index in range(2):
+                        port = app.lab.reserve_port(socket.SOCK_STREAM)
+                        server = stack.enter_context(app.run_server(self.mock_console(), port,
+                            setup_key_store=store, setup_history_store=history))
+                        server.setup.budget_ledger = api_budget.BudgetLedger(directory)
+                        thread = threading.Thread(target=server.serve_forever, daemon=True)
+                        thread.start()
+                        servers.append(server); threads.append(thread)
+                        origin = f'http://127.0.0.1:{port}'
+                        url = f'ws://127.0.0.1:{port}/setup'
+                        for foreign_origin in (None, 'http://example.invalid'):
+                            with self.assertRaises((InvalidHandshake, OSError)):
+                                with connect(url, origin=foreign_origin, proxy=None, open_timeout=3):
+                                    pass
+                        ws = stack.enter_context(connect(url, origin=origin, proxy=None))
+                        hello = json.loads(ws.recv(timeout=3))
+                        self.assertEqual(hello['budget']['reason'], 'price_expired')
+                        self.assertTrue(hello['browser_user_budget']['allowed'])
+                        self.assertFalse(hello['browser_user_budget']['monetary_cap_guaranteed'])
+                        endpoints.append((server, ws, hello['token'], port))
+
+                    def request(endpoint, action, **values):
+                        _server, ws, token, _port = endpoint
+                        ws.send(json.dumps({'action': action, 'token': token, **values}))
+                        reply = ws.recv(timeout=3)
+                        self.assertNotIn('synthetic-key', reply)
+                        return json.loads(reply)
+
+                    for field in ('live_consent', 'backend_consent', 'spec_reviewed',
+                                  'external_audio_consent', 'external_cost_confirmed'):
+                        self.assertFalse(request(endpoints[0], 'prepare',
+                            settings={**chosen, field: False})['ok'])
+                    self.assertEqual(connector.call_count, 0)
+                    prepared = [request(endpoint, 'prepare', settings=dict(chosen)) for endpoint in endpoints]
+                    self.assertTrue(all(item['ok'] for item in prepared))
+                    self.assertTrue(all(item['budget']['allowed'] for item in prepared))
+                    nonces = [item['preparation_nonce'] for item in prepared]
+                    self.assertFalse(request(endpoints[0], 'start', nonce='wrong')['ok'])
+                    with connect(f'ws://127.0.0.1:{endpoints[0][3]}/setup',
+                                 origin=f'http://127.0.0.1:{endpoints[0][3]}', proxy=None) as other:
+                        other_token = json.loads(other.recv(timeout=3))['token']
+                        other.send(json.dumps({'action': 'start', 'token': other_token, 'nonce': nonces[0]}))
+                        self.assertFalse(json.loads(other.recv(timeout=3))['ok'])
+                    self.assertEqual(connector.call_count, 0)
+                    captured_args[0] = endpoints[0][0].setup.prepared[0]
+                    started = request(endpoints[0], capture['start']['action'], nonce=nonces[0])
+                    self.assertTrue(started['ok'])
+                    retain_normal_projection(started)
+                    self.assertTrue(entered.wait(5))
+                    retain_normal_projection(request(endpoints[0], 'status'))
+                    self.assertFalse(request(endpoints[0], 'start', nonce=nonces[0])['ok'])
+                    self.assertFalse(request(endpoints[1], 'start', nonce=nonces[1])['ok'])
+                    self.assertEqual(request(endpoints[1], 'status')['budget']['reason'], 'pending')
+                    self.assertTrue(request(endpoints[1], 'cancel')['ok'])
+                    cancelled = request(endpoints[0], 'cancel')
+                    self.assertTrue(cancelled['ok'])
+                    retain_normal_projection(cancelled)
+                    self.assertEqual(gated, ['caller', 'ai'])
+                    release.set()
+                    servers[0].setup.thread.join(5)
+                    self.assertFalse(servers[0].setup.thread.is_alive())
+                    self.assertEqual(connector.call_count, 1)
+                    finished = request(endpoints[0], 'status')
+                    retain_normal_projection(finished)
+                    result = finished['result']
+                    self.assertEqual((result['reason'], result['connection_attempts'], result['budget_recorded']),
+                                     ('local-end', 1, True))
+                    with urlopen(f'http://127.0.0.1:{endpoints[0][3]}/reception-history', timeout=3) as reply:
+                        records = json.load(reply)['records']
+                    self.assertEqual(len(records), 1)
+                    self.assertEqual((records[0]['call_record_id'], records[0]['end_status'], records[0]['source']),
+                                     (call_ids[0], 'ended', 'injected-test'))
+                    self.assertFalse(request(endpoints[0], 'start', nonce=nonces[0])['ok'])
+                    self.assertTrue(request(endpoints[0], 'reset')['ok'])
+                    again = request(endpoints[0], 'prepare', settings=dict(chosen))
+                    self.assertTrue(again['ok'])
+                    self.assertTrue(again['budget']['allowed'])
+                    self.assertNotEqual(again['preparation_nonce'], nonces[0])
+                    self.assertEqual(connector.call_count, 1)  # No automatic retry.
+                    captured_args[0] = endpoints[0][0].setup.prepared[0]
+                    release.clear()
+                    self.assertTrue(request(endpoints[0], 'start', nonce=again['preparation_nonce'])['ok'])
+                    deadline = time.monotonic() + 5
+                    while connector.call_count < 2 and time.monotonic() < deadline:
+                        time.sleep(.01)
+                    self.assertEqual(connector.call_count, 2)
+                    # Losing the owning setup socket must gate this call as
+                    # well; another page never inherits the active permission.
+                    endpoints[0][1].close()
+                    self.assertTrue(servers[0].setup.stop_event.wait(5))
+                    release.set()
+                    servers[0].setup.thread.join(5)
+                    self.assertFalse(servers[0].setup.thread.is_alive())
+                    self.assertEqual(gated, ['caller', 'ai', 'caller', 'ai'])
+                    self.assertEqual(servers[0].setup.result['connection_attempts'], 1)
+                    with urlopen(f'http://127.0.0.1:{endpoints[0][3]}/reception-history', timeout=3) as reply:
+                        records = json.load(reply)['records']
+                    self.assertEqual([record['call_record_id'] for record in records], call_ids)
+                    self.assertEqual(connector.call_count, 2)
+                    after = json.loads((directory / 'ledger.json').read_text())
+                    self.assertEqual(after['attempts'][:3], before['attempts'])
+                    self.assertEqual(after['reconciliation'], before['reconciliation'])
+                    self.assertEqual(len(after['attempts']), 5)
+                    for name, payload in markers.items():
+                        self.assertEqual((directory / name).read_bytes(), payload)
+                    self.assertEqual(ledger.external_snapshot()['reason'], 'price_expired')
+                    self.assertEqual(ledger.personal_browser_snapshot()['reason'], 'price_expired')
+                    with patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 0, tzinfo=timezone.utc)):
+                        self.assertEqual(ledger.external_snapshot()['reason'], 'already_used')
+                        self.assertEqual(ledger.personal_browser_snapshot()['reason'], 'already_used')
+                    subprocess.run([node, 'tools/check_budgetless_ui.cjs', '--unit-only'], cwd=root,
+                                   env={**os.environ, 'DENWAMATE_UI_NORMAL_PROJECTIONS': json.dumps(projections)},
+                                   capture_output=True, text=True, timeout=20, check=True)
+                finally:
+                    release.set()
+                    for server in servers: server.shutdown()
+                    for thread in threads:
+                        thread.join(5)
+                        self.assertFalse(thread.is_alive())
+
+        def test_external_browser_user_private_choice_is_captured(self):
+            """A later selection does not change the admitted per-call capability."""
+            from datetime import datetime, timezone
+            for selected in (False, True):
+                with self.subTest(private_proxy=selected):
+                    ledger = api_budget.BudgetLedger(self.root / ('normal-private' if selected else 'normal-default'))
+                    observed = []
+                    def runner(args, **hooks):
+                        capability = hooks.get('private_budget')
+                        observed.append((args.incoming_private_proxy, capability is not None,
+                                         hooks.get('browser_user_operation')))
+                        if capability is not None:
+                            capability.reserve()
+                        return {'reason': 'test-stop', 'finalization': 'not-started',
+                                'connection_attempts': 0, 'usage_seconds': None, 'backend_usage': []}
+                    port = app.lab.reserve_port(socket.SOCK_STREAM)
+                    origin = f'http://127.0.0.1:{port}'
+                    with patch('api_budget._now', return_value=datetime(2026, 11, 18, tzinfo=timezone.utc)), \
+                         patch('api_setup.live_trial.run', side_effect=runner), \
+                         app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                            setup_history_store=ReceptionHistory(self.root / ('normal-private-history' if selected else 'normal-default-history'))) as server:
+                        server.setup.budget_ledger = ledger
+                        thread = threading.Thread(target=server.serve_forever, daemon=True)
+                        thread.start()
+                        try:
+                            with connect(f'ws://127.0.0.1:{port}/setup', origin=origin, proxy=None) as ws:
+                                token = json.loads(ws.recv(timeout=3))['token']
+                                def request(action, **values):
+                                    ws.send(json.dumps({'action': action, 'token': token, **values}))
+                                    return json.loads(ws.recv(timeout=3))
+                                values = settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                                    elapsed=0, usage=0, source='external-pcm', external_audio_consent=True,
+                                    managed_audio=False, browser_audio=True, budget_mode='browser-user-operation',
+                                    external_cost_confirmed=True, private_proxy=selected)
+                                prepared = request('prepare', settings=values)
+                                self.assertTrue(prepared['ok'])
+                                values['private_proxy'] = not selected
+                                args = server.setup.prepared[0]
+                                self.assertIs(args.incoming_private_proxy, selected)
+                                self.assertIsNone(args.max_elapsed)
+                                self.assertIsNone(args.max_usage_seconds)
+                                args.budget_mode = api_budget.EXTERNAL_SELF_CONFIRMATION
+                                self.assertFalse(request('start', nonce=prepared['preparation_nonce'])['ok'])
+                                self.assertEqual(observed, [])
+                                args.budget_mode = api_budget.BROWSER_USER_OPERATION
+                                self.assertTrue(request('start', nonce=prepared['preparation_nonce'])['ok'])
+                                server.setup.thread.join(5)
+                                self.assertFalse(server.setup.thread.is_alive())
+                                self.assertEqual(observed, [(selected, selected, True)])
+                                self.assertTrue(server.setup.result['budget_recorded'])
+                                data = json.loads((ledger.directory / 'ledger.json').read_text())
+                                journals = data.get('private_journals', {})
+                                self.assertEqual(bool(journals), selected)
+                                if selected:
+                                    journal = next(iter(journals.values()))
+                                    self.assertTrue(journal['sealed'])
+                                    self.assertEqual(len(journal['attempts']), 1)
+                                    self.assertFalse(journal['attempts'][0]['settled'])
+                        finally:
+                            server.shutdown()
+                            thread.join(3)
+                            self.assertFalse(thread.is_alive())
+
+        def test_external_self_confirmation(self):
+            """Exercise the public browser setup with isolated stores and a stub runner."""
+            from contextlib import ExitStack
+            from datetime import datetime, timedelta, timezone
+            from check_voice_contract import MemoryTransport
+            from incoming_trial import IncomingConsole
+            from voice_ai import OpenAILiveAdapter
+            import incoming_trial
+            from unittest.mock import Mock
+
+            for selected in (True, False):
+                console = object.__new__(IncomingConsole)
+                console._private_proxy_enabled = selected
+                projected = console.proxy_status(None, None)
+                self.assertIs(projected['selected'], selected)
+                self.assertFalse(projected['available'])
+            console._private_proxy_enabled = True
+            console.reception_identity = 'fixture-call 1 fixture-segment'
+            peer = SimpleNamespace(ai=SimpleNamespace(delegation_mode='responses', private_proxy_enabled=True,
+                                                       _private_response_create=lambda: None))
+            call = {'bridge': SimpleNamespace(poll=lambda: None), 'control_port': 1}
+            with patch('incoming_trial.lab.send_control', return_value='proxy:0:idle:1:0'):
+                projected = console.proxy_status(call, peer)
+            self.assertTrue(projected['selected'])
+            self.assertTrue(projected['available'])
+            with patch('incoming_trial.lab.send_control', side_effect=OSError('synthetic failure')):
+                projected = console.proxy_status(call, peer)
+            self.assertTrue(projected['selected'])
+            self.assertFalse(projected['available'])
+
+            now = datetime(2026, 11, 16, 14, 59, tzinfo=timezone.utc)
+            with patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 59, 58, tzinfo=timezone.utc)):
+                self.assertEqual(api_budget.external_price_status(), 'valid')
+            with patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 59, 59, tzinfo=timezone.utc)):
+                self.assertEqual(api_budget.external_price_status(), 'price_expired')
+            with patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 59, 58)):
+                self.assertEqual(api_budget.external_price_status(), 'price_unknown')
+            with patch('api_budget.EXTERNAL_PRICE_EXPIRES_AT', '2026-11-17T14:59:59Z'):
+                self.assertEqual(api_budget.external_price_status(), 'price_unknown')
+            directory = self.root / 'external-self-budget'
+            ledgers = [api_budget.BudgetLedger(directory), api_budget.BudgetLedger(directory)]
+            entered, release, seen = threading.Event(), threading.Event(), []
+            observed_stop = []
+            def runner(args, **hooks):
+                seen.append((args.model, args.voice, args.backend_model, args.max_elapsed, args.max_usage_seconds,
+                             args.incoming_browser_audio, args.incoming_conversation_timed,
+                             hooks['stdin'].readline(8193)))
+                transport = MemoryTransport([])
+                ai = OpenAILiveAdapter(transport)
+                ai.start(model=args.model, voice=args.voice, backend_model=args.backend_model, live_greeting=True)
+                session = transport.sent[0]['session']
+                self.assertEqual((session['model'], session['audio']['output']['voice'],
+                                  session['delegation']['responses']['model'],
+                                  session['delegation']['responses']['max_output_tokens']),
+                                 ('gpt-live-1', 'harema', 'gpt-6-luna', 1024))
+                self.assertEqual([event['type'] for event in transport.sent], ['session.start'])
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError('fixture did not release')
+                console = SimpleNamespace(cancel=threading.Event(), status=lambda: {
+                    'delegation_observation': {'availability': 'observed', 'counts': {'response_created': 10}}})
+                hooks['observer']('poll', console)
+                observed_stop.append((hooks['stop_event'].is_set(), console.cancel.is_set()))
+                return {'reason': 'test-stop', 'finalization': 'closed', 'connection_attempts': 1,
+                        'usage_seconds': 12, 'backend_usage': []}
+
+            chosen = dict(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+                          elapsed=300, usage=420, source='external-pcm', external_audio_consent=True,
+                          managed_audio=False, browser_audio=True, budget_mode='external-self-confirmation',
+                          external_cost_confirmed=True)
+            # Earlier dates are before the currently fixed expiry. Captured
+            # settings still apply to the same owned call across those dates.
+            old = datetime(2026, 11, 15, 3, 50, 33, tzinfo=timezone.utc)
+            new = datetime(2026, 11, 15, 12, 0, 0, tzinfo=timezone.utc)
+            for boundary in (old, new):
+                for delta in ((-1, 0, 1, -2) if boundary == new else (-1, 0, 1)):
+                    instant = boundary + timedelta(seconds=delta)
+                    with self.subTest(boundary=boundary, delta=delta):
+                        selected = delta == -2
+                        ledger = api_budget.BudgetLedger(self.root / f'time-{boundary.hour}-{delta}')
+                        trial = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
+                        adapter = SimpleNamespace(finalized=True, state='new', transport=SimpleNamespace(),
+                                                  usage_seconds=0, backend_usage=[], delegation_mode='responses',
+                                                  private_reflection_connect=None)
+                        connector = Mock(return_value=adapter)
+                        def receive(_options, **hooks):
+                            self.assertIs(hooks['private_proxy_admitted'], selected)
+                            self.assertIs(hooks['adapter_factory'](), adapter)
+                            with self.assertRaisesRegex(RuntimeError, 'single incoming'):
+                                hooks['adapter_factory']()
+                            return {'reason': 'incoming-timeout'}
+                        def run_fake(args, **hooks):
+                            self.assertIs(args.incoming_private_proxy, selected)
+                            self.assertIs(hooks.get('private_budget') is not None, selected)
+                            return incoming_trial.run_authorized(args, hooks['stdin'].readline(8193).strip(),
+                                                                 connector, stop_event=hooks['stop_event'],
+                                                                 connector_kind='injected-test',
+                                                                 private_budget=hooks.get('private_budget'))
+                        with patch('api_budget._now', return_value=instant), \
+                             patch('incoming_trial.run', side_effect=receive), \
+                             patch('api_setup.live_trial.run', side_effect=run_fake):
+                            values = settings(**chosen, private_proxy=selected)
+                            trial.prepare('owner', values)
+                            values['private_proxy'] = not selected
+                            self.assertIs(trial.prepared[0].incoming_private_proxy, selected)
+                            self.assertTrue(trial.snapshot('owner')['budget']['allowed'])
+                            self.assertEqual(connector.call_count, 0)
+                            with self.assertRaisesRegex(ValueError, 'nonce'):
+                                trial.start('owner', nonce='wrong')
+                            # For the before-boundary cases, cross the date
+                            # between preparation and use of the captured call.
+                            start_time = instant + timedelta(seconds=3 if selected else 2) if delta < 0 else instant
+                            with patch('api_budget._now', return_value=start_time):
+                                trial.start('owner', nonce=trial.preparation_nonce)
+                                trial.thread.join(5)
+                            self.assertFalse(trial.thread.is_alive())
+                            self.assertEqual(connector.call_count, 1)
+                            self.assertEqual(trial.result['reason'], 'incoming-timeout')
+                            self.assertEqual(trial.result['connection_attempts'], 1)
+                            with self.assertRaises(ValueError):
+                                trial.start('owner', nonce='wrong')
+            with patch('api_budget._now', return_value=now), ExitStack() as stack:
+                prior = ledgers[0].begin('gpt-live-1', 'gpt-6-luna')
+                ledgers[0].finish(prior, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                          'usage_seconds': 12, 'backend_usage': []})
+                # Failed legacy financial updates stay unresolved, not repaired
+                # or used as a substitute for the separate explicit confirmation.
+                with self.assertRaises(ValueError): ledgers[0].reconcile({})
+                with self.assertRaises(ValueError): ledgers[0].register_plan({})
+                self.assertTrue((directory / 'reconciliation-pending').is_file())
+                self.assertTrue((directory / 'plan-pending').is_file())
+                before = json.loads((directory / 'ledger.json').read_text())
+                servers, sockets, threads, ports = [], [], [], []
+                stack.enter_context(patch('api_setup.live_trial.run', side_effect=runner))
+                try:
+                    for n in range(2):
+                        port = app.lab.reserve_port(socket.SOCK_STREAM)
+                        ports.append(port)
+                        server = stack.enter_context(app.run_server(self.mock_console(), port,
+                            setup_key_store=PrivateKeyStore(self.root / f'external-keys-{n}'),
+                            setup_history_store=ReceptionHistory(self.root / f'external-history-{n}')))
+                        server.setup.budget_ledger = ledgers[n]
+                        thread = threading.Thread(target=server.serve_forever, daemon=True)
+                        thread.start(); threads.append(thread); servers.append(server)
+                        ws = stack.enter_context(connect(f'ws://127.0.0.1:{port}/setup',
+                                                        origin=f'http://127.0.0.1:{port}', proxy=None))
+                        sockets.append((ws, json.loads(ws.recv(timeout=3))['token']))
+
+                    def request(index, action, value=None, nonce=None):
+                        ws, token = sockets[index]
+                        body = {'action': action, 'token': token}
+                        if value is not None: body['settings'] = value
+                        if nonce is not None: body['nonce'] = nonce
+                        ws.send(json.dumps(body))
+                        raw = ws.recv(timeout=3)
+                        self.assertNotIn('synthetic-key', raw)
+                        return json.loads(raw)
+
+                    for changes in ({'external_cost_confirmed': False}, {'budget_mode': 'legacy-unapproved'},
+                                    {'source': 'passive', 'browser_audio': False, 'external_audio_consent': False},
+                                    {'model': 'other'}, {'elapsed': 60}, {'backend': 'client', 'backend_model': '',
+                                                                           'backend_consent': False}):
+                        with self.subTest(rejected=changes):
+                            self.assertFalse(request(0, 'prepare', settings(**{**chosen, **changes}))['ok'])
+                    no_confirmation = settings(**chosen)
+                    del no_confirmation['external_cost_confirmed']
+                    self.assertFalse(request(0, 'prepare', no_confirmation)['ok'])
+                    with patch('api_budget.EXTERNAL_PRICE_EXPIRES_AT', None):
+                        self.assertFalse(request(0, 'prepare', settings(**chosen))['ok'])
+                    with patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 59, 59, tzinfo=timezone.utc)):
+                        self.assertFalse(request(0, 'prepare', settings(**chosen))['ok'])
+                    # An unapproved legacy browser route remains blocked without a plan.
+                    legacy = {key: value for key, value in chosen.items()
+                              if key not in ('budget_mode', 'external_cost_confirmed')}
+                    self.assertTrue(request(0, 'prepare', settings(**legacy))['ok'])
+                    self.assertFalse(request(0, 'start')['ok'])
+                    self.assertTrue(request(0, 'cancel')['ok'])
+                    self.assertEqual(seen, [])
+
+                    prepared = request(0, 'prepare', settings(**chosen))
+                    self.assertTrue(prepared['ok'])
+                    self.assertTrue(prepared['budget']['allowed'])
+                    self.assertEqual(prepared['budget']['mode'], 'external-self-confirmation')
+                    nonce = prepared['preparation_nonce']
+                    self.assertFalse(request(0, 'start')['ok'])
+                    self.assertFalse(request(0, 'start', nonce='wrong')['ok'])
+                    # Same server, different connection: it cannot obtain or use the owned nonce.
+                    with connect(f'ws://127.0.0.1:{ports[0]}/setup',
+                                 origin=f'http://127.0.0.1:{ports[0]}', proxy=None) as foreign:
+                        foreign_hello = json.loads(foreign.recv(timeout=3))
+                        self.assertNotIn('preparation_nonce', foreign_hello)
+                        foreign.send(json.dumps({'action': 'start', 'token': foreign_hello['token'], 'nonce': nonce}))
+                        self.assertFalse(json.loads(foreign.recv(timeout=3))['ok'])
+                    with patch('api_budget.EXTERNAL_PRICE_EXPIRES_AT', None):
+                        unknown = request(0, 'start', nonce=nonce)
+                        self.assertFalse(unknown['ok'])
+                        self.assertEqual(unknown['budget']['reason'], 'price_unknown')
+                    with patch('api_budget._now', return_value=now + timedelta(minutes=2)):
+                        expired = request(0, 'start', nonce=nonce)
+                        self.assertFalse(expired['ok'])
+                        self.assertEqual(expired['budget']['reason'], 'price_expired')
+                    self.assertEqual(seen, [])
+                    self.assertTrue(request(0, 'cancel')['ok'])
+                    self.assertFalse(request(0, 'start', nonce=nonce)['ok'])
+                    next_prepared = request(0, 'prepare', settings(**chosen))
+                    self.assertTrue(next_prepared['ok'])
+                    self.assertNotEqual(next_prepared['preparation_nonce'], nonce)
+                    self.assertFalse(request(0, 'start', nonce=nonce)['ok'])
+
+                    # Separate servers share a lock and cannot both spend the one reservation.
+                    other = request(1, 'prepare', settings(**chosen))
+                    self.assertTrue(other['ok'])
+                    barrier, replies = threading.Barrier(2), [None, None]
+                    nonces = [next_prepared['preparation_nonce'], other['preparation_nonce']]
+                    def compete(index):
+                        barrier.wait(timeout=3)
+                        replies[index] = request(index, 'start', nonce=nonces[index])
+                    contenders = [threading.Thread(target=compete, args=(n,)) for n in range(2)]
+                    for contender in contenders: contender.start()
+                    for contender in contenders:
+                        contender.join(5)
+                        self.assertFalse(contender.is_alive())
+                    self.assertEqual(sum(reply['ok'] for reply in replies), 1)
+                    self.assertTrue(entered.wait(3))
+                    winner = next(n for n in range(2) if replies[n]['ok'])
+                    loser = 1 - winner
+                    self.assertFalse(request(loser, 'start', nonce=nonces[loser])['ok'])
+                    self.assertTrue(request(loser, 'cancel')['ok'])
+                    release.set()
+                    servers[winner].setup.thread.join(5)
+                    self.assertFalse(servers[winner].setup.thread.is_alive())
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual(seen[0], ('gpt-live-1', 'harema', 'gpt-6-luna', 300, 420, True, True,
+                                               'synthetic-key\n'))
+                    self.assertEqual(observed_stop, [(True, True)])
+                    self.assertTrue(servers[winner].setup.result['budget_recorded'])
+                    self.assertFalse(request(winner, 'start', nonce=nonces[winner])['ok'])
+                    self.assertTrue(request(winner, 'reset')['ok'])
+                    again = request(winner, 'prepare', settings(**chosen))
+                    self.assertTrue(again['ok'])
+                    self.assertFalse(again['budget']['allowed'])
+                    self.assertEqual(again['budget']['reason'], 'already_used')
+                    self.assertFalse(request(winner, 'start', nonce=again['preparation_nonce'])['ok'])
+                    self.assertTrue(request(winner, 'cancel')['ok'])
+                    after = json.loads((directory / 'ledger.json').read_text())
+                    self.assertEqual(after['attempts'][0], before['attempts'][0])
+                    self.assertEqual(after['reconciliation'], before['reconciliation'])
+                    self.assertEqual(len(after['attempts']), len(before['attempts']) + 1)
+                    self.assertTrue((directory / 'reconciliation-pending').is_file())
+                    self.assertTrue((directory / 'plan-pending').is_file())
+                    self.assertFalse(ledgers[0].snapshot()['allowed'])
+                finally:
+                    release.set()
+                    for server in servers: server.shutdown()
+                    for thread in threads:
+                        thread.join(5)
+                        self.assertFalse(thread.is_alive())
+
+            # Independent captured settings and the fixed expiry remain checked
+            # at both the runner and actual connector boundaries.
+            isolated = api_setup.TrialSetup(self.mock_console(), key_store=self.store,
+                                            budget_ledger=api_budget.BudgetLedger(self.root / 'late-budget'))
+            values = settings(**chosen)
+            with patch('api_budget._now', return_value=now):
+                isolated.prepare('owner', values)
+                values.update(model='mutated-after-prepare', external_cost_confirmed=False)
+                self.assertTrue(api_budget.external_settings_approved(isolated.prepared[0]))
+                isolated.prepared[0].budget_mode = None
+                self.assertFalse(isolated.snapshot()['budget']['allowed'])
+                with self.assertRaises(ValueError):
+                    isolated.start('owner', nonce=isolated.preparation_nonce)
+                isolated.prepared[0].budget_mode = api_budget.EXTERNAL_SELF_CONFIRMATION
+            args, key_input, connector = isolated.prepared
+            isolated.stop_event = threading.Event()
+            with patch('api_budget._now', return_value=now + timedelta(minutes=2)), \
+                    patch('api_setup.live_trial.run') as denied:
+                isolated._run(args, key_input, connector)
+                denied.assert_not_called()
+            self.assertEqual(isolated.result['reason'], 'price-or-settings-unavailable')
+            self.assertEqual(isolated.result['connection_attempts'], 0)
+            args.external_cost_confirmed = False
+            with patch('api_budget._now', return_value=now), patch('api_setup.live_trial.run') as denied:
+                isolated._run(args, key_input, connector)
+                denied.assert_not_called()
+            self.assertEqual(isolated.result['reason'], 'price-or-settings-unavailable')
+            self.assertEqual(isolated.result['connection_attempts'], 0)
+            connector = Mock()
+            def late_incoming(_options, **hooks):
+                with self.assertRaises(RuntimeError):
+                    hooks['adapter_factory']()
+                return {'reason': 'incoming-timeout'}
+            with patch('api_budget._now', return_value=now), \
+                    patch('incoming_trial.run', side_effect=late_incoming):
+                late_result = incoming_trial.run_authorized(args, 'synthetic-key', connector)
+            connector.assert_not_called()
+            self.assertEqual(late_result['connection_attempts'], 0)
+
+            args.external_cost_confirmed = True
+            with patch('api_budget._now', return_value=now + timedelta(minutes=2)), \
+                    patch('incoming_trial.run', side_effect=late_incoming):
+                late_result = incoming_trial.run_authorized(args, 'synthetic-key', connector)
+            connector.assert_not_called()
+            self.assertEqual(late_result['connection_attempts'], 0)
+            adapter = SimpleNamespace(finalized=True, state='new', transport=SimpleNamespace(),
+                                      usage_seconds=0, backend_usage=[], delegation_mode='responses')
+            connector = Mock(return_value=adapter)
+            def one_incoming(_options, **hooks):
+                self.assertIs(hooks['adapter_factory'](), adapter)
+                with self.assertRaises(RuntimeError):
+                    hooks['adapter_factory']()
+                return {'reason': 'incoming-timeout'}
+            with patch('api_budget._now', return_value=now), \
+                    patch('incoming_trial.run', side_effect=one_incoming):
+                single_result = incoming_trial.run_authorized(args, 'synthetic-key', connector)
+            self.assertEqual(connector.call_count, 1)
+            self.assertEqual(single_result['connection_attempts'], 1)
+            self.assert_beginner_payload_reaches_single_fake_connection(now)
+
+        def assert_beginner_payload_reaches_single_fake_connection(self, now):
+            """Send the real client fixture's owned-choice payload into public setup."""
+            import incoming_trial
+            from unittest.mock import Mock
+
+            def find_node():
+                bundled = Path('/home/user/_dev/HermesAgents/runtime/tools/node-26.12.1-linux-x64/bin/node')
+                return str(bundled) if bundled.is_file() else (shutil.which('node') or shutil.which('node.exe'))
+            with patch.object(Path, 'is_file', return_value=False), \
+                    patch('shutil.which', side_effect=lambda name: 'C:/fixture/node.exe' if name == 'node.exe' else None):
+                self.assertEqual(find_node(), 'C:/fixture/node.exe')
+            node = find_node()
+            self.assertTrue(node, 'Node is required for the actual client payload fixture')
+            root = Path(__file__).resolve().parents[1]
+            completed = subprocess.run([node, 'tools/check_budgetless_ui.cjs', '--emit-beginner'],
+                                       cwd=root, capture_output=True, text=True, timeout=20, check=True)
+            lines = [line.removeprefix('BEGINNER_CAPTURE=') for line in completed.stdout.splitlines()
+                     if line.startswith('BEGINNER_CAPTURE=')]
+            self.assertEqual(len(lines), 1)
+            capture = json.loads(lines[0])
+            self.assertEqual((capture['prepare']['action'], capture['start']['action']), ('prepare', 'start'))
+            chosen = capture['prepare']['settings']
+            self.assertFalse(chosen['private_proxy'])
+            self.assertTrue(chosen['use_saved_key'])
+            self.assertEqual(chosen['key'], '')
+            ledger = api_budget.BudgetLedger(self.root / 'beginner-owned-budget')
+            store = PrivateKeyStore(self.root / 'beginner-owned-key')
+            self.addCleanup(store.close)
+            store.save('synthetic-key')
+            calls, attached, commands = [], [], []
+
+            def connector(**options):
+                calls.append(options)
+                transport = app.MockLiveTransport()
+                send = transport.send
+                def capture_command(raw):
+                    commands.append(json.loads(raw))
+                    return send(raw)
+                transport.send = capture_command
+                adapter = app.OpenAILiveAdapter(transport)
+                adapter.private_reflection_connect = lambda session_id: attached.append(session_id)
+                return adapter
+
+            def fake_incoming(_options, **hooks):
+                self.assertFalse(hooks['private_proxy_admitted'])
+                adapter = hooks['adapter_factory']()
+                with self.assertRaisesRegex(RuntimeError, 'single incoming'):
+                    hooks['adapter_factory']()
+                peer = app.LiveMediaPeer(adapter_factory=lambda: adapter, wait_started=False,
+                                         model=hooks['model'], voice=hooks['voice'],
+                                         backend_model=hooks['backend_model'],
+                                         private_proxy_enabled=hooks['private_proxy_admitted'])
+                try:
+                    self.assertTrue(peer.startup_ready.wait(3))
+                    self.assertFalse(peer.reflection_selected)
+                    self.assertIsNone(peer.reflection)
+                    self.assertIsNone(adapter._private_reflection_connect)
+                    # A later selected factory must not change the captured call.
+                    adapter.private_reflection_connect = Mock(side_effect=AssertionError('unexpected attach'))
+                    self.assertIsNone(adapter._private_reflection_connect)
+                    session = next(x['session'] for x in commands if x['type'] == 'session.start')
+                    self.assertEqual((session['model'], session['audio']['output']['voice'],
+                                      session['delegation']['type'], session['delegation']['responses']['model'],
+                                      session['delegation']['responses']['max_output_tokens']),
+                                     ('gpt-live-1', 'harema', 'responses', 'gpt-6-luna', 1024))
+                finally:
+                    peer.close()
+                return {'reason': 'incoming-timeout', 'channel_end_confirmed': False}
+
+            def runner(args, **hooks):
+                self.assertFalse(args.incoming_private_proxy)
+                self.assertIsNone(hooks.get('private_budget'))
+                key = hooks['stdin'].readline(8193).strip()
+                return incoming_trial.run_authorized(args, key, connector, stop_event=hooks['stop_event'])
+
+            port = app.lab.reserve_port(socket.SOCK_STREAM)
+            origin = f'http://127.0.0.1:{port}'
+            with patch('api_budget._now', return_value=now), \
+                 patch('incoming_trial.run', side_effect=fake_incoming), \
+                 patch('api_setup.live_trial.run', side_effect=runner), \
+                 app.run_server(self.mock_console(), port, setup_key_store=store,
+                                setup_history_store=ReceptionHistory(self.root / 'beginner-owned-history')) as server:
+                server.setup.budget_ledger = ledger
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with connect(f'ws://127.0.0.1:{port}/setup', origin=origin, proxy=None) as ws:
+                        token = json.loads(ws.recv(timeout=3))['token']
+                        ws.send(json.dumps({'action': capture['prepare']['action'], 'token': token, 'settings': chosen}))
+                        prepared = json.loads(ws.recv(timeout=3))
+                        self.assertTrue(prepared['ok'])
+                        self.assertFalse(prepared['private_proxy_selected'])
+                        self.assertEqual(calls, [])
+                        ws.send(json.dumps({'action': capture['start']['action'], 'token': token,
+                                            'nonce': prepared['preparation_nonce']}))
+                        self.assertTrue(json.loads(ws.recv(timeout=3))['ok'])
+                        server.setup.thread.join(10)
+                        self.assertFalse(server.setup.thread.is_alive())
+                        self.assertEqual(server.setup.result['connection_attempts'], 1)
+                        self.assertEqual(len(calls), 1)
+                        self.assertEqual(attached, [])
+                        self.assertEqual(sum(item['type'] == 'session.start' for item in commands), 1)
+                finally:
+                    server.shutdown()
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
         def test_public_paid_start_is_refused_without_connecting(self):
+            from datetime import datetime, timezone
             port = app.lab.reserve_port(socket.SOCK_STREAM)
             origin = f"http://127.0.0.1:{port}"
-            with app.run_server(self.mock_console(), port, setup_key_store=self.store,
+            with patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 59, 59, tzinfo=timezone.utc)), \
+                 app.run_server(self.mock_console(), port, setup_key_store=self.store,
                                 setup_history_store=ReceptionHistory(self.root / "history")) as server:
                 # This refusal test must never depend on the real ledger's
                 # current authorization or touch it during a paid-start check.
@@ -3883,10 +5173,13 @@ if __name__ == "__main__":
                         hello = json.loads(ws.recv(timeout=3))
                         token = hello["token"]
                         self.assertFalse(hello["budget"]["allowed"])
-                        self.assertEqual(hello["budget"]["reason"], "unreconciled")
-                        self.assertEqual(hello["budget"]["attempts"], 5)
+                        self.assertEqual(hello["budget"]["reason"], "price_expired")
+                        self.assertNotIn("attempts", hello["budget"])
                         ws.send(json.dumps({"token": token, "action": "prepare", "settings": settings()}))
-                        self.assertTrue(json.loads(ws.recv(timeout=3))["ok"])
+                        prepared = json.loads(ws.recv(timeout=3))
+                        self.assertTrue(prepared["ok"])
+                        self.assertFalse(prepared["budget"]["allowed"])
+                        self.assertEqual(prepared["budget"]["reason"], "external_confirmation_required")
                         with patch("api_setup.live_trial.run") as runner:
                             ws.send(json.dumps({"token": token, "action": "start"}))
                             reply = ws.recv(timeout=3)
@@ -3900,17 +5193,19 @@ if __name__ == "__main__":
                     self.assertFalse(thread.is_alive())
 
         def test_public_reconciliation_and_single_paid_admission_without_network(self):
+            """Legacy public financial actions refuse without changing an isolated ledger.
+
+            The single-admission, nonce, cancellation and expiry cases now run
+            in test_external_self_confirmation using the supported contract.
+            The historical name is retained for the published regression recipe.
+            """
             from contextlib import ExitStack
             directory = self.root / 'budget-private'
             ledgers = [api_budget.BudgetLedger(directory), api_budget.BudgetLedger(directory)]
-            entered, release, seen = threading.Event(), threading.Event(), []
-            def fake_runner(args, **kwargs):
-                seen.append((args.model, args.voice, args.backend_model, kwargs['stdin'].readline(8193)))
-                entered.set()
-                if not release.wait(5): raise RuntimeError('fixture timeout')
-                return {'reason': 'test-stop', 'finalization': 'closed', 'connection_attempts': 1,
-                        'usage_seconds': 10, 'backend_usage': []}
-            with ExitStack() as stack, patch('api_setup.live_trial.run', side_effect=fake_runner):
+            prior = ledgers[0].begin('gpt-live-1', 'gpt-6-luna')
+            ledgers[0].finish(prior, {'connection_attempts': 1, 'finalization': 'unconfirmed',
+                                      'usage_seconds': 10, 'backend_usage': []})
+            with ExitStack() as stack, patch('api_setup.live_trial.run') as runner:
                 servers, sockets, threads = [], [], []
                 try:
                     for n in range(2):
@@ -3931,30 +5226,29 @@ if __name__ == "__main__":
                         ws.send(json.dumps(body)); raw = ws.recv(timeout=3)
                         self.assertNotIn('synthetic-key', raw)
                         return json.loads(raw)
-                    bad = self.budget_fixture(ledgers[0], history=[])
-                    self.assertFalse(request(0, 'reconcile-budget', bad)['ok'])
-                    self.assertFalse(request(0, 'status')['budget']['allowed'])
-                    self.assertTrue(request(0, 'reconcile-budget', self.budget_fixture(ledgers[0]))['ok'])
-                    self.assertTrue(request(0, 'reconcile-budget', self.aggregate_fixture(ledgers[0]))['budget']['allowed'])
+                    before = {p.relative_to(directory): p.read_bytes() for p in directory.rglob('*') if p.is_file()}
+                    with patch.object(servers[0].setup, 'reconcile_budget') as reconcile, \
+                         patch.object(servers[0].setup, 'register_budget_plan') as register:
+                        for action, data in (('reconcile-budget', self.budget_fixture(ledgers[0], history=[])),
+                                             ('reconcile-budget', self.budget_fixture(ledgers[0])),
+                                             ('reconcile-budget', self.aggregate_fixture(ledgers[0])),
+                                             ('register-budget-plan', self.developer_plan_fixture())):
+                            reply = request(0, action, data)
+                            self.assertEqual(reply['action'], action)
+                            self.assertFalse(reply['ok'])
+                            self.assertEqual(reply['phase'], 'idle')
+                        reconcile.assert_not_called()
+                        register.assert_not_called()
                     chosen = dict(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna', elapsed=300, usage=420)
                     for n in range(2): self.assertTrue(request(n, 'prepare', settings(**chosen))['ok'])
-                    self.assertTrue(request(0, 'cancel')['ok'])
-                    self.assertEqual(seen, [])  # Cancelled preparation never reserves or starts.
-                    self.assertTrue(request(0, 'prepare', settings(**chosen))['ok'])
-                    self.assertTrue(request(0, 'start')['ok'])
-                    self.assertTrue(entered.wait(3))
-                    # Force a stale preflight; the second server's locked admission still refuses.
-                    with patch.object(ledgers[1], 'snapshot', return_value={'allowed': True}):
-                        self.assertFalse(request(1, 'start')['ok'])
-                    self.assertEqual(len(seen), 1)
-                    self.assertTrue(request(1, 'cancel')['ok'])
-                    release.set(); servers[0].setup.thread.join(3)
-                    self.assertFalse(servers[0].setup.thread.is_alive())
-                    self.assertTrue(servers[0].setup.result['budget_recorded'])
-                    self.assertEqual(seen, [('gpt-live-1', 'harema', 'gpt-6-luna', 'synthetic-key\n')])
-                    self.assertEqual(ledgers[1].snapshot()['reason'], 'unreflected_unknown')
+                    for n in range(2):
+                        self.assertFalse(request(n, 'start')['ok'])
+                        self.assertTrue(request(n, 'cancel')['ok'])
+                    runner.assert_not_called()
+                    self.assertEqual(before, {p.relative_to(directory): p.read_bytes()
+                                              for p in directory.rglob('*') if p.is_file()})
+                    self.assertEqual(json.loads((directory / 'ledger.json').read_text())['attempts'][0]['id'], prior)
                 finally:
-                    release.set()
                     for server in servers: server.shutdown()
                     for thread in threads: thread.join(3); self.assertFalse(thread.is_alive())
 

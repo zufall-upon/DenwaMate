@@ -712,6 +712,14 @@ class LiveContractTests(unittest.TestCase):
         backend = session["delegation"]["responses"]
         tool = backend["tools"][0]
         self.assertIn("question", tool["parameters"]["required"])
+        evidence_description = tool["parameters"]["properties"]["evidence"]["description"]
+        for text in ("文字どおり引用", "context.transcript", "caller原文", "範囲外や欠落を推測しない"):
+            self.assertIn(text, evidence_description)
+        self.assertIn("古い断片は連続するcaller断片だけ", evidence_description)
+        self.assertIn("valueは原文の抜き出し", backend["instructions"])
+        self.assertIn("evidenceは発信者の原文を文字どおり引用", backend["instructions"])
+        self.assertIn("AI候補・発信者未確認", evidence_description)
+        self.assertIn("AI候補・発信者未確認", backend["instructions"])
         self.assertIn("AI確認質問", tool["parameters"]["properties"]["question"]["description"])
         self.assertNotIn(conversation, backend["instructions"])
         self.assertEqual(backend["max_output_tokens"], 1024)
@@ -1396,6 +1404,14 @@ class LiveContractTests(unittest.TestCase):
         self.assertEqual(snapshot["stages"]["rust"], "not_reached")
         self.assertNotIn("secret", json.dumps(snapshot))
         self.assertNotIn("private-fragment", json.dumps(snapshot))
+        ai._observe_pending("caller evidence not yet retained")
+        ai._observe_pending("secret-pending-reason")
+        pending = ai.delegation_observation()
+        self.assertEqual((pending["counts"]["pending_created"], pending["pending_reasons"]["evidence_wait"],
+                          pending["pending_reasons"]["other"]), (2, 1, 1))
+        self.assertNotIn("secret-pending-reason", json.dumps(pending))
+        pending["pending_reasons"]["other"] = -1
+        self.assertEqual(ai.delegation_observation()["pending_reasons"]["other"], 1)
         snapshot["counts"]["receipt_sent"] = -1
         self.assertEqual(ai.delegation_observation()["counts"]["receipt_sent"], 1)
         from voice_ai import DELEGATION_COUNT_LIMIT

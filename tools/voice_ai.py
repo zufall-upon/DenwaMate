@@ -56,7 +56,7 @@ RECEPTION_TOOL = {"type": "function", "name": "record_reception_update",
                       "description": "setは未確認候補の設定・訂正（同値でも確認を撤回）、appendは用件への補足、confirmはその項目への明確な了承、refuseは辞退。対象は文脈で判断する。最新発話の全項目の必要更新を適用した後、最後にreviewを呼ぶ。reviewは状態を変えず全体の整理済みを伝える。確認待ちを確認済みにはしない。"},
         "value": {"type": "string", "description": "人が引き継げる自然な要約。言い換え・整理してよい。用件のsetは未撤回の期限・予算・急ぎか等も保つ。氏名の漢字や番号は創作しない。番号は発言に基づく数字。confirmは空文字で現在の項目・revisionの候補を指す。confirmで値を変更しない。refuse/reviewも空文字。"},
         "revision": {"type": "integer", "minimum": 0, "description": "現在の項目revision。初期値0。結果を参照。"},
-        "evidence": {"type": "string", "description": "参照元の発信者の実際の言葉。assistantが間に届いたcaller断片も連結して参照できる。要約valueと同じ表現や最新発話の文字末尾は不要。同意の対象と後続の留保・補足・訂正は会話全体から判断する。reviewのfield/revisionは現在の任意の項目。"},
+        "evidence": {"type": "string", "description": "参照元の発信者の実際の言葉を文字どおり引用する。tool結果のcontext.transcriptが返った場合は、その中のcaller原文を参照し、範囲外や欠落を推測しない。断片間には表示されない会話があり得る。引用が照合できないset/appendはAI候補・発信者未確認として残る場合があり、原文対応や確認済みを捏造しない。set/appendは保持された古いcaller断片も参照でき、confirm/refuse/reviewは直近会話の範囲で扱う。直近会話ではassistantが間に届いたcaller断片も連結できるが、古い断片は連続するcaller断片だけを連結する。要約valueと同じ表現や最新発話の文字末尾は不要。同意の対象と後続の留保・補足・訂正は会話全体から判断する。reviewのfield/revisionは現在の任意の項目。"},
         "question": {"type": "string", "description": "confirmではAI確認質問と両側の会話を踏まえ、何への了承かを判断して記す。定型文や疑問符は不要。他の操作は空文字。"},
         "context_version": {"type": ["integer", "null"], "minimum": 0, "description": "直前のtool結果のcontext.version。初回・不明はnull。confirm/reviewにはアプリから返された現候補と会話を読み、留保・訂正を必要な項目へ適用した上でその版を指定する。nullや古い版なら現contextが返るので、相手に同じ説明を繰り返させず内部で読み直す。Live内部入力を見た証明ではない。"},
     }, "required": ["field", "operation", "value", "revision", "evidence", "question", "context_version"], "additionalProperties": False}, "strict": True}
@@ -243,7 +243,7 @@ class PrivateResponsesTransport:
     """
     MAX_RESPONSE_BYTES = 262144
 
-    def __init__(self, api_key, *, reserve, settle, timeout=10):
+    def __init__(self, api_key, *, reserve, settle, timeout=10, managed_stop=None):
         if (not isinstance(api_key, str) or not api_key or
                 any(not 33 <= ord(c) <= 126 for c in api_key) or
                 not callable(reserve) or not callable(settle) or
@@ -254,6 +254,7 @@ class PrivateResponsesTransport:
         self._reserve = reserve
         self._settle = settle
         self._timeout = timeout
+        self._managed_stop = managed_stop
 
     def __call__(self, request):
         if (not isinstance(request, dict) or request.get('model') != 'gpt-6-luna' or
@@ -267,16 +268,21 @@ class PrivateResponsesTransport:
             raise ValueError('private Responses request too large')
         # Reserve before constructing a connection. A timed-out or cancelled
         # call may still be billable, so never return its lease as unused.
+        connection, lease, result, usage = None, None, None, None
         try:
-            lease = self._reserve()
-        except Exception:
-            raise ValueError('private Responses admission unavailable') from None
-        connection, result, usage = None, None, None
-        try:
-            connection = http.client.HTTPSConnection('api.openai.com', timeout=self._timeout)
-            connection.request('POST', '/v1/responses', body=payload, headers={
-                'Authorization': 'Bearer ' + self._api_key, 'Content-Type': 'application/json',
-                'Accept': 'application/json'})
+            def start_request():
+                nonlocal connection, lease
+                lease = self._reserve()
+                connection = http.client.HTTPSConnection('api.openai.com', timeout=self._timeout)
+                connection.request('POST', '/v1/responses', body=payload, headers={
+                    'Authorization': 'Bearer ' + self._api_key, 'Content-Type': 'application/json',
+                    'Accept': 'application/json'})
+            # A threshold observation and the actual request initiation use the
+            # same lock. A previously started request remains uncertain.
+            if self._managed_stop is None:
+                start_request()
+            else:
+                self._managed_stop.start_if_open(start_request)
             response = connection.getresponse()
             raw = response.read(self.MAX_RESPONSE_BYTES + 1)
             if response.status != 200 or len(raw) > self.MAX_RESPONSE_BYTES:
@@ -299,10 +305,13 @@ class PrivateResponsesTransport:
                     pass
             # None means remote usage is unknown, not zero. The accounting
             # owner must preserve that marker even when the call was retired.
-            try:
-                self._settle(lease, usage)
-            except Exception:
-                result = None
+            if lease is not None:
+                try:
+                    self._settle(lease, usage)
+                except Exception:
+                    result = None
+        if lease is None:
+            raise ValueError('private Responses admission unavailable') from None
         if result is None:
             raise RuntimeError('private Responses failed or usage unconfirmed') from None
         return result
@@ -427,6 +436,11 @@ DELEGATION_COUNTS = ("delegation_created", "duplicate_delegation", "response_eve
 REJECTION_CLASSES = ("revision", "evidence_missing", "evidence_ambiguous", "evidence_rejected",
     "confirmation_evidence", "retired", "invalid_arguments", "unknown_function", "capacity",
     "ambiguous_delegation", "not_connected", "other")
+PENDING_CLASSES = ("evidence_wait", "caller_settling", "audio_wait", "other")
+PENDING_REASONS = {"caller evidence not yet retained": "evidence_wait",
+                   "caller material not yet available": "evidence_wait",
+                   "caller reply still settling": "caller_settling",
+                   "output interval not yet confirmed": "audio_wait"}
 REJECTION_REASONS = {"caller evidence timeout": "evidence_missing", "caller evidence ambiguous": "evidence_ambiguous",
     "AI segment retired": "retired", "invalid arguments": "invalid_arguments", "unknown function": "unknown_function",
     "pending capacity exceeded": "capacity", "ambiguous delegation": "ambiguous_delegation",
@@ -515,6 +529,67 @@ def clean_startup_diagnostic(value):
                                   'close_code': close, 'started_seconds': duration('started_seconds'),
                                   'duration_seconds': duration('duration_seconds')}
     return result
+
+
+class ManagedResponseStop:
+    """Per-session local created-ID observation, never a provider billing cap."""
+    def __init__(self, limit, stop_event):
+        if type(limit) is not int or limit != 10:
+            raise ValueError('invalid managed observation stop')
+        self.limit, self.stop_event = limit, stop_event
+        self.lock = threading.RLock()
+        self.ids = set()
+        self.requested = False
+        self.failed = False
+        self.on_stop = None
+
+    def observe(self, envelope):
+        nested = envelope.get('event') if isinstance(envelope, dict) else None
+        if not isinstance(nested, dict) or nested.get('type') != 'response.created':
+            return
+        response = nested.get('response')
+        ident = response.get('id') if isinstance(response, dict) else None
+        try:
+            valid = isinstance(ident, str) and 1 <= len(ident) <= 512
+            digest = hashlib.sha256(ident.encode('utf-8')).digest() if valid else None
+        except UnicodeError:
+            digest = None
+        with self.lock:
+            was_stopped = self.stop_event.is_set()
+            if digest is None or (digest not in self.ids and len(self.ids) >= 1000):
+                self.failed = True
+                self.stop_event.set()
+            else:
+                self.ids.add(digest)
+                if len(self.ids) >= self.limit:
+                    self.requested = True
+                    self.stop_event.set()
+            notify = not was_stopped and self.stop_event.is_set()
+        if notify:
+            self._notify_stop()
+
+    def start_if_open(self, operation):
+        with self.lock:
+            if self.stop_event.is_set():
+                raise ValueError('managed observation stop requested')
+            return operation()
+
+    def fail(self):
+        with self.lock:
+            notify = not self.stop_event.is_set()
+            self.failed = True
+            self.stop_event.set()
+        if notify:
+            self._notify_stop()
+
+    def _notify_stop(self):
+        if self.on_stop is not None:
+            try:
+                self.on_stop()
+            except Exception:
+                # The event remains set and the runner's cleanup still owns
+                # gating and finalization; this is not a successful close.
+                pass
 
 
 class StartupDiagnostics:
@@ -746,8 +821,13 @@ class OpenAILiveAdapter:
         self._observation_started = False
         self._observation_counts = dict.fromkeys(DELEGATION_COUNTS, 0)
         self._observation_rejections = dict.fromkeys(REJECTION_CLASSES, 0)
+        self._observation_pending_reasons = dict.fromkeys(PENDING_CLASSES, 0)
         self._observation_saturated = False
         self._sent_commands = SentLiveCommands()
+        # Installed before start by the admitted runner, never via later UI edits.
+        self.managed_response_stop = None
+        self._managed_response_stop = None
+        self._processed_managed_created = {}
 
     def _observe(self, name, *, rejection=False):
         # Only locally selected keys are accepted; never retain a wire value.
@@ -759,6 +839,17 @@ class OpenAILiveAdapter:
                 counts[name] += 1
             else:
                 self._observation_saturated = True
+
+    def _observe_pending(self, reason):
+        # Keep only a fixed class; the original reason is never retained.
+        category = PENDING_REASONS.get(reason, "other") if isinstance(reason, str) else "other"
+        with self._observation_lock:
+            for counts, key in ((self._observation_counts, "pending_created"),
+                                (self._observation_pending_reasons, category)):
+                if counts[key] < DELEGATION_COUNT_LIMIT:
+                    counts[key] += 1
+                else:
+                    self._observation_saturated = True
 
     def observe_rust_result(self, reply):
         """Record only the outcome of an actual RAPPLYS, not its payload."""
@@ -777,6 +868,7 @@ class OpenAILiveAdapter:
             if self.delegation_mode != "responses":
                 return {"availability": "not_applicable", "counts": None, "rejections": None, "stages": None}
             counts, rejects = dict(self._observation_counts), dict(self._observation_rejections)
+            pending_reasons = dict(self._observation_pending_reasons)
             def stage(observed, upstream):
                 return "observed" if observed else ("not_observed" if upstream else "not_reached")
             evidence = (counts["evidence_matched"] or counts["pending_created"] or
@@ -791,7 +883,8 @@ class OpenAILiveAdapter:
                 "receipt": stage(counts["receipt_sent"] + counts["receipt_send_failed"], counts["function_call_completed"]),
                 "continuation": stage(counts["continuation_sent"] + counts["continuation_send_failed"], counts["response_completed"])}
             return {"availability": "observed", "counts": counts, "rejections": rejects,
-                    "stages": stages, "count_limit": DELEGATION_COUNT_LIMIT, "saturated": self._observation_saturated}
+                    "pending_reasons": pending_reasons, "stages": stages,
+                    "count_limit": DELEGATION_COUNT_LIMIT, "saturated": self._observation_saturated}
 
     def transcript_snapshot(self):
         """Detached bounded fragments in arrival order; times are session-relative.
@@ -958,6 +1051,9 @@ class OpenAILiveAdapter:
         if type(private_proxy_enabled) is not bool or (private_proxy_enabled and backend_model is None):
             raise ValueError("private proxy requires a captured Responses mode")
         self.private_proxy_enabled = private_proxy_enabled
+        if self.managed_response_stop is not None and (backend_model is None or not private_proxy_enabled):
+            raise ValueError('managed observation stop requires captured private Responses')
+        self._managed_response_stop = self.managed_response_stop
         self.private_response_model = backend_model
         self._private_response_create = self.private_response_create if private_proxy_enabled else None
         self._private_reflection_connect = self.private_reflection_connect if private_proxy_enabled else None
@@ -968,7 +1064,7 @@ class OpenAILiveAdapter:
         if backend_model is not None:
             self.delegation_mode = "responses"
             delegation = {"type": "responses", "responses": {"model": backend_model,
-                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。途中の単一項目の成功を全体完了とみなさない。review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。" + reception,
+                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。valueは原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。evidenceは発信者の原文を文字どおり引用する。照合できない値はAI候補・発信者未確認であり、確認済みや正確な原文対応と断言しない。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。途中の単一項目の成功を全体完了とみなさない。review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。" + reception,
                 "tools": [RECEPTION_TOOL], "tool_choice": "auto", "parallel_tool_calls": False,
                 "max_output_tokens": OUTPUT_TOKENS}}
         session = {
@@ -993,7 +1089,8 @@ class OpenAILiveAdapter:
                    "delegation_id": None, "content": content})
 
     def append_audio(self, pcm):
-        if self.state != "active" or not self.audio_enabled:
+        if (self.state != "active" or not self.audio_enabled or
+                (self._managed_response_stop is not None and self._managed_response_stop.stop_event.is_set())):
             return False
         self.send({"type": "session.input_audio.append", "audio": base64.b64encode(encode_ulaw(pcm)).decode("ascii")})
         return True
@@ -1175,8 +1272,18 @@ class OpenAILiveAdapter:
         return VoiceEvent("control")
 
     def _response_event(self, envelope, after_gate):
+        self.observe_managed_response(envelope)
         with self._pending_lock:
             self._response_event_locked(envelope, after_gate)
+
+    def observe_managed_response(self, envelope):
+        # Sideband observes only the created ID; the primary alone handles
+        # tools and usage. Both paths share one deduplicating stop capability.
+        stop = self._managed_response_stop
+        if stop is not None:
+            stop.observe(envelope)
+            if stop.stop_event.is_set():
+                self.stop_audio(resolve_pending=False)
 
     def _record_backend_usage(self, delegation_id, response_id, usage):
         # An empty entry preserves unknown usage after a backend failure. It
@@ -1259,6 +1366,19 @@ class OpenAILiveAdapter:
         if kind == "response.created":
             response = nested.get("response")
             response_id = response.get("id") if isinstance(response, dict) else None
+            if self._managed_response_stop is not None and isinstance(response_id, str):
+                try:
+                    fingerprint = hashlib.sha256(response_id.encode('utf-8')).digest()
+                except UnicodeError:
+                    fingerprint = None
+                if fingerprint in self._processed_managed_created:
+                    if self._processed_managed_created[fingerprint] != delegation_id:
+                        self._managed_response_stop.fail()
+                        self._mark_backend_usage_unknown()
+                        self.stop_audio(resolve_pending=False)
+                    return
+                if fingerprint is not None and len(self._processed_managed_created) < 1000:
+                    self._processed_managed_created[fingerprint] = delegation_id
             if not isinstance(response_id, str) or not response_id or state["response"] is not None:
                 self.delegation_diagnostics.append("invalid or concurrent response")
                 state["quarantined"] = True
@@ -1342,7 +1462,7 @@ class OpenAILiveAdapter:
                     result = {**result, "status": "rejected", "reason": "pending capacity exceeded"}
                     self._send_reception_result(call_id, result, audit_args)
                 else:
-                    self._observe("pending_created")
+                    self._observe_pending(result.get("reason"))
                     delay = (2.5 if result.get("reason") in {"caller reply still settling", "output interval not yet confirmed"}
                              else PENDING_RECEPTION_SECONDS)
                     self._pending_reception[call_id] = {"delegation": delegation_id, "args": args,
@@ -1427,7 +1547,18 @@ class OpenAILiveAdapter:
         if state["calls"] and not after_gate and not self._audio_gated and not state["quarantined"]:
             # Backend continuation only, not speech cancellation or playback completion.
             try:
-                self.send({"type": "response.create"}, continuation_context=self._continuation_context(state, trigger))
+                def send_continuation():
+                    self.send({"type": "response.create"}, continuation_context=self._continuation_context(state, trigger))
+                if self._managed_response_stop is None:
+                    send_continuation()
+                else:
+                    try:
+                        self._managed_response_stop.start_if_open(send_continuation)
+                    except ValueError:
+                        if not self._managed_response_stop.stop_event.is_set():
+                            raise
+                        state.update(response=None, calls=0, completed=False, receipts=0, receipt_classes=set())
+                        return
             except Exception:
                 self._observe("continuation_send_failed")
                 raise

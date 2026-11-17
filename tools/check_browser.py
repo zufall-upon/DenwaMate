@@ -26,6 +26,10 @@ import check_poc as lab
 from reception_history import ReceptionHistory
 
 
+def no_live_connector(**_options):
+    raise AssertionError('browser caller fixture must not start an API connector')
+
+
 def check_browser_caller(driver, server, console, port):
     """Real browser Worklet and public WS; synthetic source, not microphone permission."""
     class Caller:
@@ -77,7 +81,11 @@ def check_browser_caller(driver, server, console, port):
         def __getattr__(self, name): return getattr(console, name)
 
     target = Target()
+    lab.check(server.setup.connector is no_live_connector and server.setup.snapshot()['test_backend'] is True,
+              'browser caller fixture is not using its nonbilling test backend')
+    lab.wait_for(lambda: 'テスト用設定' in driver.text('#api-capability'), 5, 'test backend not reported to browser')
     driver.js("""
+      showWorkspace('settings');
       document.querySelector('#api-panel').open=true;
       const mode=document.querySelector('#api-mode'); mode.value='live'; mode.dispatchEvent(new Event('change'));
       const select=document.querySelector('#api-source'); select.value='browser-pcm'; select.dispatchEvent(new Event('change'));
@@ -93,27 +101,64 @@ def check_browser_caller(driver, server, console, port):
       const short=document.querySelector('#api-technical-short'); short.checked=true; short.dispatchEvent(new Event('change'));
       return true;
     """)
+    lab.check(not driver.js("return document.querySelector('#api-technical-short').disabled"),
+              'short mode unavailable on the test backend')
     lab.check(driver.js("return [document.querySelector('#api-elapsed').value,document.querySelector('#api-usage').value]") == ['120', '120'],
               'short mode did not select the separate 120-second settings')
     lab.check(driver.js("return document.querySelector('#api-check').disabled"), 'short mode omitted private permission')
     driver.js("const e=document.querySelector('#api-private-proxy');e.checked=true;e.dispatchEvent(new Event('input'));return true")
+    driver.js("const e=document.querySelector('#api-managed-stop');e.checked=true;e.dispatchEvent(new Event('input'));return true")
     lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 5, 'short setup unavailable')
     driver.click('#api-check')
     lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'prepared', 5, 'short setup not captured')
-    lab.check(server.setup.prepared[0].incoming_technical_short and not server.setup.prepared[0].incoming_conversation_timed,
-              'short timing was not captured')
+    prepared, key_input, connector = server.setup.prepared
+    lab.check(prepared.incoming_technical_short and not prepared.incoming_conversation_timed
+              and prepared.incoming_private_proxy and prepared.incoming_managed_response_stop
+              and (prepared.max_elapsed, prepared.max_usage_seconds) == (120, 120)
+              and prepared.budget_mode is None and connector is no_live_connector,
+              'short timing, private permission, managed stop or test connector were not captured')
+    lab.wait_for(lambda: not driver.js("return document.querySelector('#api-start-test').disabled"), 5, 'test start unavailable')
+    lab.check(driver.js("return document.querySelector('#api-start').disabled"), 'paid start enabled for test backend')
+    # The prepared capability stays captured, but it must not start after the
+    # current connector has changed. Restore it before cancelling the fixture.
+    with server.setup.lock:
+        server.setup.connector = None
+    try:
+        lab.check(server.setup.snapshot()['test_backend'] is True and server.setup.prepared[2] is no_live_connector,
+                  'prepared test backend was relabelled by a later connector change')
+        try:
+            server.setup.start(server.setup.owner, nonbilling=True)
+        except ValueError as error:
+            lab.check(str(error) == 'connector capability or start operation mismatch', 'wrong connector change rejection')
+        else:
+            raise AssertionError('changed connector allowed the prepared test to start')
+        lab.check(server.setup.snapshot()['phase'] == 'prepared' and server.setup.thread is None,
+                  'rejected connector change started or discarded the prepared test')
+    finally:
+        with server.setup.lock:
+            server.setup.connector = no_live_connector
     driver.click('#api-cancel')
     lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'idle', 5, 'short setup did not cancel')
+    lab.wait_for(lambda: not driver.js("return document.querySelector('#api-source').disabled"), 5, 'browser did not return to editable setup')
+    lab.check(server.setup.prepared is None and key_input.key is None, 'cancellation retained prepared settings or key')
     driver.js("""
       const short=document.querySelector('#api-technical-short'); short.checked=false; short.dispatchEvent(new Event('change'));
       const proxy=document.querySelector('#api-private-proxy'); proxy.checked=false; proxy.dispatchEvent(new Event('input'));
+      const stop=document.querySelector('#api-managed-stop'); stop.checked=false; stop.dispatchEvent(new Event('input'));
       document.querySelector('#api-key').value='synthetic-key';
+      for (const id of ['api-spec','api-live-consent','api-backend-consent','api-external-consent']) {
+        const el=document.getElementById(id); el.checked=true; el.dispatchEvent(new Event('input'));
+      }
       return true;
     """)
     lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 5, 'browser setup unavailable')
     driver.click('#api-check')
     lab.wait_for(lambda: server.setup.snapshot()['phase'] == 'prepared', 5, 'browser setup not captured')
-    lab.check(server.setup.prepared[0].incoming_caller_source == 'external-pcm' and not server.setup.prepared[0].incoming_managed_audio,
+    prepared, _key_input, connector = server.setup.prepared
+    lab.check(prepared.incoming_caller_source == 'external-pcm' and not prepared.incoming_managed_audio
+              and not prepared.incoming_technical_short and not prepared.incoming_managed_response_stop
+              and not prepared.incoming_private_proxy and (prepared.max_elapsed, prepared.max_usage_seconds) == (300, 420)
+              and connector is no_live_connector,
               'browser source mapped to wrong route')
     with server.setup.lock:
         server.setup.browser_audio = True
@@ -145,6 +190,7 @@ def check_browser_caller(driver, server, console, port):
           } catch (e) { return String(e); }
         """)
         lab.check(setup_result == 'ok', 'synthetic mic setup: ' + str(setup_result))
+        driver.click('#nav-reception')
         lab.wait_for(lambda: not driver.js("return document.querySelector('#caller-microphone').disabled"), 5, 'caller button unavailable')
         driver.click('#caller-microphone')
         try:
@@ -282,13 +328,15 @@ def main():
                 driver.session = capabilities["sessionId"]
                 driver.bidi_url = capabilities["capabilities"]["webSocketUrl"]
                 print("BROWSER:", capabilities["capabilities"]["browserName"], capabilities["capabilities"]["browserVersion"], flush=True)
-                with app.run_server(console, app_port, setup_history_store=ReceptionHistory(run / "history")) as server:
+                with app.run_server(console, app_port, setup_connector=no_live_connector,
+                                    setup_history_store=ReceptionHistory(run / "history")) as server:
                     thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                     try:
                         driver.call("/window/rect", {"width": 1360, "height": 1350})
                         driver.call("/url", {"url": f"http://127.0.0.1:{app_port}/"})
                         lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "UI control socket disconnected")
                         lab.check(driver.js("return !!window.AudioWorkletNode && window.isSecureContext"), "AudioWorklet/secure localhost unavailable")
+                        driver.js("document.querySelector('#other-features').open=true;return true")
                         if args.caller_only:
                             check_browser_caller(driver, server, console, app_port)
                             print("PASS: browser external caller with synthetic PCM, stale binding, playback, role separation and track release")
