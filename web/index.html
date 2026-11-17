@@ -154,7 +154,7 @@
           <label>累積usageの停止（秒） <input id="api-usage" type="number" min="0" max="420" step="any" value="420"></label>
         </div>
         </details>
-        <p class="small">通常のブラウザ通話は本人の終了操作まで継続し、試験用の時間・応答回数上限を使いません（時間欄の0）。接続障害や相手の終話で終了する場合があり、自動再接続はしません。別途許可されたDotsまたは固定HGWの単回試験条件：gpt-live-1 / harema と Responses gpt-6-luna。接続後300秒の会話と累積usage420秒で停止を要求し、自動で繰り返し接続しません。別条件の試験では経過時間は従来どおり準備開始からです。</p>
+        <p class="small">通常のブラウザ通話では試験用の時間・応答回数上限を使いません（時間欄の0）。本人・相手の終話や受付完了、接続障害などで終了し、自動再接続はしません。別途許可されたDotsまたは固定HGWの単回試験条件：gpt-live-1 / harema と Responses gpt-6-luna。接続後300秒の会話と累積usage420秒で停止を要求し、自動で繰り返し接続しません。別条件の試験では経過時間は従来どおり準備開始からです。</p>
         <div id="api-external-confirmation" hidden>
           <p class="small">ブラウザー発信の費用は本人がアプリ外で管理します。アプリは金額超過を検出せず、費用の検算もしません。</p>
           <label class="setup-check"><input id="api-external-cost-confirmed" type="checkbox"> <span id="api-cost-text">音声会話と受付処理に料金が生じることを理解し、今回の接続に同意します</span></label>
