@@ -5171,6 +5171,33 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertNotIn("架空の私的事情", json.dumps(console.history_store.read(), ensure_ascii=False))
                     archived = TranscriptArchive.read(console.history_store.directory, console.call_record_id)
                     self.assertNotIn("架空の私的事情", json.dumps(archived, ensure_ascii=False))
+                    if os.environ.get("DENWAMATE_TRANSIENT_CAPTURES") == "1":
+                        # Real Firefox rendering of a fictional, safely rearmed
+                        # projection; the public normal-mode transition itself
+                        # is exercised separately through /setup.
+                        capture_dir = lab.PRIVATE / "captures"
+                        capture_dir.mkdir(mode=0o700, exist_ok=True)
+                        capture_path = capture_dir / ("next-waiting-" + uuid.uuid4().hex + ".png")
+                        driver.viewport(1360, 1100)
+                        projected = driver.js("""
+                          try {
+                            const budget = {mode:'browser-user-operation',allowed:true,reason:'user_confirmation',
+                                            monetary_cap_guaranteed:false};
+                            const binding = window.denwamateDiagnostics().status.binding;
+                            setupRender({type:'setup',action:'status',phase:'idle',key_state:'saved',
+                                         budget,browser_user_budget:budget,rearmed_binding:binding});
+                            render({...window.denwamateDiagnostics().status, state:'ended',
+                                    history_save:'saved',transcript_save:'saved'});
+                            showWorkspace('reception'); scrollTo(0,0); return 'ok';
+                          } catch (error) { return error.name + ': ' + error.message; }
+                        """)
+                        self.assertEqual(projected, 'ok')
+                        lab.wait_for(lambda: "次の受付を待っています" in driver.text("#journey-state"), 5,
+                                     "fictional next-waiting projection not rendered")
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-start').hidden"))
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-results').hidden"))
+                        save_capture_exclusive(capture_path, base64.b64decode(driver.call("/screenshot")))
+                        print("FICTIONAL_NEXT_WAITING_CAPTURE=" + str(capture_path), flush=True)
             if stage == "finished" and console.summary and not summary:
                 summary.update(console.summary)
         try:
@@ -8160,7 +8187,12 @@ class IncomingAcceptanceTests(unittest.TestCase):
             if console.call and not signalled:
                 signalled = True
                 stores.append(console.history_store)
+                console.note_media_failure('managed-audio', 'managed-audio-failed')
                 console.managed_audio_failed = True
+                # An actual fault observed before a nominal end must win,
+                # including in the persisted terminal history.
+                with console.action_lock:
+                    console.request_finish('local-end', 'console-action')
                 stopped.set()
         try:
             code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "15"], observe, stopped)
@@ -8171,8 +8203,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
             diagnostic = result['media_diagnostic']
             self.assertEqual(saved['media_diagnostic'], diagnostic)
             self.assertEqual(diagnostic['first_error']['source'], 'managed-audio')
-            self.assertEqual(diagnostic['end_request']['source'], 'incoming-runner')
-            self.assertEqual(diagnostic['end_request']['reason'], 'media-fault')
+            self.assertEqual(diagnostic['end_request']['source'], 'console-action')
+            self.assertEqual(diagnostic['end_request']['reason'], 'local-end')
             self.assertEqual(diagnostic['connection_generation'], result['channel_observation']['connection_generation'])
             self.assertLessEqual(diagnostic['first_error']['monotonic_ms'], diagnostic['end_request']['monotonic_ms'])
             self.assertIsNotNone(diagnostic['live_queue'])
@@ -8675,7 +8707,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
             caller.close()
 
     def test_reception_saved_announcement_controls_end_over_websocket(self):
-        for case in ("sent", "interrupted", "unsent", "preceding-audio", "discarded", "save-failed", "incomplete-callback", "landline-callback", "corrected-callback"):
+        for case in ("sent", "interrupted", "unsent", "preceding-audio", "discarded", "save-failed", "incomplete-callback", "landline-callback", "corrected-callback", "short-name-purpose"):
             with self.subTest(case=case):
                 caller, manager, exercised, stopped = AudioCaller(silent=True), None, False, threading.Event()
                 commands = []
@@ -8714,6 +8746,29 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     emit({"type": "session.delegation.created", "delegation": {"id": "end", "target": "responses"}})
                     response({"type": "response.created", "response": {"id": "r"}})
                     history_before = console.history_store.read()
+                    if case == "short-name-purpose":
+                        for field, value, statement in (("name", "架空の若月", "架空の若月です"),
+                                                        ("purpose", "会議の相談", "会議の相談です")):
+                            say(statement)
+                            args = dict(field=field, operation="set", value=value, revision=0,
+                                        evidence=statement, question="", context_version=None)
+                            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                                      "call_id": field + "-short", "name": "record_reception_update",
+                                      "arguments": json.dumps(args, ensure_ascii=False)}})
+                            self.assertEqual(output(field + "-short")["status"], "applied")
+                        snapshot = console.read_reception(console.call["control_port"])
+                        self.assertEqual(snapshot["fields"]["name"]["state"], "pending")
+                        self.assertEqual(snapshot["fields"]["purpose"]["value"], "会議の相談")
+                        self.assertEqual(snapshot["fields"]["callback"]["state"], "missing")
+                        with console.action_lock:
+                            console.request_finish("local-end", "console-action")
+                        record = next(item for item in console.history_store.read()
+                                      if item["call_record_id"] == console.call_record_id)
+                        self.assertEqual(record["end_status"], "ended")
+                        self.assertEqual(record["fields"]["name"]["state"], "pending")
+                        self.assertEqual(record["fields"]["purpose"]["value"], "会議の相談")
+                        self.assertEqual(record["fields"]["callback"]["state"], "missing")
+                        return
                     for field, value, statement in (("name", "青木", "青木です"), ("purpose", "見積もり", "見積もりです"),
                                                     ("callback", "09012345678", "09012345678です")):
                         if field == "callback" and case == "incomplete-callback":
@@ -8808,17 +8863,28 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                              console.history_store.read()[0]['end_status'] == 'ended',
                                              5, 'terminal receipt not saved')
                                 self.assertEqual(console.history_store.read()[0]["end_status"], "ended")
+                                # Model the external media reporting a failure
+                                # only after the intentional close and save.
+                                console.note_media_failure('managed-audio', 'managed-audio-failed')
+                                console.managed_audio_failed = True
                             finally:
                                 release.set()
                                 if patcher: patcher.stop()
                         else:
                             time.sleep(1.2)
                             self.assertIsNotNone(console.call, "text without output must not end the call")
-                    stopped.set()
+                    if case != "sent":
+                        stopped.set()
                 try:
                     code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "20"], observe, stopped)
                     self.assertTrue(exercised)
                     self.assertEqual(code, 0, result)
+                    if case == "sent":
+                        self.assertEqual((result['reason'], result['end_reason']),
+                                         ('reception-complete', 'reception-complete'))
+                        self.assertIsNone(result['media_diagnostic']['first_error'])
+                    elif case == "short-name-purpose":
+                        self.assertEqual((result['reason'], result['end_reason']), ('local-end', 'local-end'))
                 finally:
                     if manager: manager.close()
                     caller.close()

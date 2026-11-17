@@ -572,7 +572,12 @@ function renderJourney(s = lastStatus) {
   const stoppable = active || setupBusy || ["prepared", "starting", "running", "stopping"].includes(setupPhase);
   document.body.dataset.workActive = String(stoppable);
   const terminal = !!callView?.summary || ["ended", "fault"].includes(callView?.state) || setupPhase === "finished";
-  const reviewBeforeStart = terminal && (incoming || setupPhase === "finished");
+  const rearmed = incoming && setupPhase === "idle" && callView?.state === "ended" &&
+    !!setupRearmedBinding && callView?.binding?.call_record_id === setupRearmedBinding.call_record_id &&
+    callView?.binding?.connection_generation === setupRearmedBinding.connection_generation;
+  // A safely rearmed incoming result remains available, but is not a gate to
+  // the next explicit start. Uncertain/failed results remain in "finished".
+  const reviewBeforeStart = terminal && (incoming || setupPhase === "finished") && !rearmed;
   document.body.dataset.reviewResult = String(reviewBeforeStart);
   const problem = !!beginnerError || setupFailure;
   const foreignPreparation = setupPhase === "prepared" && !setupOwnsPreparation && !active;
@@ -645,12 +650,16 @@ function renderJourney(s = lastStatus) {
   } else if (setupPhase === "finished" && !callView) {
     state = "今回の会話の状態は未確認です";
     next = "今回の通話状態を取得できません。受付できたとは限りません。「受付結果を見る」で保存状態も確認してください。";
-  } else if (terminal) {
+  } else if (terminal && setupPhase !== "prepared") {
     state = endUnconfirmed ? "会話が終わったか確認できません" : "会話の終了を確認しています";
     if (callView?.summary?.channel_observation ? callView.summary.channel_observation.ended : callView?.summary?.sip_bye_confirmed) state = "会話は終了しました";
     next = callView?.history_save === "saving" || callView?.transcript_save === "open" ?
       "受付結果や会話文字を処理中です。「受付結果を見る」で現在の状態を確認できます。" :
       "「受付結果を見る」で内容と保存状態を確認してください。";
+    if (rearmed) {
+      state = "次の受付を待っています";
+      next = "直前の結果は「受付結果を見る」から確認できます。次の会話は自分で開始するまで接続しません。";
+    }
     if (!incoming && setupPhase === "idle") {
       state = endUnconfirmed ? "模擬体験の終話は未確認です" : "模擬体験は終了しました";
       next = "模擬の結果は「受付結果を見る」へ。 " + (blockedExternalSlot ?
@@ -1017,7 +1026,7 @@ $("volume").oninput = () => { const value = Number($("volume").value); $("volume
 
 // The setup channel is separate from call control and never puts a key in a
 // URL, localStorage, diagnostic object, status message or rendered markup.
-let setupSocket, setupToken = null, setupPhase = "idle", setupBusy = false, setupTestBackend = false, setupKeyState = "unavailable", setupBudget = null, setupFailure = false, setupPjsipBinding = null, setupPreparationNonce = null;
+let setupSocket, setupToken = null, setupPhase = "idle", setupBusy = false, setupTestBackend = false, setupKeyState = "unavailable", setupBudget = null, setupFailure = false, setupPjsipBinding = null, setupPreparationNonce = null, setupRunNonce = null, setupRearmedBinding = null;
 let dotsAudio = null, dotsCandidates = [], setupManaged = false, dotsActionError = "";
 let shortTimingPrevious = {};
 function restoreShortTiming() {
@@ -1098,10 +1107,17 @@ function setupRender(status, ok = true) {
     pendingProxySelection = status.private_proxy_selected === true;
   if ((ok && setupPhase === "idle" && ["cancel", "reset"].includes(status.action)) ||
       (!ok && status.action === "prepare")) pendingProxySelection = false;
-  if (status.type === "ready" || status.type === "setup")
+  if (status.type === "ready" || status.type === "setup") {
     setupPreparationNonce = typeof status.preparation_nonce === "string" ? status.preparation_nonce : null;
-  if (previousPhase !== "idle" && setupPhase === "idle")
+    setupRunNonce = typeof status.run_nonce === "string" ? status.run_nonce :
+      ["starting", "running", "stopping"].includes(setupPhase) ? setupRunNonce : null;
+    setupRearmedBinding = status.rearmed_binding && typeof status.rearmed_binding.call_record_id === "string" &&
+      Number.isInteger(status.rearmed_binding.connection_generation) ? status.rearmed_binding : null;
+  }
+  if (previousPhase !== "idle" && setupPhase === "idle") {
     for (const id of ["api-external-cost-confirmed", "api-spec", "api-live-consent", "api-backend-consent", "api-private-proxy"]) $(id).checked = false;
+    $("beginner-terms").checked = $("beginner-cost").checked = false;
+  }
   if (!ok) setupFailure = true;
   else if (status.action && status.action !== "status") setupFailure = false;
   if (typeof status.test_backend === "boolean") setupTestBackend = status.test_backend;
@@ -1292,9 +1308,9 @@ $("api-check").onclick = () => {
   }
   setupRender({phase: setupPhase});
 };
-$("api-start").onclick = () => { releaseAudio(); setupSend("start", null, ["external-self-confirmation", "browser-user-operation"].includes(setupBudget?.mode) ? {nonce: setupPreparationNonce} : {}); setupRender({phase: setupPhase}); };
+$("api-start").onclick = () => { releaseAudio(); setupRunNonce = setupPreparationNonce; setupSend("start", null, ["external-self-confirmation", "browser-user-operation"].includes(setupBudget?.mode) ? {nonce: setupPreparationNonce} : {}); setupRender({phase: setupPhase}); };
 $("api-start-test").onclick = () => { releaseAudio(); setupSend("start-test"); setupRender({phase: setupPhase}); };
-$("api-cancel").onclick = () => { if (!$("api-cancel").disabled) { $("api-key").value = ""; $("sip-password").value = ""; setupSend("cancel"); setupRender({phase: setupPhase}); } };
+$("api-cancel").onclick = () => { if (!$("api-cancel").disabled) { $("api-key").value = ""; $("sip-password").value = ""; setupSend("cancel", null, {nonce: setupRunNonce}); setupRender({phase: setupPhase}); } };
 $("api-reset").onclick = () => { if (!$("api-reset").disabled) { setupSend("reset"); setupRender({phase: setupPhase}); } };
 $("beginner-key-settings").onclick = () => {
   showWorkspace("settings");
@@ -1357,7 +1373,7 @@ $("beginner-stop").onclick = () => {
              (setupBusy || ["prepared", "starting", "running", "stopping"].includes(setupPhase))) {
     // Queue behind a pending prepare/start on the same owned socket. This
     // prevents a cancel click from being lost while setupBusy is true.
-    try { setupBusy = true; setupSocket.send(JSON.stringify({action: "cancel", token: setupToken})); }
+    try { setupBusy = true; setupSocket.send(JSON.stringify({action: "cancel", token: setupToken, nonce: setupRunNonce})); }
     catch (_) { setupBusy = false; beginnerCancelRequested = false; beginnerError = "中止要求を送れませんでした。接続と試験状態を確認してください。"; }
   } else if (connected && lastStatus && !["idle", "ended", "fault"].includes(lastStatus.state)) {
     $("stop").onclick(); beginnerCancelRequested = false;

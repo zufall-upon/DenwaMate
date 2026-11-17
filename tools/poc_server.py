@@ -1635,7 +1635,7 @@ def _serve_console(console, port, setup=None, history_store=None):
             return Response(code, text, Headers({"Content-Type": "application/json; charset=utf-8", "Content-Length": str(len(body)),
                                                   "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
                                                   "Cross-Origin-Resource-Policy": "same-origin"}), body)
-        if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and parsed.path == "/status":
+        if setup and setup.live_origin_required() and parsed.path == "/status":
             # A browser's same-origin GET may omit Origin. Still reject DNS
             # rebinding, foreign Origin and queries before exposing Live text.
             origin = request.headers.get("Origin")
@@ -1643,7 +1643,7 @@ def _serve_console(console, port, setup=None, history_store=None):
                     request.headers.get("Host") != f"127.0.0.1:{port}" or parsed.query or
                     origin not in (None, f"http://127.0.0.1:{port}")):
                 return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
-        if parsed.path in {"/setup", "/trial-audio", "/external-caller"} or (setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and parsed.path in {"/control", "/audio"}):
+        if parsed.path in {"/setup", "/trial-audio", "/external-caller"} or (setup and setup.live_origin_required() and parsed.path in {"/control", "/audio"}):
             if setup is None or parsed.query or not trusted(connection, request):
                 return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
             if parsed.path in {"/setup", "/trial-audio", "/external-caller"}:
@@ -1737,7 +1737,7 @@ def _serve_console(console, port, setup=None, history_store=None):
                         elif action == "start-test":
                             setup.start(token, nonbilling=True, nonce=command.get("nonce"))
                         elif action == "cancel":
-                            setup.cancel(token)
+                            setup.cancel(token, nonce=command.get("nonce"))
                         elif action == "reset":
                             setup.reset()
                         elif action == "clear-transcript":
@@ -1875,7 +1875,7 @@ def _serve_console(console, port, setup=None, history_store=None):
             while not console.closed:
                 # A mock connection may predate the Live transition. Recheck on
                 # every iteration rather than inheriting its None-Origin grant.
-                if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and not trusted(ws, ws.request):
+                if setup and setup.live_origin_required() and not trusted(ws, ws.request):
                     break
                 ws.send(json.dumps({"type": "status", **console.status()}, ensure_ascii=False))
                 try:
@@ -1883,7 +1883,7 @@ def _serve_console(console, port, setup=None, history_store=None):
                 except TimeoutError:
                     continue
                 try:
-                    if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and not trusted(ws, ws.request):
+                    if setup and setup.live_origin_required() and not trusted(ws, ws.request):
                         break
                     if setup and setup.synthetic_authorization is not None and setup.phase in {"starting", "running", "stopping"}:
                         raise ValueError("synthetic trial accepts no control input")
@@ -1898,7 +1898,7 @@ def _serve_console(console, port, setup=None, history_store=None):
         elif path == "/audio":
             if setup and setup.synthetic_authorization is not None:
                 raise ValueError("synthetic trial does not permit other media")
-            if setup and setup.snapshot()["phase"] == "finished":
+            if setup and (setup.snapshot()["phase"] == "finished" or setup.retained_result()):
                 return
             peer = console.human
             hello = json.loads(ws.recv(timeout=3))
@@ -1914,7 +1914,7 @@ def _serve_console(console, port, setup=None, history_store=None):
             ws.send(json.dumps({"type": "ready", "epoch": epoch}))
             try:
                 while not console.closed:
-                    if setup and setup.snapshot()["phase"] not in {"idle", "prepared"} and not trusted(ws, ws.request):
+                    if setup and setup.live_origin_required() and not trusted(ws, ws.request):
                         break
                     if hasattr(console, "browser_binding_current") and not console.browser_binding_current(hello):
                         break

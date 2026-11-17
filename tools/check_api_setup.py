@@ -684,6 +684,25 @@ if __name__ == "__main__":
             self.assertEqual(setup.result['reason'], 'media-fault')
             audio.start_adapter.assert_called_once_with(8767, max_seconds=380)
             key.clear.assert_called_once()
+            # The same managed-audio observation after an intentional end is
+            # retained as a diagnostic but must not set the stop event or
+            # rewrite the already completed end as a media fault.
+            later_audio = Mock(phase='idle')
+            later_audio.adapter_healthy.return_value = False
+            later = api_setup.TrialSetup(self.mock_console(), key_store=self.store, audio=later_audio, port=8767)
+            later.phase, later.stop_event = 'starting', threading.Event()
+            ended_console = SimpleNamespace(cancel=threading.Event(), local_caller=object(), state='greeting',
+                managed_audio_failed=False, note_media_failure=Mock(), media_fault_precedes_finish=lambda: False)
+            def after_end(_args, **hooks):
+                hooks['observer']('poll', ended_console)
+                hooks['observer']('poll', ended_console)
+                self.assertFalse(hooks['stop_event'].is_set())
+                self.assertFalse(ended_console.managed_audio_failed)
+                return {'reason': 'local-end', 'finalization': 'closed', 'connection_attempts': 1}
+            with patch('api_setup.live_trial.run', side_effect=after_end):
+                later._run(SimpleNamespace(incoming_managed_audio=True), SimpleNamespace(clear=Mock()), None)
+            ended_console.note_media_failure.assert_called_once()
+            self.assertEqual(later.result['reason'], 'local-end')
 
         def budget_fixture(self, ledger, **changes):
             from datetime import datetime, timezone
@@ -4436,6 +4455,8 @@ if __name__ == "__main__":
             from contextlib import ExitStack
             from datetime import datetime, timezone
             from unittest.mock import Mock
+            from urllib.error import HTTPError
+            from urllib.request import Request
             from uuid import uuid4
             import incoming_trial
 
@@ -4518,6 +4539,8 @@ if __name__ == "__main__":
                 console.reception_snapshot_kind = 'terminal'
                 console.reception_snapshot = {'fields': {name: {'state': 'missing', 'value': '', 'revision': 0}
                                                          for name in ('name', 'purpose', 'callback')}}
+                console.reception_snapshot['fields']['name'] = {'state': 'pending', 'value': '架空の若月', 'revision': 1}
+                console.reception_snapshot['fields']['purpose'] = {'state': 'pending', 'value': '会議の相談', 'revision': 1}
                 console.reception_confirmations = {}
                 console.history_store = hooks['history_store']
                 self.assertIsNone(_options.max_elapsed)
@@ -4539,6 +4562,20 @@ if __name__ == "__main__":
                 # snapshot; this is not a real provider or telephony call.
                 console.after_finish({'call_record_id': call_ids[connector.call_count - 1]})
                 self.assertEqual(console.history_save, 'saved')
+                identity = call_ids[connector.call_count - 1]
+                generation = connector.call_count
+                archive = incoming_trial.TranscriptArchive(history.directory, identity, generation)
+                archive.append(SimpleNamespace(ai_segment_id=str(uuid4()), session_id='fixture-session'),
+                               SimpleNamespace(arrival_sequence=1, kind='caller_text',
+                                   text='架空の若月です。会議の相談です。', start_ms=1, end_ms=2,
+                                   received_after_gate=False, segment='ai'))
+                archive.finish(True, 1)
+                self.assertEqual(archive.status, 'saved')
+                console.status = lambda: {'entrypoint': 'incoming', 'state': 'ended',
+                    'history_save': console.history_save, 'transcript_save': archive.status,
+                    'binding': {'call_record_id': identity, 'connection_generation': generation},
+                    'summary': {'identifiers': {'call_record_id': identity}, 'end_reason': 'local-end',
+                                'channel_observation': {'ended': True}}}
                 return {'reason': 'local-end', 'end_reason': 'local-end',
                         'channel_end_confirmed': True, 'owned_pbx_stopped': True}
 
@@ -4602,7 +4639,7 @@ if __name__ == "__main__":
                     self.assertFalse(request(endpoints[1], 'start', nonce=nonces[1])['ok'])
                     self.assertEqual(request(endpoints[1], 'status')['budget']['reason'], 'pending')
                     self.assertTrue(request(endpoints[1], 'cancel')['ok'])
-                    cancelled = request(endpoints[0], 'cancel')
+                    cancelled = request(endpoints[0], 'cancel', nonce=nonces[0])
                     self.assertTrue(cancelled['ok'])
                     retain_normal_projection(cancelled)
                     self.assertEqual(gated, ['caller', 'ai'])
@@ -4610,18 +4647,50 @@ if __name__ == "__main__":
                     servers[0].setup.thread.join(5)
                     self.assertFalse(servers[0].setup.thread.is_alive())
                     self.assertEqual(connector.call_count, 1)
+                    # Failed persistence or unconfirmed cleanup is never
+                    # silently converted to a ready state.
+                    for key, bad in [('channel_end_confirmed', False), ('owned_pbx_stopped', False),
+                                     ('finalization', 'unconfirmed'), ('budget_recorded', False)]:
+                        previous = servers[0].setup.result[key]
+                        servers[0].setup.result[key] = bad
+                        self.assertEqual(request(endpoints[0], 'status')['phase'], 'finished')
+                        self.assertFalse(request(endpoints[0], 'reset')['ok'])
+                        servers[0].setup.result[key] = previous
+                    for key in ('history_save', 'transcript_save'):
+                        previous = servers[0].setup.current._status[key]
+                        servers[0].setup.current._status[key] = 'failed'
+                        self.assertEqual(request(endpoints[0], 'status')['phase'], 'finished')
+                        servers[0].setup.current._status[key] = previous
                     finished = request(endpoints[0], 'status')
                     retain_normal_projection(finished)
+                    self.assertEqual(finished['phase'], 'idle')
+                    self.assertEqual(finished['rearmed_binding'],
+                                     {'call_record_id': call_ids[0], 'connection_generation': 1})
                     result = finished['result']
                     self.assertEqual((result['reason'], result['connection_attempts'], result['budget_recorded']),
                                      ('local-end', 1, True))
+                    status_url = f'http://127.0.0.1:{endpoints[0][3]}/status'
+                    with self.assertRaises(HTTPError) as denied:
+                        urlopen(Request(status_url, headers={'Origin': 'http://example.invalid'}), timeout=3)
+                    self.assertEqual(denied.exception.code, 403)
+                    denied.exception.close()
+                    for origin in (None, 'http://example.invalid'):
+                        with self.assertRaises((InvalidHandshake, OSError)):
+                            with connect(f'ws://127.0.0.1:{endpoints[0][3]}/control',
+                                         origin=origin, proxy=None, open_timeout=3):
+                                pass
                     with urlopen(f'http://127.0.0.1:{endpoints[0][3]}/reception-history', timeout=3) as reply:
                         records = json.load(reply)['records']
                     self.assertEqual(len(records), 1)
                     self.assertEqual((records[0]['call_record_id'], records[0]['end_status'], records[0]['source']),
                                      (call_ids[0], 'ended', 'injected-test'))
+                    self.assertEqual(records[0]['fields']['name']['state'], 'pending')
+                    self.assertEqual(records[0]['fields']['purpose']['value'], '会議の相談')
+                    with urlopen(f'http://127.0.0.1:{endpoints[0][3]}/reception-transcript/{call_ids[0]}', timeout=3) as reply:
+                        transcript = json.load(reply)
+                    self.assertEqual((transcript['status'], transcript['fragments'][0]['text']),
+                                     ('saved', '架空の若月です。会議の相談です。'))
                     self.assertFalse(request(endpoints[0], 'start', nonce=nonces[0])['ok'])
-                    self.assertTrue(request(endpoints[0], 'reset')['ok'])
                     again = request(endpoints[0], 'prepare', settings=dict(chosen))
                     self.assertTrue(again['ok'])
                     self.assertTrue(again['budget']['allowed'])
@@ -4634,6 +4703,17 @@ if __name__ == "__main__":
                     while connector.call_count < 2 and time.monotonic() < deadline:
                         time.sleep(.01)
                     self.assertEqual(connector.call_count, 2)
+                    self.assertFalse(request(endpoints[0], 'cancel', nonce=nonces[0])['ok'])
+                    self.assertFalse(servers[0].setup.stop_event.is_set())
+                    self.assertEqual(gated, ['caller', 'ai'])
+                    with connect(f'ws://127.0.0.1:{endpoints[0][3]}/setup',
+                                 origin=f'http://127.0.0.1:{endpoints[0][3]}', proxy=None) as other:
+                        other_hello = json.loads(other.recv(timeout=3))
+                        self.assertNotIn('run_nonce', other_hello)
+                        other.send(json.dumps({'action': 'cancel', 'token': other_hello['token'],
+                                               'nonce': again['preparation_nonce']}))
+                        self.assertFalse(json.loads(other.recv(timeout=3))['ok'])
+                        self.assertFalse(servers[0].setup.stop_event.is_set())
                     # Losing the owning setup socket must gate this call as
                     # well; another page never inherits the active permission.
                     endpoints[0][1].close()

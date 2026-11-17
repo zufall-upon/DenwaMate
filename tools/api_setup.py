@@ -77,6 +77,8 @@ class TrialSetup:
         self.preparation_nonce = None
         self.preparation_mode = None
         self.browser_user_active_owner = None
+        self.browser_user_active_nonce = None
+        self.rearmed_binding = None
         self.owner = None
         self.current = None
         self.result = None
@@ -117,8 +119,52 @@ class TrialSetup:
             if hasattr(args, 'incoming_sip_profile_binding'):
                 args.incoming_sip_profile = None
 
+    def _normal_cleanup_confirmed(self):
+        result = self.result or {}
+        return (result.get("finalization") == "closed" and
+                result.get("channel_end_confirmed") is True and
+                result.get("owned_pbx_stopped") is True and
+                result.get("budget_recorded") is True and
+                result.get("elapsed_limit_exceeded") is not True and
+                self.audio_owner is None and
+                (self.audio is None or self.audio.phase == "idle"))
+
+    def live_origin_required(self):
+        with self.lock:
+            # A rearmed setup can still expose the previous Live transcript.
+            return self.phase not in {"idle", "prepared"} or self.current is not None
+
+    def retained_result(self):
+        with self.lock:
+            return isinstance(self.current, FrozenConsole)
+
+    def _rearm_saved_normal_call(self):
+        # A worker cannot certify its own termination. Rearm only from a later
+        # request, after the thread, target channel, media and both saves are
+        # independently observable as complete. Keep the detached last result.
+        if (self.phase != "finished" or self.browser_user_active_owner is None or
+                (self.thread and self.thread.is_alive()) or not self._normal_cleanup_confirmed() or
+                (self.result or {}).get("reason") not in
+                {"local-end", "remote-end", "channel-ended", "reception-complete"} or
+                not isinstance(self.current, FrozenConsole)):
+            return
+        status = self.current.status()
+        binding = status.get("binding") or {}
+        if (status.get("state") != "ended" or status.get("history_save") != "saved" or
+                status.get("transcript_save") != "saved" or
+                not isinstance(binding.get("call_record_id"), str) or
+                type(binding.get("connection_generation")) is not int):
+            return
+        self.rearmed_binding = {key: binding[key] for key in ("call_record_id", "connection_generation")}
+        self.thread = self.stop_event = self.private_budget = None
+        self.active_test_backend = None
+        self.personal_browser_active = False
+        self.browser_user_active_owner = self.browser_user_active_nonce = None
+        self.phase = "idle"
+
     def snapshot(self, owner=None):
         with self.lock:
+            self._rearm_saved_normal_call()
             test_backend = (self.prepared[2] is not None if self.prepared else
                             self.active_test_backend if self.active_test_backend is not None else self.connector is not None)
             try:
@@ -137,7 +183,8 @@ class TrialSetup:
             # start() clears the preparation, not the captured normal operation.
             # Keep its public explanation through the retained result until reset;
             # the old experiment's expiry must not reappear during this call.
-            normal_operation = normal_prepared or self.browser_user_active_owner is not None
+            normal_operation = (normal_prepared or self.browser_user_active_owner is not None or
+                                (self.phase == 'idle' and isinstance(self.current, FrozenConsole)))
             external_snapshot = getattr(self.budget_ledger, 'personal_browser_snapshot' if personal else 'external_snapshot', None)
             budget = (normal_budget if normal_operation else external_snapshot() if callable(external_snapshot) else
                       {'mode': api_budget.EXTERNAL_SELF_CONFIRMATION, 'allowed': False,
@@ -190,6 +237,10 @@ class TrialSetup:
                                       if self.phase == 'prepared' and self.prepared else
                                       bool(self.browser_audio) if self.phase in {'starting', 'running', 'stopping'} else False)
             return {"phase": self.phase, "result": self.result, "test_backend": test_backend,
+                    "rearmed_binding": self.rearmed_binding if self.phase == "idle" else None,
+                    **({"run_nonce": self.browser_user_active_nonce}
+                       if owner is not None and owner == self.browser_user_active_owner and
+                       self.browser_user_active_nonce is not None else {}),
                     **({"preparation_nonce": self.preparation_nonce} if external and owner == self.owner else {}),
                     "key_state": key_state, "budget": budget, "browser_user_budget": normal_budget,
                      "managed_audio": bool(self.prepared and self.prepared[0].incoming_managed_audio),
@@ -562,12 +613,17 @@ class TrialSetup:
                         raise ValueError("paid trial budget is unresolved") from None
                 if synthetic is not None:
                     synthetic.activate(self)
+                self.browser_user_active_nonce = self.preparation_nonce if normal else None
                 self.prepared, self.owner = None, None
                 self.preparation_nonce = None
                 self.preparation_mode = None
                 self.personal_browser_prepared = False
                 self.personal_browser_active = personal
                 self.browser_user_active_owner = owner if normal else None
+                self.rearmed_binding = None
+                # The old detached console remains readable until the next
+                # explicit start; it must not receive the new call's actions.
+                self.current = self.result = None
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.stop_event = threading.Event()
@@ -618,6 +674,18 @@ class TrialSetup:
                         if isinstance(response_stop_limit, dict) and response_stop_limit == api_budget.MANAGED_STOP_CONDITIONS
                         else None)
         managed_audio_failed = False
+        def managed_failure(console, code, error=None):
+            nonlocal managed_audio_failed
+            note = getattr(console, 'note_media_failure', None)
+            if callable(note):
+                note('managed-audio', code, error)
+            precedes = getattr(console, 'media_fault_precedes_finish', None)
+            if callable(precedes) and not precedes():
+                return
+            managed_audio_failed = True
+            console.managed_audio_failed = True
+            self.stop_event.set()
+
         def observe(stage, console):
             nonlocal adapter_started, response_stop_requested, response_observation_failed, reception_audit, reception_diagnostics, managed_audio_failed
             with self.lock:
@@ -659,17 +727,9 @@ class TrialSetup:
                             self.audio.start_adapter(self.port)
                         adapter_started = True
                     elif adapter_started and not self.audio.adapter_healthy():
-                        note = getattr(console, 'note_media_failure', None)
-                        if callable(note): note('managed-audio', 'adapter-unhealthy')
-                        managed_audio_failed = True
-                        console.managed_audio_failed = True
-                        self.stop_event.set()
+                        managed_failure(console, 'adapter-unhealthy')
                 except Exception as error:
-                    note = getattr(console, 'note_media_failure', None)
-                    if callable(note): note('managed-audio', 'adapter-start-or-check', error)
-                    managed_audio_failed = True
-                    console.managed_audio_failed = True
-                    self.stop_event.set()
+                    managed_failure(console, 'adapter-start-or-check', error)
             if self.observer:
                 self.observer(stage, console)
         result = None
@@ -706,7 +766,7 @@ class TrialSetup:
             if managed_audio_failed and reason == 'interrupted':
                 reason = 'media-fault'
             allowed = {"error", "interrupted", "incoming-timeout", "incoming-fault", "cleanup-unconfirmed",
-                       "elapsed-limit", "usage-limit", "local-end", "remote-end", "test-stop", "media-fault",
+                       "elapsed-limit", "usage-limit", "local-end", "remote-end", "channel-ended", "test-stop", "media-fault",
                        "reception-complete", "no-response", "price-or-settings-unavailable"}
             visible = {"reason": reason if reason in allowed else "other",
                        "finalization": result.get("finalization") if result.get("finalization") in {"closed", "unconfirmed", "not-started"} else "unconfirmed",
@@ -801,7 +861,7 @@ class TrialSetup:
             self.result = visible
             self.phase = "finished"
 
-    def cancel(self, owner):
+    def cancel(self, owner, nonce=None):
         caller = peer = private_budget = None
         with self.lock:
             if self.phase == "prepared" and self.owner == owner:
@@ -811,6 +871,11 @@ class TrialSetup:
                     self.audio.release()
                     self.audio_owner = None
             elif self.phase in {"starting", "running", "stopping"}:
+                if self.browser_user_active_owner is not None and (
+                        owner != self.browser_user_active_owner or not isinstance(nonce, str) or
+                        not self.browser_user_active_nonce or
+                        not secrets.compare_digest(nonce, self.browser_user_active_nonce)):
+                    raise ValueError("stale or foreign trial cancellation")
                 self.phase = "stopping"
                 self.stop_event.set()
                 private_budget = self.private_budget
@@ -845,11 +910,13 @@ class TrialSetup:
     def disconnected(self, owner):
         stop_synthetic = False
         stop_personal = False
+        active_nonce = None
         with self.lock:
             if self.personal_browser_owner == owner:
                 stop_personal = self.personal_browser_active and self.phase in {"starting", "running", "stopping"}
             if self.browser_user_active_owner == owner:
                 stop_personal = self.phase in {"starting", "running", "stopping"}
+                active_nonce = self.browser_user_active_nonce
             synthetic = self.synthetic_authorization
             if synthetic is not None and synthetic.owner == owner and synthetic.state not in {"new", "invalid"}:
                 stop_synthetic = self.phase in {"starting", "running", "stopping"}
@@ -870,7 +937,7 @@ class TrialSetup:
                     self.audio_owner = None
         if stop_synthetic or stop_personal:
             try:
-                self.cancel(owner)
+                self.cancel(owner, nonce=active_nonce)
             except ValueError:
                 pass  # The runner still observes its stop request and cleanup state.
 
@@ -878,7 +945,8 @@ class TrialSetup:
         # Called only from the same-origin, token-checked setup channel. The
         # setup lock serializes this with the switch to a FrozenConsole.
         with self.lock:
-            if self.phase not in {"running", "stopping", "finished"} or self.current is None:
+            if (self.phase not in {"running", "stopping", "finished"} and
+                    not (self.phase == "idle" and isinstance(self.current, FrozenConsole))) or self.current is None:
                 raise ValueError("no retained trial transcript")
             self.current.clear_transcript(binding)
 
@@ -886,11 +954,15 @@ class TrialSetup:
         with self.lock:
             if self.phase != "finished" or (self.thread and self.thread.is_alive()):
                 raise ValueError("trial is not finished")
+            if self.browser_user_active_owner is not None and not self._normal_cleanup_confirmed():
+                raise ValueError("trial cleanup is unconfirmed")
             self.current, self.result, self.thread, self.stop_event = None, None, None, None
             self.private_budget = None
             self.active_test_backend = None
             self.personal_browser_active = False
             self.browser_user_active_owner = None
+            self.browser_user_active_nonce = None
+            self.rearmed_binding = None
             self.phase = "idle"
 
     def close(self):
@@ -966,7 +1038,7 @@ class ConsoleSwitch:
 
     def action(self, command, browser=False, trusted_browser=False):
         with self.setup.lock:
-            if browser and self.setup.phase not in {"idle", "prepared"} and not trusted_browser:
+            if browser and self.setup.live_origin_required() and not trusted_browser:
                 raise ValueError("untrusted Live control")
             target = self.setup.current
             if self.setup.phase != "idle" and target is None:

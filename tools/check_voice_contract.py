@@ -736,6 +736,11 @@ class LiveContractTests(unittest.TestCase):
             self.assertIn("同じ質問の反復は避ける", instructions)
             self.assertIn("確認できなければ未確認のまま", instructions)
             self.assertIn("実際の発信番号が渡されていない場合", instructions)
+            self.assertIn("まず氏名と用件を優先", instructions)
+            self.assertIn("まだ話されていないことだけ", instructions)
+            self.assertIn("折り返しが必要なら氏名と用件の後で番号を一度だけ", instructions)
+            self.assertIn("未取得や辞退でも繰り返さない", instructions)
+            self.assertIn("取次・通知・発信・外部操作を行えると約束しない", instructions)
         self.assertEqual(paid["delegation"]["responses"]["max_output_tokens"], 1024)
         self.assertIn("input", paid)
 

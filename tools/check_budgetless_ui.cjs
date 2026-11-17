@@ -984,6 +984,28 @@ let normalCapture;
   assert.equal(setupPage.sent.filter(x => x.action === "start").length, 1);
   assert.equal(microphoneRequests, 0);
   normalCapture = {prepare, start};
+  setupPage.receive({type:"setup",action:"start",ok:true,phase:"running",run_nonce:"normal-nonce",budget:normal});
+  controlPage.receive({...callStatus,state:"ended",history_save:"saved",transcript_save:"saved",
+    summary:{channel_observation:{ended:true},end_reason:"reception-complete",
+      identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
+  const sentBeforeRearm = setupPage.sent.length;
+  setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle",key_state:"saved",budget:normal,browser_user_budget:normal,
+    rearmed_binding:{call_record_id:"old-call",connection_generation:6}});
+  assert.equal(el("beginner-start").hidden, true, "a stale rearm must not release the current result");
+  assert.doesNotMatch(el("journey-state").textContent, /次の受付を待っています/);
+  setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle",key_state:"saved",budget:normal,browser_user_budget:normal,
+    rearmed_binding:{call_record_id:"fixture-private-call",connection_generation:7}});
+  assert.match(el("journey-state").textContent, /次の受付を待っています/);
+  assert.equal(el("beginner-start").hidden, false);
+  assert.equal(el("beginner-start").disabled, false);
+  assert.equal(el("beginner-results").hidden, false);
+  assert.equal(el("beginner-terms").checked, false);
+  assert.equal(el("beginner-cost").checked, false);
+  el("beginner-results").click();
+  assert.equal(el("beginner-result").hidden, false);
+  assert.equal(setupPage.sent.length, sentBeforeRearm, "rearming must not start or prepare another call");
+  assert.equal(setupPage.sent.filter(x => x.action === "start").length, 1);
+  assert.equal(microphoneRequests, 0);
   if (process.env.DENWAMATE_UI_NORMAL_PROJECTIONS) {
     const projections = JSON.parse(process.env.DENWAMATE_UI_NORMAL_PROJECTIONS);
     assert(projections.length >= 4, "public start, running, stop and finish replies are required");

@@ -1512,6 +1512,36 @@ class IncomingConsole(app.Console):
                                        'reason': reason if reason in reasons else 'other',
                                        'trigger': trigger if trigger in triggers or trigger is None else 'other'}
 
+    def media_fault_precedes_finish(self):
+        """Do not confuse an intentional close with an earlier route fault."""
+        with self.media_diagnostic_lock:
+            request = copy.deepcopy(self.finish_request)
+            events = list(self.media_faults)
+        caller = self.local_caller
+        caller_fault = getattr(caller, 'first_external_fault', None) if caller else None
+        if caller_fault:
+            events.append(caller_fault)
+        peer = (self.call or self.resources or {}).get('ai')
+        peer_fault = getattr(peer, 'first_route_fault', None) if peer else None
+        if peer_fault:
+            events.append(peer_fault)
+        # A fault flag without its timestamp cannot prove it followed teardown.
+        if ((self.managed_audio_failed and not any(e.get('source') == 'managed-audio' for e in events)) or
+                (caller and getattr(caller, 'external_failed', False) and not caller_fault)):
+            return True
+        if request is None:
+            return True
+        return any(type(e.get('monotonic_ns')) is not int or
+                   e['monotonic_ns'] <= request['monotonic_ns'] for e in events)
+
+    def request_finish(self, reason, source, trigger=None):
+        call = self.call
+        if call:
+            self.note_finish_request(call, reason, source, trigger)
+            if reason != 'media-fault' and self.media_fault_precedes_finish():
+                reason = 'media-fault'
+        self.finish(reason)
+
     def _prepare_media_diagnostic(self, call):
         live, external = self._media_queues(call)
         peer_fault = copy.deepcopy(call['ai'].first_route_fault)
@@ -2163,8 +2193,9 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                 if console.managed_audio_failed or (console.local_caller and console.local_caller.external_failed):
                     if console.managed_audio_failed and not console.media_faults:
                         console.note_media_failure('managed-audio', 'managed-audio-failed')
-                    result["reason"] = "media-fault"
-                    break
+                    if console.media_fault_precedes_finish():
+                        result["reason"] = "media-fault"
+                        break
                 if max_usage_seconds is not None and console.resources and console.resources.get("ai"):
                     usage = console.resources["ai"].ai.usage_seconds
                     if usage is not None and usage >= max_usage_seconds:
