@@ -1011,6 +1011,15 @@ let normalCapture;
   assert.equal(setupPage.sent.length, sentBeforeRearm, "rearming must not start or prepare another call");
   assert.equal(setupPage.sent.filter(x => x.action === "start").length, 1);
   assert.equal(microphoneRequests, 0);
+  controlPage.receive({...callStatus,state:"fault",history_save:"saved",transcript_save:"saved",
+    summary:{channel_observation:{ended:true},end_reason:"media-fault",
+      identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
+  assert.match(el("journey-state").textContent, /次の受付を待っています/);
+  assert.match(el("journey-next").textContent, /媒体障害.*保存と回収は確認済み/);
+  assert.equal(el("beginner-start").hidden, false);
+  assert.equal(el("beginner-results").hidden, false);
+  assert.equal(setupPage.sent.length, sentBeforeRearm);
+  assert.equal(microphoneRequests, 0);
   if (process.env.DENWAMATE_UI_NORMAL_PROJECTIONS) {
     const projections = JSON.parse(process.env.DENWAMATE_UI_NORMAL_PROJECTIONS);
     assert(projections.length >= 4, "public start, running, stop and finish replies are required");

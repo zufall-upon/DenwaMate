@@ -4007,7 +4007,6 @@ class IncomingAcceptanceTests(unittest.TestCase):
         from websockets.sync.client import connect
         import api_budget
         import api_setup
-        import media_diagnostics as md
 
         runs = lab.PRIVATE / "runs"
         wires, captures, consoles = [], [], []
@@ -4049,16 +4048,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 event = json.loads(message)
                 commands.append(event)
                 if index == 0 and event["type"] == "session.close":
-                    # Delayed observation of the *same external PCM fault*
-                    # as LocalCaller.detach_external, after finish was asked
-                    # and the intentional session.close has begun.
+                    # Exercise the real detach after intentional retirement,
+                    # rather than fabricate a fault on an already gated route.
                     console = consoles[0]
                     caller = console.local_caller
                     with caller.external_lock:
-                        caller.first_external_fault = {
-                            **md.fault("external-pcm", "external-disconnected"),
-                            "external_queue": caller.external_queue_snapshot()}
-                        caller.external_failed = True
+                        self.assertTrue(caller.external_gated)
+                        caller.detach_external()
+                    console.note_media_failure("managed-audio", "adapter-unhealthy")
                 original_send(message)
 
             wire.engine.send = send
@@ -4208,9 +4205,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(first.summary["end_reason"], "channel-ended")
                     self.assertEqual(first.history_save, "saved")
                     self.assertFalse(first.media_fault_precedes_finish())
-                    self.assertTrue(first.local_caller.external_failed)
-                    self.assertGreater(first.local_caller.first_external_fault["monotonic_ns"],
-                                       first.finish_request["monotonic_ns"])
+                    self.assertFalse(first.local_caller.external_failed)
+                    self.assertIsNone(first.local_caller.first_external_fault)
                     self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (1, 1))
                     self.assertFalse(driver.js("return document.querySelector('#beginner-start').hidden"))
                     self.assertFalse(driver.js("return document.querySelector('#beginner-results').hidden"))
@@ -4290,9 +4286,51 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                  8, "old-nonce warning cannot yet be acknowledged")
                     driver.click("#beginner-acknowledge")
 
+                    # A local finish request is not a media gate. Disconnect
+                    # the actual still-active caller just after that request.
+                    boundary = start_call(3)
+                    boundary_binding = dict(boundary.status()["binding"])
+                    original_note = boundary.note_finish_request
+                    boundary_faults = []
+                    lab.wait_for(lambda: driver.text("#journey-state") == "会話中です",
+                                 8, "boundary call not yet rendered as active")
+                    def disconnect_before_gate(call, reason, source, trigger=None):
+                        original_note(call, reason, source, trigger)
+                        if not boundary_faults:
+                            self.assertFalse(boundary.local_caller.external_gated)
+                            self.assertFalse(call["endpoint"]["ended"])
+                            boundary.local_caller.detach_external()
+                            boundary_faults.append(boundary.local_caller.first_external_fault)
+                    with patch.object(boundary, "note_finish_request", side_effect=disconnect_before_gate):
+                        driver.click("#beginner-stop")
+                        lab.wait_for(lambda: server.setup.phase in {"finished", "idle"} and
+                                     (server.setup.thread is None or not server.setup.thread.is_alive()),
+                                     30, "boundary fault did not finish")
+                    self.assertEqual(len(boundary_faults), 1)
+                    self.assertGreater(boundary_faults[0]["monotonic_ns"], boundary.finish_request["monotonic_ns"])
+                    self.assertEqual(boundary.summary["end_reason"], "media-fault")
+                    self.assertEqual(boundary.summary["media_diagnostic"]["first_error"], boundary_faults[0])
+                    self.assertTrue(boundary.media_fault_precedes_finish())
+                    lab.wait_for(lambda: "次の受付を待っています" in driver.text("#journey-state"),
+                                 10, "saved and recovered fault did not rearm")
+                    recovered = server.setup.snapshot()
+                    self.assertEqual((recovered["phase"], recovered["result"]["reason"]), ("idle", "media-fault"))
+                    self.assertEqual((boundary.history_save, boundary.status()["transcript_save"]), ("saved", "saved"))
+                    self.assertIn("媒体障害", driver.text("#journey-state") + driver.text("#journey-next"))
+                    self.assertFalse(driver.js("return document.querySelector('#beginner-start').hidden"))
+                    self.assertFalse(driver.js("return document.querySelector('#beginner-results').hidden"))
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (3, 3))
+                    with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
+                        records = json.load(reply)["records"]
+                    saved_fault = next(item for item in records if item["call_record_id"] == boundary_binding["call_record_id"])
+                    self.assertEqual((saved_fault["end_reason"], saved_fault["end_status"]), ("media-fault", "fault"))
+                    self.assertEqual(saved_fault["media_diagnostic"]["first_error"], boundary_faults[0])
+                    with urlopen(f"http://127.0.0.1:{port}/reception-transcript/{boundary_binding['call_record_id']}", timeout=3) as reply:
+                        self.assertEqual(json.load(reply)["status"], "saved")
+
                     # The real external-caller disconnect precedes finish, and
                     # a real failing history write must remain visible.
-                    third = start_call(3)
+                    third = start_call(4)
                     with patch.object(history, "save", side_effect=OSError("fixture storage failure")):
                         third.local_caller.detach_external()
                         lab.wait_for(lambda: server.setup.snapshot()["phase"] == "finished", 30, "fault did not finish")
@@ -4301,7 +4339,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(third.history_save, "failed")
                     self.assertEqual(third.summary["end_reason"], "media-fault")
                     self.assertTrue(third.media_fault_precedes_finish())
-                    self.assertEqual(len(wires), 3)
+                    self.assertEqual(len(wires), 4)
                     lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-results').hidden") and
                                  not driver.js("return document.querySelector('#beginner-reset').hidden"),
                                  8, "failed result not displayed")
@@ -4317,7 +4355,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
 
                     # A cleanup exception occurs after stopping our fixture PBX,
                     # so the test leaks no process but cannot claim recovery.
-                    fourth = start_call(4)
+                    fourth = start_call(5)
                     original_terminate = trial.IncomingConsole.terminate
                     def uncertain_terminate(process):
                         original_terminate(process)
@@ -4330,7 +4368,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(uncertain["result"]["reason"], "error")
                     self.assertNotEqual(uncertain["result"].get("owned_pbx_stopped"), True)
                     self.assertEqual(fourth.resources["asterisk"].poll() is not None, True)
-                    self.assertEqual(len(wires), 4)
+                    self.assertEqual(len(wires), 5)
                     with connect(f"ws://127.0.0.1:{port}/setup", origin=f"http://127.0.0.1:{port}", proxy=None) as ws:
                         token = json.loads(ws.recv(timeout=3))["token"]
                         ws.send(json.dumps({"action": "reset", "token": token}))
@@ -4342,7 +4380,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                  8, "unconfirmed cleanup not rendered")
                     self.assertNotIn("次の受付を待っています", driver.text("#journey-state"))
                     self.assertTrue(driver.js("return document.querySelector('#beginner-start').hidden"))
-                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (4, 4))
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (5, 5))
                     driver.js("testOsc.stop();testOscContext.close();return true")
                     server.shutdown()
                     server_thread.join(timeout=5)

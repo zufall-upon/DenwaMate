@@ -1512,8 +1512,21 @@ class IncomingConsole(app.Console):
                                        'reason': reason if reason in reasons else 'other',
                                        'trigger': trigger if trigger in triggers or trigger is None else 'other'}
 
+    def _active_media_faults(self, events):
+        caller = self.local_caller
+        peer = (self.call or self.resources or {}).get('ai')
+        gated_at = (getattr(caller, 'external_gated_at_ns', None) if caller else
+                    getattr(peer, 'gated_at_ns', None))
+        # The managed adapter belongs to the caller route when present.
+        # Without it, use the actual Live gate. Keep unknown timestamps and
+        # all peer/caller faults, which are recorded only on active routes.
+        return [event for event in events if
+                event.get('source') != 'managed-audio' or
+                type(event.get('monotonic_ns')) is not int or
+                type(gated_at) is not int or event['monotonic_ns'] <= gated_at]
+
     def media_fault_precedes_finish(self):
-        """Do not confuse an intentional close with an earlier route fault."""
+        """Only actual media retirement, not a request, excludes a fault."""
         with self.media_diagnostic_lock:
             request = copy.deepcopy(self.finish_request)
             events = list(self.media_faults)
@@ -1531,13 +1544,22 @@ class IncomingConsole(app.Console):
             return True
         if request is None:
             return True
-        return any(type(e.get('monotonic_ns')) is not int or
-                   e['monotonic_ns'] <= request['monotonic_ns'] for e in events)
+        # Caller/peer faults are recorded under their media locks only while
+        # active. Managed observations are filtered against the actual PCM
+        # or Live gate, so none can be dropped merely by request time.
+        return bool(self._active_media_faults(events))
 
     def request_finish(self, reason, source, trigger=None):
         call = self.call
         if call:
             self.note_finish_request(call, reason, source, trigger)
+            # Retire both routes before clearing the call binding or doing
+            # slower Rust/channel cleanup. Active faults in the request/gate
+            # window still win; retired routes cannot manufacture new faults.
+            caller = self.local_caller
+            if caller is not None:
+                caller.gate_external()
+            call['ai'].gate()
             if reason != 'media-fault' and self.media_fault_precedes_finish():
                 reason = 'media-fault'
         self.finish(reason)
@@ -1558,8 +1580,7 @@ class IncomingConsole(app.Console):
                     transport_fault['monotonic_ns'] <= peer_fault['monotonic_ns']):
                 events.append(transport_fault)
             if caller_fault: events.append(caller_fault)
-            if self.finish_request is not None:
-                events = [item for item in events if item['monotonic_ns'] <= self.finish_request['monotonic_ns']]
+            events = self._active_media_faults(events)
             first = min(events, key=lambda item: item['monotonic_ns']) if events else None
             # Prefer the snapshot captured at the error boundary, before gate
             # clears a queue. Each snapshot has its own observation time.

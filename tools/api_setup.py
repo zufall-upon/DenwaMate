@@ -145,12 +145,13 @@ class TrialSetup:
         if (self.phase != "finished" or self.browser_user_active_owner is None or
                 (self.thread and self.thread.is_alive()) or not self._normal_cleanup_confirmed() or
                 (self.result or {}).get("reason") not in
-                {"local-end", "remote-end", "channel-ended", "reception-complete"} or
+                {"local-end", "remote-end", "channel-ended", "reception-complete",
+                 "media-fault", "no-response", "test-stop", "interrupted"} or
                 not isinstance(self.current, FrozenConsole)):
             return
         status = self.current.status()
         binding = status.get("binding") or {}
-        if (status.get("state") != "ended" or status.get("history_save") != "saved" or
+        if (status.get("state") not in {"ended", "fault"} or status.get("history_save") != "saved" or
                 status.get("transcript_save") != "saved" or
                 not isinstance(binding.get("call_record_id"), str) or
                 type(binding.get("connection_generation")) is not int):

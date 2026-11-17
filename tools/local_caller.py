@@ -41,6 +41,7 @@ class LocalCaller:
         self.external_attached = False
         self.external_used = False
         self.external_gated = False
+        self.external_gated_at_ns = None
         self.synthetic_guard = None
         self.external_failed = False
         self.first_external_fault = None
@@ -104,6 +105,8 @@ class LocalCaller:
 
     def gate_external(self):
         with self.external_lock:
+            if not self.external_gated:
+                self.external_gated_at_ns = time.monotonic_ns()
             self.external_gated = True
             self._clear_external()
 

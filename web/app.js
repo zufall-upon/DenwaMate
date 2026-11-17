@@ -572,11 +572,11 @@ function renderJourney(s = lastStatus) {
   const stoppable = active || setupBusy || ["prepared", "starting", "running", "stopping"].includes(setupPhase);
   document.body.dataset.workActive = String(stoppable);
   const terminal = !!callView?.summary || ["ended", "fault"].includes(callView?.state) || setupPhase === "finished";
-  const rearmed = incoming && setupPhase === "idle" && callView?.state === "ended" &&
+  const rearmed = incoming && setupPhase === "idle" && ["ended", "fault"].includes(callView?.state) &&
     !!setupRearmedBinding && callView?.binding?.call_record_id === setupRearmedBinding.call_record_id &&
     callView?.binding?.connection_generation === setupRearmedBinding.connection_generation;
   // A safely rearmed incoming result remains available, but is not a gate to
-  // the next explicit start. Uncertain/failed results remain in "finished".
+  // the next explicit start. Unsaved/unrecovered results stay in "finished".
   const reviewBeforeStart = terminal && (incoming || setupPhase === "finished") && !rearmed;
   document.body.dataset.reviewResult = String(reviewBeforeStart);
   const problem = !!beginnerError || setupFailure;
@@ -643,7 +643,7 @@ function renderJourney(s = lastStatus) {
     state = "音声が切断しています"; next = "AIへは自動復帰しません。終話して状態を確認してください。";
   } else if (callView?.state === "human") {
     state = "別のお試しで人側へ交代済みです"; next = "別のお試しの通話状態を確認してください。";
-  } else if (callView?.state === "fault" || setupFailure) {
+  } else if ((callView?.state === "fault" && !rearmed) || setupFailure) {
     state = endUnconfirmed ? "会話が終わったか確認できません" : "会話または操作を完了できませんでした";
     next = setupPhase === "prepared" && !active ? preparedNext() :
       "接続と終了結果を確認してください。保存できたとは限りません。";
@@ -658,7 +658,9 @@ function renderJourney(s = lastStatus) {
       "「受付結果を見る」で内容と保存状態を確認してください。";
     if (rearmed) {
       state = "次の受付を待っています";
-      next = "直前の結果は「受付結果を見る」から確認できます。次の会話は自分で開始するまで接続しません。";
+      next = (callView?.state === "fault" ?
+        "前の通話は媒体障害で終了しました。結果の保存と回収は確認済みです。" : "") +
+        "直前の結果は「受付結果を見る」から確認できます。次の会話は自分で開始するまで接続しません。";
     }
     if (!incoming && setupPhase === "idle") {
       state = endUnconfirmed ? "模擬体験の終話は未確認です" : "模擬体験は終了しました";

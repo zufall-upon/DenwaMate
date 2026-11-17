@@ -908,6 +908,7 @@ class LiveMediaPeer:
             # while the human route is already carrying media.
             self.route_error = self.error
             self.active = False
+            self.gated_at_ns = time.monotonic_ns()
             self.ai.startup_diagnostic.sideband_retire()
             if self.reflection is not None:
                 self.reflection.stopped.set()
