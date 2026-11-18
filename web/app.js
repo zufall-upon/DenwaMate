@@ -219,7 +219,6 @@ function renderReceptionHistory(records, browserUnavailable = false) {
       finally { show.disabled = false; }
     });
     const evidenceDetails = document.createElement("details"), evidenceTitle = document.createElement("summary"), evidenceText = document.createElement("pre");
-    evidenceTitle.textContent = "確認の根拠";
     const labels = {name: "氏名", purpose: "用件", callback: "折り返し先"};
     const evidenceLines = Object.entries(record.confirmations || {}).filter(([field, evidence]) =>
       ["name", "purpose", "callback"].includes(field) && evidence && typeof evidence === "object" &&
@@ -244,6 +243,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
       return lines.join("\n");
     });
     evidenceText.className = "history-confirmation";
+    evidenceTitle.textContent = evidenceLines.length ? "確認の根拠" : "確認の根拠（保存なし）";
     evidenceText.textContent = evidenceLines.length ? `${evidenceLines.join("\n\n")}\n\n送出の観測は相手の受聴の証明ではありません。` : "保存された確認根拠はありません。";
     evidenceDetails.append(evidenceTitle, evidenceText);
     labelControl.append(select); entry.append(heading, time, text, guidance, labelControl, save, show, transcript, evidenceDetails);
@@ -255,7 +255,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
     const shownTime = formatted === "確認できません" ? record.observedAt : formatted;
     heading.textContent = `${shownTime} / 旧形式・このブラウザのみ`;
     time.textContent = `このブラウザで保存: ${shownTime}`;
-    text.textContent = record.summary;
+    text.textContent = `${record.summary} この旧表示では項目ごとの確認根拠を確認できません。`;
     entry.append(heading, time, text); li.append(entry); return li;
   });
   $("history-list").replaceChildren(...stored, ...legacy);
@@ -270,6 +270,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
   $("history-action-status").textContent = historyNotice;
   $("history-refresh").disabled = historyBusy;
   $("history-refresh").textContent = historyNeedsRefresh ? "再読み込み" : "更新";
+  $("history-name-note").hidden = !stored.length && !legacy.length;
   const unhandled = serverReceptionRecords.filter(record =>
     record.end_reason !== "reception-active" && handlingOf(record).status === "unhandled");
   $("recent-reception").hidden = historyNeedsRefresh || unhandled.length === 0;
@@ -441,6 +442,11 @@ function privateProxyReady(s) {
   return !!(identity && connected && !pending && authoritative !== false && s?.private_proxy?.selected !== false &&
     s?.private_proxy?.available && s?.binding?.owner === "ai" && s?.state === "mock-ai");
 }
+function knownStagedProxy(s) {
+  return !!(stagedProxy && privateProxyIdentity(s) === stagedProxy.identity &&
+    s?.binding?.owner === "ai" && s?.private_proxy?.state === "pending" &&
+    s?.private_proxy?.available && s?.private_proxy?.revision === stagedProxy.revision);
+}
 function acceptBoundStatus(s) {
   const binding = s?.binding, id = binding?.call_record_id, generation = binding?.connection_generation;
   if (typeof id !== "string" || !id || !Number.isSafeInteger(generation)) return true;
@@ -512,16 +518,18 @@ function render(s) {
   const proxySelected = proxySelectedAuthoritative === null ?
     (proxySelectedForCall || proxySeenAvailable) : proxySelectedAuthoritative;
   $("private-proxy").hidden = !identity || !proxy || !proxySelected;
-  const showStaged = !!(connected && stagedProxy && identity === stagedProxy.identity &&
-    s.binding?.owner === "ai" && proxy?.available && proxySelected &&
-    proxy.state === "pending" && proxy.revision === stagedProxy.revision);
+  const showStaged = !!(connected && proxySelected && knownStagedProxy(s));
   $("private-proxy-staged").hidden = !showStaged && proxy?.state !== "pending";
   $("private-proxy-staged").textContent = showStaged ?
     `この画面で保留した未送信の指示: ${stagedProxy.text}` :
     proxy?.state === "pending" ? "未送信の指示を保留中ですが、本文はこの画面では確認できません。" : "";
   const proxyReady = privateProxyReady(s);
   $("private-proxy-input").disabled = !proxyReady;
-  $("private-proxy-send").disabled = !proxyReady || (!$("private-proxy-input").value.trim() && proxy.state !== "pending");
+  const typedProxy = !!$("private-proxy-input").value.trim();
+  $("private-proxy-send").disabled = !proxyReady || (!typedProxy && !knownStagedProxy(s));
+  $("private-proxy-send").textContent = typedProxy ?
+    (proxy?.state === "pending" ? "入力した指示で置き換えて送る" : "入力した指示を送る") :
+    knownStagedProxy(s) ? "保留中の指示を送る" : "指示を入力して送る";
   $("private-proxy-stage").disabled = !proxyReady || !$("private-proxy-input").value.trim();
   $("private-proxy-hold").disabled = !proxyReady;
   $("private-proxy-cancel").disabled = !proxyReady || proxy.state === "idle";
@@ -743,6 +751,7 @@ function renderJourney(s = lastStatus) {
   document.body.dataset.precall = String(browserCallerSelected && !s?.external_caller?.ready &&
     !targetStoppable && $("hangup").disabled && !["ended", "fault", "human", "handoff-failed"].includes(s?.state));
   $("beginner-results").hidden = !terminal || !$("beginner-result").hidden;
+  $("journey-history").hidden = stoppable || !$("beginner-confirm").hidden || !$("beginner-result").hidden;
   $("beginner-results").setAttribute("aria-expanded", String(!$("beginner-result").hidden));
   $("beginner-result-collapse").setAttribute("aria-expanded", String(!$("beginner-result").hidden));
   $("end-recheck").hidden = !endUnconfirmed;
@@ -1021,6 +1030,7 @@ $("settings-pc-start").onclick = () => {
   $("journey").scrollIntoView();
 };
 $("recent-history").onclick = () => { showWorkspace("history"); $("reception-history").scrollIntoView(); };
+$("journey-history").onclick = () => { showWorkspace("history"); $("reception-history").scrollIntoView(); };
 $("beginner-acknowledge").onclick = () => {
   if ($("beginner-acknowledge").disabled) return;
   beginnerError = ""; setupFailure = false; renderJourney();
@@ -1260,8 +1270,12 @@ $("correction").onclick = () => send("reception", {scenario: "correction"});
 $("private-proxy-input").oninput = () => render(lastStatus);
 for (const [id, action] of [["private-proxy-send", "proxy-send"], ["private-proxy-stage", "proxy-stage"],
                             ["private-proxy-hold", "proxy-hold"], ["private-proxy-cancel", "proxy-cancel"]]) {
-  $(id).onclick = () => send(action, {revision: lastStatus?.private_proxy?.revision,
-                                      ...(["proxy-send", "proxy-stage"].includes(action) ? {text: $("private-proxy-input").value} : {})});
+  $(id).onclick = () => {
+    if ($(id).disabled || !privateProxyReady(lastStatus)) return;
+    if (action === "proxy-send" && !$("private-proxy-input").value.trim() && !knownStagedProxy(lastStatus)) return;
+    send(action, {revision: lastStatus?.private_proxy?.revision,
+      ...(["proxy-send", "proxy-stage"].includes(action) ? {text: $("private-proxy-input").value} : {})});
+  };
 }
 $("synthetic").onclick = () => prepareAudio("synthetic");
 $("microphone").onclick = () => prepareAudio("microphone");
@@ -1385,6 +1399,11 @@ function setupRender(status, ok = true) {
       setupBudget?.mode === "browser-user-operation" ? "通常利用では会話時間・応答回数の上限を設けません。" :
       "時間条件は設定を確認してください。") +
     "接続は今回の明示操作ごとに1回で、自動再接続しません。";
+  $("beginner-call-policy").textContent = oldTrial ?
+    "単回試験は会話300秒・usage420秒で停止を要求します。自動再接続しません。" :
+    setupBudget?.mode === "browser-user-operation" ?
+      "通常利用に時間・応答回数の上限はありません。自動再接続しません。" :
+      "接続は明示操作ごとに1回です。時間条件は設定を確認してください。自動再接続しません。";
   $("beginner-cost-text").textContent = oldTrial ?
     "音声会話と受付を含む費用を理解し、過去（他チャット分を含む）・不明／未確定・未反映・今回見込みを含め、不明分を0とせず累積30 USD以内をアプリ外で確認しました" :
     "音声会話と受付処理に料金が生じることを理解し、今回の接続に同意します";

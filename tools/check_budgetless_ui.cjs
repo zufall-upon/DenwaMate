@@ -92,7 +92,7 @@ assert.doesNotMatch(html, /2026年11月16日23時59分59秒（日本時間）/);
 assert.match(html, /実電話の接続・着信受付はまだ準備中/);
 assert.match(html, /保存された結果は履歴で見られます/);
 assert.match(html, /開始前に利用条件と費用を確認/);
-assert.match(html, /マイク音声をOpenAIのLiveに送り.*会話をResponsesにも送ります/);
+assert.match(html, /マイク音声はOpenAIのLiveへ.*会話はResponsesへ送信/);
 assert.match(html, /有人交代後の会話は記録されません/);
 assert(html.indexOf('id="call-panel"') < html.indexOf('id="private-proxy"') &&
   html.indexOf('id="private-proxy"') < html.indexOf('id="conversation-and-intake"'.replace('id=', 'class=')),
@@ -991,6 +991,7 @@ for (const [state, expected] of [
 control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"pending"}});
 assert.match($("private-proxy-staged").textContent, /本文はこの画面では確認できません/);
 assert.doesNotMatch($("private-proxy-staged").textContent, /fixture A/);
+assert.equal($("private-proxy-send").disabled, true, "unknown pending content cannot be sent blindly");
 control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"reviewing",media_sent:true,
   recovery_capable:true,reflected_audio_after_dispatch:true,uncertain:true}});
 assert.match($("private-proxy-status").textContent, /一部を送出.*聴取・了承は未確認.*送出状況は不明.*取り消せません/);
@@ -1009,6 +1010,7 @@ control.receive({type:"result",ok:true});
 control.receive({...callStatus,private_proxy:{selected:true,available:true,revision:1,state:"pending",uncertain:false}});
 assert.equal($("private-proxy-staged").hidden, false);
 assert.match($("private-proxy-staged").textContent, /fixture A/);
+assert.equal($("private-proxy-send").textContent, "保留中の指示を送る");
 $("private-proxy-cancel").click();
 assert.equal(control.sent.at(-1).action, "proxy-cancel");
 assert.equal(control.sent.at(-1).revision, 1);
@@ -1111,6 +1113,37 @@ reloadControl.close();
 assert.equal(vm.runInNewContext("pendingProxySelection", reloadContext), false, "control disconnect clears pending selection");
 assert.equal(setup.sent.filter(message => message.action === "start").length, 2);
 assert(!setup.sent.some(message => message.action === "reconcile-budget"));
+
+// A public stage acknowledgement binds the displayed text and the empty-text
+// send to the same call, owner and revision. A fresh unknown pending state is
+// never sent merely because the backend says it has pending text.
+{
+  const f = createFixtureDocument(), start = Socket.instances.length;
+  const page = {...context,document:f.document,window:{addEventListener() {}}};
+  vm.runInNewContext(script,page,{filename:"app-private-staged-send.js",timeout:5000});
+  const sockets = Socket.instances.slice(start), controlPage = sockets.find(s => s.url.endsWith("/control"));
+  const setupPage = sockets.find(s => s.url.endsWith("/setup")), el = id => f.elements.get(id);
+  setupPage.receive({type:"ready",token:"fixture",phase:"running"});
+  controlPage.onopen();
+  const status = {...callStatus,binding:{...callStatus.binding,call_record_id:"fixture-owned-stage"}};
+  controlPage.receive(status);
+  el("private-proxy-input").value = "独立架空の指示"; el("private-proxy-input").oninput();
+  el("private-proxy-stage").click();
+  assert.equal(controlPage.sent.at(-1).action, "proxy-stage");
+  controlPage.receive({type:"result",ok:true});
+  controlPage.receive({...status,private_proxy:{...status.private_proxy,revision:1,state:"pending"}});
+  assert.match(el("private-proxy-staged").textContent, /独立架空の指示/);
+  assert.equal(el("private-proxy-send").textContent, "保留中の指示を送る");
+  el("private-proxy-send").click();
+  assert.equal(controlPage.sent.at(-1).action, "proxy-send");
+  assert.equal(controlPage.sent.at(-1).text, "");
+  assert.equal(controlPage.sent.at(-1).revision, 1);
+  controlPage.receive({type:"result",ok:true});
+  controlPage.receive({...status,binding:{...status.binding,call_record_id:"other-owner-fixture"},
+    private_proxy:{...status.private_proxy,revision:1,state:"pending"}});
+  assert.equal(el("private-proxy-send").disabled, true);
+  assert.doesNotMatch(el("private-proxy-staged").textContent, /独立架空の指示/);
+}
 
 // A fresh page must recover the captured browser caller mode in either socket
 // arrival order, but must not invent it for a native external-PCM call.
