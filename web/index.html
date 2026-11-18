@@ -64,7 +64,7 @@
         <details><summary>会話文字の保存について</summary><p id="beginner-transcript"></p></details>
         <label id="result-unsaved-review" class="setup-check" hidden><input id="result-unsaved-ack" type="checkbox"> 受付内容や会話文字の未保存分は、必要な内容を控えたか、控えずに破棄することを理解しました</label>
         <div class="buttons"><button id="beginner-reset" class="primary" type="button" hidden>開始画面へ戻る</button><button id="result-copy" type="button">表示中の受付内容をコピー</button><button id="beginner-history">受付履歴を開く</button></div>
-        <p id="result-copy-feedback" class="small" role="status" aria-live="polite">コピーは表示中の受付内容のみです。未保存の会話文字は含まれません。必要な内容は別に控えてください。</p>
+        <p id="result-copy-feedback" class="small" role="status" aria-live="polite">コピーは表示中の受付内容のみです。会話文字は含まれません。</p>
       </section>
     </section>
     <details id="other-features" class="workspace-content" open><summary>画面の内容</summary>
@@ -122,7 +122,7 @@
         </details>
         <p id="customer-key-feedback" class="small" role="status" aria-live="polite"></p>
         <button id="api-delete-key" disabled>保存キーを削除</button>
-      <p class="small">このLinux PoCではキーをこのPCに平文保存し、再表示しません。</p>
+      <p class="small">保存する場合、キーはこのPCに平文で保存され、再表示できません。</p>
       <details><summary>キーの保存と保護について</summary><p class="small">アプリ私有ファイルに保存しますが、暗号化ではなく同一ユーザーの他プロセス等からは守れません。保存要求後に入力欄から消します。完全な消去は保証できません。</p></details>
       <label for="api-mode">詳しい試験設定を表示</label><select id="api-mode"><option value="mock">表示しない（模擬）</option><option value="live">実API試験の条件を表示</option></select>
       <div id="api-fields" hidden>

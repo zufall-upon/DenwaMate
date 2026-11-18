@@ -12,6 +12,7 @@ if (personalBrowserCapability) window.history.replaceState(null, "", location.pa
 let browserCallerSelected = false;
 let beginnerAutoStart = false, beginnerCancelRequested = false, beginnerCancelled = false, beginnerError = "";
 let resultCopyIdentity = null, resultReviewIdentity = null, endCheckIdentity = null;
+let resultTranscriptUncertain = true;
 let setupOwnsPreparation = false;
 const callerStats = {inputFrames: 0, outputFrames: 0, playedFrames: 0};
 let transcriptIdentity = null, transcriptMinimumRevision = 0, clearRequest = null;
@@ -506,6 +507,9 @@ function incomingTargetStoppable(s) {
     typeof b?.call_record_id === "string" && !!b.call_record_id &&
     Number.isSafeInteger(b.connection_generation) && ["ai", "human"].includes(b.owner);
 }
+function resultTranscriptCopyNotice() {
+  return resultTranscriptUncertain ? " 未保存の会話文字はこの結果画面から閲覧できません。" : "";
+}
 function render(s) {
   if (!s) return;
   if (!acceptBoundStatus(s)) return;
@@ -833,7 +837,7 @@ function renderJourney(s = lastStatus) {
     stoppable ? "現在の会話または準備が終わるまで開始できません。" :
     problem ? "受付画面で直前の操作を確認してください。" :
     price !== "valid" ? "価格根拠の期限切れ・不明のため開始できません。" :
-    "開始前に利用条件と費用を確認します。";
+    "";
   $("beginner-confirm-start").disabled = !ready || blockedExternalSlot || !$("beginner-terms").checked || !$("beginner-cost").checked;
   $("beginner-confirm-reason").textContent = price !== "valid" ? "価格根拠の期限切れ・不明のため開始できません。" :
     usedExternalSlot ? "ブラウザ相手役の単回枠は使用済みです。キーを再入力しても解除されません。" :
@@ -1027,7 +1031,7 @@ function renderJourney(s = lastStatus) {
     if (labels.some(label => typeof label !== "string"))
       $("beginner-field-guidance").textContent = "受付項目の状態は未確認です。内容を確認してください。";
     else if (labels.some(label => label === "未取得" || label.startsWith("確認待ち")))
-      $("beginner-field-guidance").textContent = "未取得または確認待ちの項目があります。内容を確認し、人が対応してください。この画面で受付項目を直接訂正することはできません。";
+      $("beginner-field-guidance").textContent = "未取得・確認待ちの項目は人が確認してください。この画面では訂正できません。";
   }
   const transcriptSave = ({saved: "AI区間で受信した会話文字は保存済みです。",
     open: "AI区間の会話文字を記録中です。保存はまだ完了していません。", incomplete: "AI区間の会話文字の保存は未完了で、欠落の可能性があります。",
@@ -1042,15 +1046,16 @@ function renderJourney(s = lastStatus) {
     saving: "受付履歴を開く（今回の保存中）"
   })[callView?.history_save] || "受付履歴を開く（今回の保存は未確認）";
   const copyAvailable = typeof navigator.clipboard?.writeText === "function";
+  resultTranscriptUncertain = callView?.transcript_save !== "saved";
   const copyIdentity = JSON.stringify([callView?.binding?.call_record_id || callView?.summary?.identifiers?.call_record_id || null,
-    ...["name", "purpose", "callback"].map(name => $("beginner-" + name).textContent), copyAvailable]);
+    ...["name", "purpose", "callback"].map(name => $("beginner-" + name).textContent), copyAvailable, callView?.transcript_save]);
   $("result-copy").hidden = !copyAvailable;
   if (copyIdentity !== resultCopyIdentity) {
     resultCopyIdentity = copyIdentity;
     $("result-copy").textContent = "表示中の受付内容をコピー";
-    $("result-copy-feedback").textContent = copyAvailable ?
-      "コピーは表示中の受付内容のみです。会話文字は含まれません。未保存の会話文字はこの結果画面から閲覧できません。" :
-      "コピー機能を利用できません。表示中の受付内容を控えてください。未保存の会話文字はこの結果画面から閲覧できません。";
+    $("result-copy-feedback").textContent = (copyAvailable ?
+      "コピーは表示中の受付内容のみです。会話文字は含まれません。" :
+      "コピー機能を利用できません。表示中の受付内容を控えてください。") + resultTranscriptCopyNotice();
   }
 }
 
@@ -1785,14 +1790,14 @@ $("result-copy").onclick = async () => {
     .map(([label, name]) => `${label}: ${$("beginner-" + name).textContent}`)].join("\n");
   const feedback = $("result-copy-feedback");
   if (!navigator.clipboard?.writeText) {
-    feedback.textContent = "コピー機能を利用できません。表示中の受付内容を控えてください。未保存の会話文字はこの結果画面から閲覧できません。";
+    feedback.textContent = "コピー機能を利用できません。表示中の受付内容を控えてください。" + resultTranscriptCopyNotice();
     return;
   }
   try {
     await navigator.clipboard.writeText(text);
-    if (identity === resultCopyIdentity) { feedback.textContent = "表示中の受付内容をコピーしました。会話文字は含まれず、履歴への保存とは別です。貼り付け先に注意してください。"; $("result-copy").textContent = "表示中の受付内容をコピー"; }
+    if (identity === resultCopyIdentity) { feedback.textContent = "表示中の受付内容をコピーしました。会話文字は含まれず、履歴への保存とは別です。貼り付け先に注意してください。" + resultTranscriptCopyNotice(); $("result-copy").textContent = "表示中の受付内容をコピー"; }
   } catch (_) {
-    if (identity === resultCopyIdentity) { feedback.textContent = "コピーできませんでした。表示中の受付内容を控えるか、再コピーしてください。会話文字はコピー対象ではなく、未保存分はこの結果画面から閲覧できません。"; $("result-copy").textContent = "受付内容を再コピー"; }
+    if (identity === resultCopyIdentity) { feedback.textContent = "コピーできませんでした。表示中の受付内容を控えるか、再コピーしてください。会話文字はコピー対象ではありません。" + resultTranscriptCopyNotice(); $("result-copy").textContent = "受付内容を再コピー"; }
   }
 };
 $("beginner-history").onclick = () => { showWorkspace("history"); $("reception-history").scrollIntoView(); };

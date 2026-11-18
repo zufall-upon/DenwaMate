@@ -1250,7 +1250,7 @@ assert.match($("reception-diagnostic").textContent, /根拠が複数に一致/);
 assert.match($("reception-diagnostic").textContent, /現在の各項目の状態や保存成功とは別/);
 assert.doesNotMatch($("reception-diagnostic").textContent, /fixture-do-not-display/);
 assert.doesNotMatch($("reception-note").textContent, /保留 2件|拒否 1件/);
-assert.match($("beginner-field-guidance").textContent, /未取得または確認待ち.*直接訂正することはできません/);
+assert.match($("beginner-field-guidance").textContent, /未取得・確認待ち.*人が確認.*訂正できません/);
 assert.doesNotMatch($("beginner-save").textContent, /未取得または確認待ち/);
 control.receive({...coverageCall,binding:null,state:"ended",target_attached:false,history_save:"saved",transcript_save:"saved",
   delegation_observation:processingObservation,
@@ -1493,6 +1493,10 @@ const customerResultCheck = (async () => {
     assert.match(el("beginner-save").textContent, receipt);
     assert.match(el("beginner-history").textContent, button);
     assert.match(el("beginner-transcript-brief").textContent, conversation);
+    if (transcript === "saved")
+      assert.doesNotMatch(el("result-copy-feedback").textContent, /未保存の会話文字/);
+    else
+      assert.match(el("result-copy-feedback").textContent, /未保存の会話文字.*閲覧できません/);
     const uncertain = history !== "saved" || transcript !== "saved";
     assert.equal(el("beginner-reset").disabled, uncertain);
     assert.equal(el("api-reset").disabled, uncertain);
@@ -1529,6 +1533,7 @@ const customerResultCheck = (async () => {
   assert.match(copies[0], /用件: 確認待ち: 架空の資料相談/);
   assert.match(copies[0], /折り返し先: 辞退/);
   assert.match(el("result-copy-feedback").textContent, /コピーしました.*会話文字は含まれず.*履歴への保存とは別/);
+  assert.match(el("result-copy-feedback").textContent, /未保存の会話文字.*閲覧できません/);
   assert.equal(el("beginner-reset").disabled, true, "copying receipt fields is not transcript preservation");
   rejectCopy = true; await el("result-copy").onclick();
   assert.equal(copies.length, 1);
@@ -1548,6 +1553,11 @@ const customerResultCheck = (async () => {
   assert.equal(setupPage.sent.at(-1).action, "reset");
   setupPage.receive({type:"setup",action:"reset",ok:true,phase:"idle"});
   assert.equal(el("beginner-result").hidden, true);
+  page.navigator.clipboard = clipboard; rejectCopy = false;
+  callPage.receive({...call,history_save:"saved",transcript_save:"saved"});
+  await el("result-copy").onclick();
+  assert.match(el("result-copy-feedback").textContent, /コピーしました.*会話文字は含まれず/);
+  assert.doesNotMatch(el("result-copy-feedback").textContent, /未保存の会話文字/);
   console.log("PASS: fictional result save states and explicit local-only copy outcomes.");
 })();
 
