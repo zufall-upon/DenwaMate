@@ -159,3 +159,8 @@ body[data-view="history"] #reception-history { border-top:0; border-radius:0 0 1
 .history-transcript-container[hidden] { display:none; }
 #end-recheck-feedback:empty { display:none; }
 @media(max-width:700px) { #history-list .history-summary { grid-template-columns:repeat(2,minmax(0,1fr)); } #history-list .history-summary::after { grid-column:1/-1; } }
+
+/* The normal end and the target-bound emergency stop are different actions. */
+body[data-view="reception"][data-show-emergency="true"] .call-actions > div:has(#stop) { display:block; }
+body[data-view="reception"][data-show-emergency="true"] #stop { display:inline-block; }
+body[data-view="reception"][data-show-emergency="true"] #stop-reason { display:block; }

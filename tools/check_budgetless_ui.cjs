@@ -399,8 +399,15 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
   vm.runInNewContext('callerBinding={call_record_id:"recovery-fixture",connection_generation:5}; callerStream={getTracks:()=>[{readyState:"ended",stop(){}}]}', page);
   callPage.receive(live);
   assert.match(el("call-state").textContent, /マイクの接続を確認できません/);
+  assert.equal(f.document.body.dataset.showEmergency, "true");
+  assert.equal(el("stop").disabled, false);
+  el("stop").click();
+  const emergency = Socket.instances.at(-1);
+  emergency.onopen();
+  assert.deepEqual(emergency.sent.at(-1), {action:"stop",...live.binding});
   callPage.receive({...live,state:"ending"});
   assert.equal(el("hangup").disabled, true);
+  assert.equal(el("stop").disabled, false);
   const sent = callPage.sent.length;
   el("hangup").click();
   assert.equal(callPage.sent.length, sent);
@@ -907,7 +914,7 @@ assert.match($("private-proxy-status").textContent, /停止/);
 assert.match($("journey-state").textContent, /音声が切断/);
 control.receive({...callStatus,state:"human",binding:{...callStatus.binding,owner:"human"},
   human:{...callStatus.human,ready:true},private_proxy:{available:false,revision:null,state:"frozen",uncertain:false}});
-assert.match($("journey-state").textContent, /人側へ交代済み/);
+assert.match($("journey-state").textContent, /自分で対応中/);
 control.receive(callStatus); // A late AI-owned status cannot undo a human handoff.
 assert.equal($("private-proxy-input").disabled, true);
 assert.equal(vm.runInNewContext("lastStatus.binding.owner", context), "human");

@@ -563,6 +563,7 @@ function render(s) {
   $("handoff").textContent = s.state === "human" ? (live ? "交代済み" : "模擬交代済み") : (live ? "自分で対応" : "人相当へ模擬交代");
   $("handoff").title = s.state === "human" ? "交代は一方向です。二重交代やAIへの自動復帰はしません。" : "人相当のブラウザ音声を準備してから媒体を切り替えます。";
   $("stop").disabled = !connected || !active;
+  $("stop").textContent = incoming ? "安全停止を要求" : "試験停止";
   document.querySelectorAll("[data-step]").forEach(el => el.classList.toggle("active", !preparationUnconfirmed && !endUnconfirmed && el.dataset.step === s.state));
   const events = s.events.slice().reverse();
   if ($("timeline").dataset.serial !== String(events[0]?.id)) {
@@ -619,6 +620,8 @@ function renderJourney(s = lastStatus) {
     ["greeting", "mock-ai", "human", "handoff-failed"].includes(s?.state));
   document.body.dataset.canHandoff = String(["mock-ai", "human", "handoff-failed"].includes(s?.state));
   document.body.dataset.endInProgress = String(s?.state === "ending");
+  document.body.dataset.showEmergency = String(active &&
+    (pending || s?.state === "ending" || handoffFailed || humanDisconnected || callerDisconnected));
   placeStopControl();
   $("example").disabled = $("correction").disabled = incoming || !connected || pending ||
     s?.state !== "mock-ai" || mockPreparationOverlap;
@@ -702,7 +705,9 @@ function renderJourney(s = lastStatus) {
     state = "終了を処理しています"; next = "会話や保存の終了確認を待っています。";
   } else if (handoffFailed) {
     state = "交代未成立・AI停止中";
-    next = "AIへは自動復帰しません。「終話」または「試験停止」で会話を終了してください。";
+    next = incoming ?
+      "AIへは自動復帰しません。「会話を終える」（終話）または「安全停止を要求」（試験停止）で会話を終了してください。" :
+      "AIへは自動復帰しません。「終話」または「試験停止」で会話を終了してください。";
   } else if (beginnerError) {
     state = "操作を確認できませんでした"; next = beginnerError;
   } else if (foreignPreparation) {
@@ -717,7 +722,8 @@ function renderJourney(s = lastStatus) {
   } else if (humanDisconnected) {
     state = "音声が切断しています"; next = "AIへは自動復帰しません。終話して状態を確認してください。";
   } else if (callView?.state === "human") {
-    state = "別のお試しで人側へ交代済みです"; next = "別のお試しの通話状態を確認してください。";
+    state = incoming ? "自分で対応中です" : "別のお試しで人側へ交代済みです";
+    next = incoming ? "AIへは自動復帰しません。会話を終えるまで自分で対応できます。" : "別のお試しの通話状態を確認してください。";
   } else if ((callView?.state === "fault" && !rearmed) || setupFailure) {
     state = endUnconfirmed ? "会話が終わったか確認できません" : "会話または操作を完了できませんでした";
     next = setupPhase === "prepared" && !active ? preparedNext() :
@@ -809,7 +815,8 @@ function renderJourney(s = lastStatus) {
     $("handoff-reason").textContent = $("hangup-reason").textContent =
       "別の開始前の準備があるため、この模擬通話は「模擬体験を停止する」または「試験停止」で停止してください。";
   }
-  $("stop-reason").textContent = !active ? "動作中の試験はありません。" : "準備中・処理中も自分の試験を中断できます。";
+  $("stop-reason").textContent = !active ? "動作中の通話はありません。" :
+    incoming ? "対象の通話に停止を要求します。実際の終了は別に確認が必要です。" : "準備中・処理中も自分の試験を中断できます。";
   for (const name of ["name", "purpose", "callback"])
     $("beginner-" + name).textContent = customerFieldLabel(callView?.fields?.[name] || callView?.summary?.fields?.[name] || "未取得", callView?.candidate_provenance?.[name]);
   const endedObserved = callView?.summary?.channel_observation ?
