@@ -667,8 +667,10 @@ function renderJourney(s = lastStatus) {
   document.body.dataset.confirming = String(!$("beginner-confirm").hidden);
   // ConsoleSwitch permits only mock stop while a separate setup is prepared.
   // Recompute here as either the setup or the call channel may arrive first.
-  $("handoff").disabled = !connected || pending || s?.state !== "mock-ai" || mockPreparationOverlap;
   const targetStoppable = incomingTargetStoppable(s);
+  $("handoff").disabled = !connected || pending || s?.state !== "mock-ai" || mockPreparationOverlap ||
+    (incoming && !targetStoppable);
+  document.body.dataset.detachedIncoming = String(incoming && !targetStoppable);
   $("hangup").disabled = !connected || pending || !active || s?.state === "ending" || mockPreparationOverlap ||
     (incoming && !targetStoppable);
   document.body.dataset.standardEnd = String(incoming && targetStoppable && connected && !pending &&
@@ -732,7 +734,7 @@ function renderJourney(s = lastStatus) {
   $("beginner-start").disabled = !connected || !setupToken || !s || stoppable || reviewBeforeStart || problem;
   $("settings-pc-start").disabled = $("beginner-start").hidden || $("beginner-start").disabled;
   const detachedIncoming = incoming && ["greeting", "mock-ai", "preparing", "human", "handoff-failed", "incoming-media-lost", "ending", "ended", "fault"].includes(s?.state) && !targetStoppable;
-  $("beginner-stop").hidden = !stoppable || foreignPreparation || detachedIncoming;
+  $("beginner-stop").hidden = !stoppable || foreignPreparation || detachedIncoming || (incoming && s?.state === "fault");
   $("beginner-stop").disabled = beginnerCancelRequested || foreignPreparation || (!setupToken && !connected);
   $("beginner-stop").textContent = incoming && ["greeting", "mock-ai", "human", "handoff-failed"].includes(s?.state) ?
     "会話を終える" : !incoming && active && setupPhase === "prepared" ? "模擬体験を停止する" : "接続を中止する";
@@ -791,7 +793,7 @@ function renderJourney(s = lastStatus) {
     tone = "error";
     next = incoming ? (targetStoppable ?
       "AIへは自動復帰しません。「会話を終える」（終話）または「安全停止を要求」で会話の終了を要求できます。" :
-      "AIへは自動復帰しません。操作対象を確認できないため、接続先で状態を確認してください。") :
+      "AIへは自動復帰しません。操作対象を確認できないため、未保存の内容を保全し、接続先で状態を確認してください。") :
       "AIへは自動復帰しません。「終話」または「試験停止」で会話を終了してください。";
   } else if (beginnerError) {
     const firstSentence = beginnerError.indexOf("。");
@@ -931,7 +933,8 @@ function renderJourney(s = lastStatus) {
   $("try-reason").textContent = canTry ? "合成音と架空データの模擬体験です。" : "試験中は二重に開始できません。";
   $("journey-link").href = "#call-panel"; $("journey-link").textContent = "受付へ戻る";
   $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? "相手役と同じマイクは同時に使えません。交代には別の音声準備が必要です。" : "下の「自分で話す準備」から音声を準備してください。") : "こちらの音声は準備済みです。交代するとAIへの送信を止めます。";
-  $("hangup-reason").textContent = !active ? "通話が始まると使えます。" : pending ? "操作の完了を待つか、試験停止を選んでください。" : "この通話を通常の手順で終了します。";
+  $("hangup-reason").textContent = incoming && !targetStoppable ? "操作対象を確認できません。接続先で状態を確認してください。" :
+    !active ? "通話が始まると使えます。" : pending ? "操作の完了を待つか、試験停止を選んでください。" : "この通話を通常の手順で終了します。";
   if (mockPreparationOverlap) {
     $("handoff-reason").textContent = $("hangup-reason").textContent =
       "別の開始前の準備があるため、この模擬通話は「模擬体験を停止する」または「試験停止」で停止してください。";
@@ -984,6 +987,9 @@ function renderJourney(s = lastStatus) {
 
 // Reorder existing nodes, rather than duplicating controls or their handlers.
 const workspaceContent = $("other-features"), callColumns = document.querySelector("#call-panel")?.parentElement;
+const journeyActions = document.querySelector("#call-panel .call-actions");
+if (journeyActions && $("journey").insertBefore)
+  $("journey").insertBefore(journeyActions, $("recent-reception"));
 if (workspaceContent.insertBefore && callColumns) {
   workspaceContent.insertBefore($("api-panel"), $("phone-setup"));
   workspaceContent.insertBefore($("settings-pc-check"), $("phone-setup"));
