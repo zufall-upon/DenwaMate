@@ -1651,7 +1651,10 @@ const historyCoverageCheck = (async () => {
   assert.equal(columns[2].children[1].textContent, "架空");
   assert.match(columns[2].children[2].textContent, /AI候補・未確認/);
   assert.doesNotMatch(columns[2].children[2].textContent, /一致は未確認/);
-  assert.match(candidateEntry.children.find(el => el.tagName === "DETAILS").children[1].textContent, /会話文字との一致は未確認/);
+  const candidateProvenance = candidateEntry.children.at(-1).children[2].children[1].textContent;
+  assert.match(candidateProvenance, /会話文字との一致は未確認/);
+  assert.match(candidateProvenance, /折り返し先: 辞退/);
+  assert.doesNotMatch(candidateProvenance, /refused/);
   const evidence = candidateEntry.children.at(-1).children[1];
   assert.equal(evidence.textContent, "保存された確認根拠はありません。");
   record.confirmations = {name:{output_state:"llm-semantic",question_spans:[],answer:"架空の返答"}};

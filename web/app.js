@@ -176,8 +176,13 @@ function renderReceptionHistory(records, browserUnavailable = false) {
     guidance.textContent = receptionReviewGuidance(record.fields, record.candidate_provenance || {});
     const provenance = document.createElement("details"), provenanceTitle = document.createElement("summary"), provenanceText = document.createElement("p");
     provenanceTitle.textContent = "受付項目の確認状態の詳細";
-    provenanceText.textContent = ["name", "purpose", "callback"].map(field =>
-      `${({name: "氏名", purpose: "用件", callback: "折り返し先"})[field]}: ${record.fields?.[field] ? receptionFieldLabel(`${record.fields[field].state === "confirmed" ? "確認済み" : record.fields[field].state === "pending" ? "確認待ち" : record.fields[field].state}: ${record.fields[field].value ?? ""}`, record.candidate_provenance?.[field]) : "未確認"}`).join(" / ");
+    provenanceText.textContent = ["name", "purpose", "callback"].map(field => {
+      const item = record.fields?.[field];
+      const detail = item && ["confirmed", "pending"].includes(item.state) ?
+        receptionFieldLabel(`${item.state === "confirmed" ? "確認済み" : "確認待ち"}: ${item.value ?? ""}`, record.candidate_provenance?.[field]) :
+        label(item, field);
+      return `${({name: "氏名", purpose: "用件", callback: "折り返し先"})[field]}: ${detail}`;
+    }).join(" / ");
     provenance.append(provenanceTitle, provenanceText);
     li.dataset.callId = record.call_record_id;
     const labelControl = document.createElement("label"), select = document.createElement("select"), save = document.createElement("button");
@@ -257,8 +262,8 @@ function renderReceptionHistory(records, browserUnavailable = false) {
     evidenceText.className = "history-confirmation";
     evidenceTitle.textContent = evidenceLines.length ? "確認の根拠" : "確認の根拠（保存なし）";
     evidenceText.textContent = evidenceLines.length ? `${evidenceLines.join("\n\n")}\n\n生成文字は音声送出の証明ではなく、送出の観測も相手の聴取を証明しません。` : "保存された確認根拠はありません。";
-    evidenceDetails.append(evidenceTitle, evidenceText);
-    labelControl.append(select); entry.append(heading, time, text, guidance, provenance, labelControl, save, show, transcript, evidenceDetails);
+    evidenceDetails.append(evidenceTitle, evidenceText, provenance);
+    labelControl.append(select); entry.append(heading, time, text, guidance, labelControl, save, show, transcript, evidenceDetails);
     li.append(entry); return li;
   });
   const legacy = records.filter(r => !ids.has(r.id)).slice().reverse().map(record => {
@@ -679,6 +684,7 @@ function renderJourney(s = lastStatus) {
   document.body.dataset.callView = String(!!callView);
   document.body.dataset.callDetails = String(active || !!callView?.transcript);
   const humanDisconnected = callView?.state === "human" && !callView.human?.ready;
+  $("human-audio-retry").hidden = !humanDisconnected;
   const handoffFailed = callView?.state === "handoff-failed";
   const endUnconfirmed = endObservationUnconfirmed(callView);
   const preparationUnconfirmed = callView?.state === "mock-ai" && callView.handoff?.startsWith("準備未確認");
@@ -697,7 +703,8 @@ function renderJourney(s = lastStatus) {
     (incoming && !targetStoppable);
   document.body.dataset.standardEnd = String(incoming && targetStoppable && connected && !pending &&
     ["greeting", "mock-ai", "human", "handoff-failed"].includes(s?.state));
-  document.body.dataset.preparation = String(setupPhase === "prepared");
+  document.body.dataset.preparation = String((!active && (setupPhase !== "idle" || setupBusy)) ||
+    (browserCallerSelected && s?.state === "starting" && !s?.external_caller?.ready));
   document.body.dataset.canHandoff = String(s?.state === "mock-ai");
   document.body.dataset.endInProgress = String(s?.state === "ending");
   document.body.dataset.showHumanAudio = String(s?.state === "mock-ai" || (s?.state === "human" && !s?.human?.ready));
@@ -1051,6 +1058,7 @@ function showWorkspace(view) {
 for (const name of ["reception", "history", "settings"])
   $("nav-" + name).onclick = () => showWorkspace(name);
 $("activity-return").onclick = () => { showWorkspace("reception"); $("journey").scrollIntoView(); };
+$("human-audio-retry").onclick = () => { $("human-audio").open = true; };
 $("settings-pc-start").onclick = () => {
   if ($("settings-pc-start").disabled) return;
   showWorkspace("reception");
