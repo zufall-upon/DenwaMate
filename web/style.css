@@ -91,6 +91,7 @@ body[data-view="reception"] #clear-transcript,
 body[data-view="reception"] #stop,
 body[data-view="reception"] #stop-reason { display:none; }
 body[data-view="reception"][data-result-open="true"] .workspace-content > .columns { display:none; }
+body[data-view="reception"][data-rearmed="true"] .workspace-content > .columns { display:none; }
 body[data-confirming="true"] #beginner-intro,
 body[data-confirming="true"] .next-state,
 body[data-confirming="true"] #beginner-key,

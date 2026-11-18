@@ -686,6 +686,7 @@ function renderJourney(s = lastStatus) {
     callView?.binding?.connection_generation === setupRearmedBinding.connection_generation &&
     callView.history_save === "saved" && callView.transcript_save === "saved" &&
     endedObservedForJourney(callView) && !endUnconfirmed;
+  document.body.dataset.rearmed = String(rearmed);
   // A safely rearmed incoming result remains available, but is not a gate to
   // the next explicit start. Unsaved/unrecovered results stay in "finished".
   const reviewBeforeStart = terminal && (incoming || setupPhase === "finished") && !rearmed;

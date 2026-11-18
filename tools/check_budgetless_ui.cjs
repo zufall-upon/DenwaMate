@@ -474,6 +474,7 @@ console.log("PASS: key failure isolation, disconnected microphone, ending and in
   assert.match(css, /data-journey-tone="warning"[\s\S]*?background:#fff5df/);
   assert.match(css, /data-journey-tone="error"[\s\S]*?background:#fff0ed/);
   assert.match(css, /data-journey-tone="success"[\s\S]*?background:#e9f4ee/);
+  assert.match(css, /body\[data-view="reception"\]\[data-rearmed="true"\] \.workspace-content > \.columns \{ display:none; \}/);
 }
 console.log("PASS: fictional startup failure, uncertainty and unrelated operation errors remain distinct.");
 
@@ -1226,12 +1227,14 @@ let normalCapture;
     summary:{channel_observation:{ended:true},end_reason:"reception-complete",
       identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
   assert.equal(el("beginner-start").hidden, true, "rearm must not release a conflicting unsaved result");
+  assert.equal(fixture.document.body.dataset.rearmed, "false");
   el("beginner-results").click();
   assert.equal(el("beginner-result-collapse").hidden, true);
   controlPage.receive({...callStatus,state:"fault",target_attached:false,history_save:"saved",transcript_save:"saved",
     summary:{channel_observation:{ended:false},end_reason:"end-unconfirmed",
       identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
   assert.equal(el("beginner-start").hidden, true, "rearm must not release an unconfirmed end");
+  assert.equal(fixture.document.body.dataset.rearmed, "false");
   assert.equal(el("beginner-result-collapse").hidden, true);
   assert.equal(fixture.document.body.dataset.journeyTone, "warning");
   assert.equal(el("beginner-result").dataset.tone, "warning");
@@ -1247,6 +1250,7 @@ let normalCapture;
   assert.equal(el("beginner-result-collapse").hidden, false);
   el("beginner-result-collapse").click();
   assert.equal(el("beginner-result").hidden, true);
+  assert.equal(fixture.document.body.dataset.rearmed, "true");
   assert.equal(el("beginner-results").hidden, false);
   assert.equal(el("beginner-start").disabled, false);
   assert.match(el("journey-next").textContent, /受付結果を見る/);
