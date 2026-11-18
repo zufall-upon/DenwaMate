@@ -632,6 +632,12 @@ function renderJourney(s = lastStatus) {
   // Setup falls back to the retained mock console until an incoming console
   // exists. Hide an earlier inactive result, not a mock still needing control.
   const callView = !incoming && !active && (setupPhase !== "idle" || setupBusy) ? null : s;
+  // The runner retains an incoming fault even when startup failed before a
+  // call could produce a summary. Do not confuse that with an admitted call's
+  // end observation or replace an unrelated setup-operation error.
+  const startupOutcome = setupPhase === "finished" && !setupFailure &&
+    (!callView || (incoming && callView.state === "fault" && !callView.summary)) ?
+    beginnerStartupOutcome(setupResult) : null;
   document.body.dataset.callView = String(!!callView);
   document.body.dataset.callDetails = String(active || !!callView?.transcript);
   const humanDisconnected = callView?.state === "human" && !callView.human?.ready;
@@ -789,6 +795,8 @@ function renderJourney(s = lastStatus) {
   } else if (callView?.state === "human") {
     state = incoming ? "自分で対応中です" : "別のお試しで人側へ交代済みです";
     next = incoming ? "AIへは自動復帰しません。会話を終えるまで自分で対応できます。" : "別のお試しの通話状態を確認してください。";
+  } else if (startupOutcome) {
+    ({state, next, tone} = startupOutcome);
   } else if ((callView?.state === "fault" && !rearmed) || setupFailure) {
     state = endUnconfirmed ? "会話が終わったか確認できません" : "会話または操作を完了できませんでした";
     tone = endUnconfirmed ? "warning" : "error";
@@ -796,10 +804,9 @@ function renderJourney(s = lastStatus) {
       endUnconfirmed ? "画面の記録は再確認できますが、切り離し後の通話先の終了は確認できません。接続先で確認してください。" :
       "接続と終了結果を確認してください。保存できたとは限りません。";
   } else if (setupPhase === "finished" && !callView) {
-    const startup = beginnerStartupOutcome(setupResult);
-    state = startup?.state || "今回の会話の状態は未確認です";
-    next = startup?.next || "今回の通話状態を取得できません。受付できたとは限りません。「受付結果を見る」で保存状態も確認してください。";
-    tone = startup?.tone || "warning";
+    state = "今回の会話の状態は未確認です";
+    next = "今回の通話状態を取得できません。受付できたとは限りません。「受付結果を見る」で保存状態も確認してください。";
+    tone = "warning";
   } else if (terminal && setupPhase !== "prepared") {
     state = endUnconfirmed ? "会話が終わったか確認できません" : "会話の終了を確認しています";
     if (callView?.summary?.channel_observation ? callView.summary.channel_observation.ended : callView?.summary?.sip_bye_confirmed) state = "会話は終了しました";

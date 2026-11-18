@@ -470,6 +470,34 @@ console.log("PASS: key failure isolation, disconnected microphone, ending and in
   setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle"});
   setupPage.receive({type:"setup",action:"status",ok:true,phase:"finished",result:null});
   assert.match(el("journey-state").textContent, /会話の状態は未確認/);
+  // Startup failures retain an IncomingConsole even before a call and its
+  // terminal summary exist. This is the public shape used by the existing
+  // connector-rejection and timeout tests, not the fallback mock console.
+  const startupFault = {...idleStatus,entrypoint:"incoming",incoming_mode:"live",state:"fault",
+    binding:{call_record_id:"startup-fault-fixture",connection_generation:1,owner:"ai"},
+    target_attached:false,history_save:"not-attempted",transcript_save:"not-attempted"};
+  callPage.receive(startupFault);
+  outcome("connection_refused","connect_attempt","incoming-fault");
+  assert.equal(el("journey-state").textContent, "AIへの接続を完了できませんでした");
+  assert.equal(f.document.body.dataset.journeyTone, "error");
+  outcome("timeout","connect_attempt","incoming-timeout");
+  assert.equal(el("journey-state").textContent, "AIとの接続状態は未確認です");
+  assert.equal(f.document.body.dataset.journeyTone, "warning");
+  assert.equal(el("beginner-reset").disabled, true);
+  assert.equal(el("beginner-result-collapse").hidden, true);
+  assert.equal(el("beginner-start").hidden, true);
+  outcome("timeout","session_start_sent","incoming-fault");
+  assert.equal(el("journey-state").textContent, "AIの準備が完了したか確認できません");
+  // Diagnostic display must not override an admitted call's end observation,
+  // nor remove the target-bound stop route while a target remains attached.
+  callPage.receive({...startupFault,target_attached:true});
+  assert.equal(el("stop").disabled, false);
+  assert.equal(f.document.body.dataset.showEmergency, "true");
+  callPage.receive({...startupFault,summary:{channel_observation:{ended:false},
+    end_reason:"end-unconfirmed",fields:idleStatus.fields}});
+  assert.equal(el("journey-state").textContent, "会話が終わったか確認できません");
+  assert.equal(el("end-recheck").hidden, false);
+  assert.equal(el("beginner-reset").disabled, true);
   assert.equal(setupPage.sent.length, 0);
   assert.match(css, /data-journey-tone="warning"[\s\S]*?background:#fff5df/);
   assert.match(css, /data-journey-tone="error"[\s\S]*?background:#fff0ed/);
