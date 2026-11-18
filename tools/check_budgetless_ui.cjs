@@ -92,11 +92,12 @@ assert.doesNotMatch(html, /2026年11月16日23時59分59秒（日本時間）/);
 assert.match(html, /実電話の接続・着信受付はまだ準備中/);
 assert.match(html, /保存された結果は履歴で見られます/);
 assert.match(html, /開始前に利用条件と費用を確認/);
-assert.match(html, /マイク音声はOpenAIのLiveへ.*会話はResponsesへ送信/);
+assert.match(html, /マイク音声はOpenAIのLiveへ.*受付処理に必要な会話文字はResponsesへ送信/);
 assert.match(html, /有人交代後の会話は記録されません/);
-assert(html.indexOf('id="call-panel"') < html.indexOf('id="private-proxy"') &&
-  html.indexOf('id="private-proxy"') < html.indexOf('id="conversation-and-intake"'.replace('id=', 'class=')),
-  "private controls must remain beside call controls, not in settings");
+assert(html.indexOf('id="call-panel"') < html.indexOf('class="conversation-and-intake"') &&
+  html.indexOf('class="conversation-and-intake"') < html.indexOf('id="private-proxy"') &&
+  html.indexOf('id="private-proxy"') < html.indexOf('id="conversation"'),
+  "private controls must remain beside conversation, inside the call panel, not in settings");
 const privatePanel = html.match(/<section id="private-proxy"[\s\S]*?<\/section>/)[0];
 assert.match(privatePanel, /外部に送信.*追加料金/);
 assert.match(privatePanel, /私的事情を話さないことは未検証/);
@@ -131,14 +132,14 @@ $("api-key").dispatch("input"); $("api-save-key").click();
 assert.equal(setup.sent.at(-1).action, "save-key");
 assert.equal($("api-key").value, "");
 setup.receive({type:"setup",action:"save-key",ok:false,phase:"idle",key_state:"not_saved"});
-assert.match($("customer-key-feedback").textContent, /保存処理に失敗.*保存状態を確認/);
+assert.match($("customer-key-feedback").textContent, /保存できません.*再入力して保存を再試行.*入力したキーで開始.*保存状態/);
 setup.receive({type:"setup",action:"save-key",ok:true,phase:"idle",key_state:"saved"});
 assert.match($("customer-key-feedback").textContent, /保存を受け付けました/);
 assert.equal($("customer-key-edit").open, false, "saved keys do not show an input by default");
 $("api-delete-key").click();
 assert.equal(setup.sent.at(-1).action, "delete-key");
 setup.receive({type:"setup",action:"delete-key",ok:false,phase:"idle",key_state:"saved"});
-assert.match($("customer-key-feedback").textContent, /削除処理に失敗.*保存状態を確認/);
+assert.match($("customer-key-feedback").textContent, /削除できません.*保存状態.*削除を再試行/);
 setup.receive({type:"setup",action:"delete-key",ok:true,phase:"idle",key_state:"not_saved"});
 assert.match($("beginner-call-conditions").textContent, /会話300秒・usage420秒/);
 assert.doesNotMatch($("beginner-call-conditions").textContent, /上限を設けません/);
@@ -388,7 +389,7 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
     budget:{mode:"browser-user-operation",allowed:true,reason:"user_confirmation"}});
   callPage.onopen(); callPage.receive(idleStatus);
   setupPage.receive({type:"setup",action:"save-key",ok:false,phase:"idle",key_state:"not_saved"});
-  assert.match(el("customer-key-feedback").textContent, /保存処理に失敗.*保存状態を確認/);
+  assert.match(el("customer-key-feedback").textContent, /保存できません.*再入力して保存を再試行.*入力したキーで開始/);
   assert.doesNotMatch(el("journey-state").textContent, /会話または操作を完了できません/);
   setupPage.receive({type:"setup",action:"audio-prepare",ok:false,phase:"idle",key_state:"not_saved"});
   assert.match(el("journey-state").textContent, /会話または操作を完了できません/);
@@ -418,9 +419,12 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
   endingStop.onopen();
   assert.deepEqual(endingStop.sent[0], {action:"stop",...live.binding});
   endingStop.receive({type:"result",ok:true});
+  assert.match(el("action-message").textContent, /安全停止を要求.*実際の終了は別に確認/);
+  assert.doesNotMatch(el("action-message").textContent, /試験停止/);
   callPage.receive({...live,state:"ending",target_attached:false});
   assert.equal(f.document.body.dataset.showEmergency, "false");
   assert.equal(el("stop").disabled, true);
+  assert.match(el("journey-next").textContent, /終了の操作や確認はできません.*表示中の内容を保全.*接続先/);
   el("stop").click();
   assert.equal(Socket.instances.length, endingSocketCount + 1);
   const sent = callPage.sent.length;
@@ -577,6 +581,7 @@ const recoveryCheck = (async () => {
   response = terminal;
   await el("end-recheck").onclick();
   assert.match(el("end-recheck-feedback").textContent, /未確認のまま.*終話を証明できません/);
+  assert.equal(el("journey-next").textContent, "終了は未確認です。");
   assert.match(el("beginner-save").textContent, /保存は開始されていません/);
   assert.match(el("beginner-transcript-brief").textContent, /保存未完了/);
   assert.equal(setupPage.sent.length, setupBefore);
@@ -976,6 +981,10 @@ assert.equal($("private-proxy").hidden, true, "unselected private controls must 
 assert.equal($("private-proxy-input").disabled, true);
 assert.match($("journey-next").textContent, /相手役が用件を話せます/);
 assert.doesNotMatch($("journey-next").textContent, /AIに指示できます/);
+vm.runInNewContext("browserCallerSelected=false; render(lastStatus)", context);
+assert.doesNotMatch($("journey-next").textContent, /相手役/);
+assert.match($("journey-next").textContent, /AIが応対中|会話の状態/);
+vm.runInNewContext("browserCallerSelected=true; render(lastStatus)", context);
 
 // Only the call-bound control channel gets the fixture text. Stage, cancel and
 // replacement use the current Rust-projected revision, not a stale selection.
@@ -1009,7 +1018,7 @@ control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:
   recovery_capable:true,reflected_audio_after_dispatch:true,uncertain:true}});
 assert.match($("private-proxy-status").textContent, /一部を送出.*聴取・了承は未確認.*送出状況は不明.*取り消せません/);
 control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"uncertain",uncertain:true,recovery_capable:false}});
-assert.match($("private-proxy-status").textContent, /取消は未確認.*自動再開できません/);
+assert.match($("private-proxy-status").textContent, /取消結果は未確認.*AIから相手への音声は保留中.*通常の音声は自動再開できません/);
 control.receive(callStatus);
 $("private-proxy-input").value = "fixture A"; $("private-proxy-input").oninput();
 $("private-proxy-stage").click();
@@ -1314,7 +1323,7 @@ let normalCapture;
   const deadTarget = {...callStatus,state:"handoff-failed",handoff:"受付凍結未確認・AI停止を維持",
     asterisk:false,rust:false,target_attached:true};
   controlPage.receive(deadTarget);
-  assert.match(el("journey-next").textContent, /自動復帰しません.*会話を終える.*安全停止を要求.*終了を要求できます/);
+  assert.match(el("journey-next").textContent, /自動復帰しません.*会話を終える.*終了を要求.*通常の終話ができない時.*安全停止を要求.*終了は別に確認/);
   assert.doesNotMatch(el("journey-next").textContent, /試験停止/);
   assert.equal(el("activity-detail").textContent, el("journey-next").textContent);
   assert.equal(el("stop").disabled, false);
@@ -1329,7 +1338,11 @@ let normalCapture;
   controlPage.receive({...deadTarget,state:"fault"});
   assert.equal(el("stop").disabled, false, "an attached target remains stoppable even in a fault state");
   assert.equal(fixture.document.body.dataset.showEmergency, "true");
-  assert.equal(el("beginner-stop").hidden, true, "a fault must not expose an inapplicable setup cancellation");
+  assert.equal(el("beginner-stop").hidden, false);
+  assert.equal(el("beginner-stop").textContent, "会話を終える");
+  el("beginner-stop").click();
+  assert.deepEqual(controlPage.sent.at(-1), {action:"hangup",...deadTarget.binding});
+  controlPage.receive({type:"result",action:"hangup",ok:true});
   controlPage.receive({...deadTarget,target_attached:false});
   assert.match(el("journey-next").textContent, /操作対象を確認できない.*接続先で状態を確認/);
   assert.doesNotMatch(el("journey-next").textContent, /安全停止を要求/);
@@ -1511,9 +1524,10 @@ const customerResultCheck = (async () => {
   assert.equal(el("beginner-reset").disabled, true, "copying receipt fields is not transcript preservation");
   rejectCopy = true; await el("result-copy").onclick();
   assert.equal(copies.length, 1);
-  assert.match(el("result-copy-feedback").textContent, /コピーできませんでした.*会話文字.*別に控え/);
+  assert.match(el("result-copy-feedback").textContent, /コピーできませんでした.*受付内容.*再コピー.*会話文字.*閲覧できません/);
+  assert.equal(el("result-copy").textContent, "受付内容を再コピー");
   page.navigator.clipboard = undefined; await el("result-copy").onclick();
-  assert.match(el("result-copy-feedback").textContent, /利用できません.*会話文字.*別に控え/);
+  assert.match(el("result-copy-feedback").textContent, /利用できません.*受付内容を控え.*未保存の会話文字.*閲覧できません/);
   assert.equal(el("beginner-reset").disabled, true);
   el("result-unsaved-ack").checked = true; el("result-unsaved-ack").dispatch("input");
   assert.equal(el("beginner-reset").disabled, false);
@@ -1651,12 +1665,13 @@ const historyCoverageCheck = (async () => {
   assert.equal(columns[2].children[1].textContent, "架空");
   assert.match(columns[2].children[2].textContent, /AI候補・未確認/);
   assert.doesNotMatch(columns[2].children[2].textContent, /一致は未確認/);
-  const candidateProvenance = candidateEntry.children.at(-1).children[2].children[1].textContent;
+  const candidateProvenance = candidateEntry.children.at(-1).children[1].textContent;
   assert.match(candidateProvenance, /会話文字との一致は未確認/);
   assert.match(candidateProvenance, /折り返し先: 辞退/);
   assert.doesNotMatch(candidateProvenance, /refused/);
-  const evidence = candidateEntry.children.at(-1).children[1];
-  assert.equal(evidence.textContent, "保存された確認根拠はありません。");
+  assert.match(columns[1].children[2].textContent, /確認根拠の保存なし/);
+  assert.equal(candidateEntry.children.filter(el => el.tagName === "DETAILS").length, 1,
+    "missing evidence must not create an empty disclosure; confirmation state remains available");
   record.confirmations = {name:{output_state:"llm-semantic",question_spans:[],answer:"架空の返答"}};
   vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
   assert.doesNotMatch(list.children[0].children[0].children.at(-1).children[1].textContent, /確認対象|undefined/);
@@ -2315,10 +2330,10 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     assert.match(await text("#history-list"), /架空/);
     assert.match(await text("#history-list"), /相手が確認済み.*AI候補・未確認/s);
     assert.doesNotMatch(await text("#history-list"), /会話文字との一致は未確認/);
-    assert.match(await text("#history-list li > details > details > summary"), /確認の根拠/);
+    assert.match(await text("#history-list li > details > details > summary"), /受付項目の確認状態の詳細/);
+    assert.equal(await evaluate("document.querySelectorAll('#history-list li > details > details').length"), 1);
+    assert.match(await text("#history-list"), /確認根拠の保存なし/);
     await click("#history-list li > details > details > summary");
-    assert.match(await text("#history-list li > details > details > details > summary"), /受付項目の確認状態の詳細/);
-    await click("#history-list li > details > details > details > summary");
     assert.match(await text("#history-list"), /AI候補・相手未確認.*会話文字との一致は未確認/s);
     await click(".history-transcript-button");
     await waitFor("document.querySelector('.history-transcript')?.innerText.includes('架空の搬入相談')", "synthetic transcript unavailable");
