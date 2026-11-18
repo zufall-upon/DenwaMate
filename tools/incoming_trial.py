@@ -276,8 +276,20 @@ class IncomingConsole(app.Console):
 
     def browser_binding_current(self, binding):
         with self.lock:
-            return (binding.get("call_record_id") == self.call_record_id and
+            return (isinstance(binding.get("call_record_id"), str) and
+                    binding.get("call_record_id") == self.call_record_id and
+                    type(binding.get("connection_generation")) is int and
                     binding.get("connection_generation") == self.generation and not self.closed)
+
+    def browser_target_attached(self):
+        # Call only while holding self.lock: process liveness does not prove
+        # whether the single admitted target is still attached to this console.
+        call, endpoint = self.call, self.endpoint
+        return bool(not self.closed and call is not None and endpoint is not None and
+                    call.get("endpoint") is endpoint and
+                    call.get("call_record_id") == self.call_record_id and
+                    endpoint.get("connection_generation") == self.generation and
+                    endpoint.get("owner") in {"ai", "human"})
 
     def browser_owner(self):
         return self.endpoint["owner"] if self.endpoint is not None else "pending"
@@ -287,11 +299,13 @@ class IncomingConsole(app.Console):
             raise ValueError("stale incoming audio binding")
 
     def validate_browser_action(self, command):
-        if (not self.browser_binding_current(command) or command.get("owner") != self.browser_owner() or
-                command.get("action") not in {"handoff", "hangup", "stop", "proxy-stage", "proxy-send", "proxy-hold", "proxy-cancel"}):
-            raise ValueError("stale or unsupported incoming control binding")
-        if command.get("action") in {"handoff", "proxy-stage", "proxy-send", "proxy-hold", "proxy-cancel"} and self.browser_owner() != "ai":
-            raise ValueError("incoming AI is not the current owner")
+        with self.lock:
+            if (not self.browser_binding_current(command) or not self.browser_target_attached() or
+                    command.get("owner") != self.browser_owner() or
+                    command.get("action") not in {"handoff", "hangup", "stop", "proxy-stage", "proxy-send", "proxy-hold", "proxy-cancel"}):
+                raise ValueError("stale or unsupported incoming control binding")
+            if command.get("action") in {"handoff", "proxy-stage", "proxy-send", "proxy-hold", "proxy-cancel"} and self.browser_owner() != "ai":
+                raise ValueError("incoming AI is not the current owner")
 
     def proxy_status(self, call, peer):
         available = bool(call and peer and peer.ai.delegation_mode == "responses" and
@@ -471,6 +485,7 @@ class IncomingConsole(app.Console):
             call = self.call
             status["binding"] = {"call_record_id": self.call_record_id,
                                  "connection_generation": self.generation, "owner": self.browser_owner()}
+            status["target_attached"] = self.browser_target_attached()
             retained_peer = (self.resources or {}).get("ai")
             status["private_proxy"] = self.proxy_status(call, retained_peer)
             status["reception_mode"] = (retained_peer.ai.delegation_mode if retained_peer else
@@ -1838,7 +1853,8 @@ permit=127.0.0.1/255.255.255.255
                     elif event.get("UserEvent") == "DenwaMateIncoming":
                         candidate = self.identify(event)
                         if candidate is not None:
-                            self.endpoint = candidate
+                            with self.lock:
+                                self.endpoint = candidate
                             break
                         self.rejected_events += 1
                 self.cancel.wait(0.01)
@@ -1894,19 +1910,20 @@ permit=127.0.0.1/255.255.255.255
                 lab.check(ai.reflection is not None and not ai.reflection.stopped.is_set(), 'reflected Live route unavailable')
                 lab.check(lab.send_control(control_port, 'RPROXYREFLECT ' + self.reception_identity) == 'proxy:reflected',
                           'reflected Live route binding failed')
-            self.call = {**self.resources, "caller": None, "incoming": True, "endpoint": endpoint,
-                         "call_record_id": self.call_record_id, "mock_transport": self.transport_mode(),
-                         "scenario": scenario, "since": time.monotonic(), "observation": {},
-                          "call_id": endpoint.get("sip_call_id")}
-            self.conversation_started_at = self.call["since"]
-            if self.conversation_seconds is not None:
-                # The incoming runner controls the exact media deadline. This
-                # independent watchdog must not preempt that deadline.
-                self.call["time_limit"] = self.conversation_seconds + 5
-            elif self.unlimited_conversation:
-                self.call["time_limit"] = None
-            self.transcript_admitted = True
-            self.state = "greeting"
+            with self.lock:
+                self.call = {**self.resources, "caller": None, "incoming": True, "endpoint": endpoint,
+                             "call_record_id": self.call_record_id, "mock_transport": self.transport_mode(),
+                             "scenario": scenario, "since": time.monotonic(), "observation": {},
+                             "call_id": endpoint.get("sip_call_id")}
+                self.conversation_started_at = self.call["since"]
+                if self.conversation_seconds is not None:
+                    # The incoming runner controls the exact media deadline. This
+                    # independent watchdog must not preempt that deadline.
+                    self.call["time_limit"] = self.conversation_seconds + 5
+                elif self.unlimited_conversation:
+                    self.call["time_limit"] = None
+                self.transcript_admitted = True
+                self.state = "greeting"
             self.event("着信受入", f"実Asterisk {endpoint['technology']} channelと音声UUIDを照合。HFP/携帯網は未確認。")
             threading.Thread(target=self.monitor, args=(self.call,), daemon=True).start()
             if self.live_greeting:

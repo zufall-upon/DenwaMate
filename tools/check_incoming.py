@@ -249,6 +249,70 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.addCleanup(replacement.stop)
 
 
+    def test_bound_stop_target_when_children_exit(self):
+        # Exercise the actual incoming status/action implementations with fake
+        # processes and peers; no PBX, call, API, or application history runs.
+        from reception_history import ReceptionHistory
+        human = SimpleNamespace(status=lambda: {"ready": False, "mode": "synthetic",
+                                                 "to_browser": 0, "from_browser": 0, "played_frames": 0},
+                                close=lambda: None)
+        compiler = SimpleNamespace(wait=lambda timeout: 0)
+        with patch.object(app.subprocess, "Popen", return_value=compiler):
+            console = trial.IncomingConsole(self.history_directory.parent,
+                human_factory=lambda: human, history_store=ReceptionHistory(self.history_directory))
+        pbx, bridge = Mock(), Mock()
+        pbx.poll.return_value = bridge.poll.return_value = None
+        peer = SimpleNamespace(packets=0, input_dropped=0, input_cleared=0, input_highwater=0,
+                               input_max_wait_ms=0, pre_address_dropped_bytes=0, error=None,
+                               output_dropped=lambda: 0, active=True, ai=SimpleNamespace(state="active"))
+        endpoint = {"owner": "ai", "connection_generation": console.generation}
+        console.endpoint = endpoint
+        console.call = {"endpoint": endpoint, "call_record_id": console.call_record_id,
+                        "asterisk": pbx, "bridge": bridge, "ai": peer,
+                        "mock_transport": "websocket", "scenario": "tone", "control_port": 0}
+        console.state = "mock-ai"
+        with patch.object(console, "read_reception", side_effect=OSError("fixture relay")):
+            alive = console.status()
+            self.assertEqual((alive["asterisk"], alive["rust"], alive["target_attached"]), (True, True, True))
+            binding = alive["binding"]
+            pbx.poll.return_value = bridge.poll.return_value = 1
+            dead = console.status()
+            self.assertEqual((dead["asterisk"], dead["rust"], dead["target_attached"]), (False, False, True))
+            self.assertEqual(dead["binding"], binding)
+            with patch.object(console, "request_finish") as finish:
+                for stale in ({**binding, "call_record_id": "wrong"},
+                              {**binding, "connection_generation": binding["connection_generation"] + 1},
+                              {**binding, "owner": "human"}):
+                    with self.assertRaises(ValueError):
+                        console.action({"action": "stop", **stale}, browser=True)
+                    self.assertFalse(console.cancel.is_set())
+                console.action({"action": "stop", **binding}, browser=True)
+                self.assertTrue(console.cancel.is_set())
+                finish.assert_called_once_with("test-stop", "console-stop")
+            console.cancel.clear()
+            # A stop remains reachable while another action is pending.
+            console.action_lock.acquire()
+            try:
+                with patch.object(console, "request_finish") as pending_finish:
+                    console.action({"action": "stop", **binding}, browser=True)
+                    self.assertTrue(console.cancel.is_set())
+                    pending_finish.assert_not_called()
+            finally:
+                console.action_lock.release()
+            console.cancel.clear()
+            # Even live processes do not resurrect a detached call.
+            pbx.poll.return_value = bridge.poll.return_value = None
+            with console.lock:
+                console.call = None
+            detached = console.status()
+            self.assertEqual((detached["asterisk"], detached["rust"], detached["target_attached"]), (False, False, False))
+            with self.assertRaises(ValueError):
+                console.action({"action": "stop", **binding}, browser=True)
+            self.assertFalse(console.cancel.is_set())
+            with console.lock:
+                console.endpoint = None
+            self.assertFalse(console.status()["target_attached"])
+
     def test_history_fixture_isolation_fail_closed(self):
         from contextlib import nullcontext
         from urllib.error import HTTPError
@@ -4512,9 +4576,12 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.click("#beginner-results")
                     self.assertIn("保存に失敗", driver.text("#beginner-save"))
                     self.assertIn("今回の保存は失敗", driver.text("#beginner-history"))
-                    self.assertFalse(driver.js("return document.querySelector('#beginner-reset').disabled"))
+                    self.assertTrue(driver.js("return document.querySelector('#beginner-reset').disabled"))
+                    self.assertTrue(driver.js("return document.querySelector('#api-reset').disabled"))
                     legacy = driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1') || '[]')")
                     self.assertNotIn(third.call_record_id, [item["id"] for item in legacy])
+                    driver.click("#result-unsaved-ack")
+                    self.assertFalse(driver.js("return document.querySelector('#beginner-reset').disabled"))
                     driver.click("#beginner-reset")
                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 8, "failed result reset unavailable")
 

@@ -1499,7 +1499,9 @@ class Console:
             if browser:
                 with self.lock:
                     self.validate_browser_action(command)
-            self.cancel.set()
+                    self.cancel.set()
+            else:
+                self.cancel.set()
             if not self.action_lock.acquire(blocking=False):
                 self.event("停止要求", "処理中の操作を中断後、試験端点を解放します。")
                 return
@@ -1539,7 +1541,8 @@ class Console:
             self.action_lock.release()
 
     def close(self):
-        self.closed = True
+        with self.lock:
+            self.closed = True
         with self.action_lock:
             self.request_finish("test-stop", 'console-close')
         self.human.close()
