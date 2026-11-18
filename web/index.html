@@ -26,12 +26,12 @@
       <div id="beginner-expiry" class="notice">音声や受付処理は有料です。料金はアプリ外で管理してください。アプリは金額上限を保証しません。</div>
       <p class="small">実電話の接続・着信受付はまだ準備中です。</p>
       </div>
-      <div class="next-state" role="status" aria-live="polite"><strong id="journey-state">画面に接続しています</strong><p id="journey-next">接続が終わるまでお待ちください。</p></div>
+      <div class="next-state" role="status" aria-live="polite"><strong id="journey-state">画面に接続しています</strong><p id="journey-next">接続が終わるまでお待ちください。</p><div id="preparation-stop-slot"></div></div>
       <p id="beginner-key" class="small">キーの保存状態を確認中です。</p>
       <button id="beginner-key-settings" type="button" hidden>キーの設定を開く</button>
       <div class="buttons beginner-actions">
         <button id="beginner-start" class="primary" aria-describedby="beginner-start-explanation" disabled>このPCで会話する</button>
-        <button id="beginner-mic" hidden>相手役のマイクを接続する</button>
+        <button id="beginner-mic" hidden>このPCのマイクを準備する</button>
         <button id="beginner-results" type="button" aria-controls="beginner-result" aria-expanded="false" hidden>受付結果を見る</button>
         <button id="end-recheck" type="button" hidden>終了記録を再確認</button>
         <button id="journey-history" type="button">受付履歴を開く</button>
@@ -116,14 +116,15 @@
     <details class="panel setup-panel" id="api-panel"><summary><strong>AIを設定する</strong> <span class="small">利用キーと音声</span></summary>
       <p>利用キーをこのPCに保存・変更できます。保存だけでは通信は始まりません。</p>
       <p id="customer-model-voice" class="small">音声会話：gpt-live-1 / harema、受付処理：gpt-6-luna（出力上限1024）。</p>
-      <p class="small">このLinux PoCではキーをアプリ私有ファイルに平文保存します。暗号化ではなく、同一ユーザーの他プロセス等からは守れません。キーは再表示せず、保存要求後に入力欄から消します。完全な消去は保証できません。</p>
+      <p id="api-key-state" class="small" role="status">保存状態を確認中</p>
         <details id="customer-key-edit" open><summary>キーを入力・変更する</summary>
           <label>AI利用キー（APIキー） <input id="api-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label>
           <div class="buttons"><button id="api-save-key" disabled>入力したキーを保存</button></div>
         </details>
         <button id="api-delete-key" disabled>保存キーを削除</button>
-        <p id="api-key-state" class="small" role="status">保存状態を確認中</p>
         <p id="customer-key-feedback" class="small" role="status" aria-live="polite"></p>
+      <p class="small">このLinux PoCではキーをこのPCに平文保存し、再表示しません。</p>
+      <details><summary>キーの保存と保護について</summary><p class="small">アプリ私有ファイルに保存しますが、暗号化ではなく同一ユーザーの他プロセス等からは守れません。保存要求後に入力欄から消します。完全な消去は保証できません。</p></details>
       <label for="api-mode">詳しい試験設定を表示</label><select id="api-mode"><option value="mock">表示しない（模擬）</option><option value="live">実API試験の条件を表示</option></select>
       <div id="api-fields" hidden>
         <label class="setup-check"><input id="api-use-saved" type="checkbox" disabled> 保存済みキーを今回使用（入力欄は空のまま）</label>
@@ -194,7 +195,7 @@
         <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
         <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
         <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
-        <p class="small">保留・取消は未送出の待機音声を止めます。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
+        <p class="small">「送らず保留」は入力した指示を保留します。「発話を保留」と「指示を取消」は未送出の待機音声を止めます。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
       </section>
         <div class="handoff-feedback" role="status" aria-live="polite"><strong id="handoff-status">未要求</strong><small id="handoff-detail">操作の受理と媒体観測を分離</small></div>
         <p id="action-message" role="status" aria-live="polite"></p>
@@ -213,7 +214,7 @@
         <label class="scenario-label" for="scenario">お試しの音声（着信前に選択）</label><select id="scenario"><option value="tone">トーン · 媒体の経路診断</option><option value="speech">日本語合成発話 · 一貫シナリオ</option></select><p id="scenario-hint" class="small">発信者530 Hz / 模擬AI660 Hz / 合成人側900 Hz</p>
         <div id="listen-box" class="audio-box" hidden><h3>電話なし試験の返答を再生</h3><p class="small">マイクを使わない再生専用です。途中からの音声のみで、聴取できたことは別途確認が必要です。人への交代とは別です。</p><button id="listen">返答を再生（マイクなし）</button><button id="listen-stop" disabled>再生を停止</button><span id="listen-status" role="status">未再生</span></div>
         <div id="external-box" class="audio-box" hidden><h3>発信者の音声</h3><p id="external-status" class="small"></p><p class="small">ブラウザの発信者用マイクは、有人交代で使う受付側マイクとは別です。ヘッドセットを使い、両役を同じ画面で同時に使わないでください。外部PCMを使う場合は従来の専用音路を使います。</p><button id="caller-microphone" type="button" disabled>発信者マイクを接続</button><button id="caller-stop" type="button" disabled>発信者マイクを解除</button><p id="caller-status" class="small">発信者マイクは未接続です。</p></div>
-        <details class="audio-box" id="human-audio"><summary>自分で話す準備（任意）</summary><p id="audio-note">合成音声ならマイク許可なしで試せます。マイクは任意で、ヘッドホンを使ってください。入力はローカル模擬通話にだけ流れます。</p><div class="buttons"><button id="synthetic">合成音声を準備</button><button id="microphone">マイクを準備（任意）</button><button id="audio-stop" disabled>ブラウザ音声解除</button></div><label class="volume">再生音量 <input id="volume" type="range" min="0" max="0.5" step="0.01" value="0.06"> <span id="volume-value">6%</span></label><p id="volume-note" class="small">聴取は未確認。音量は控えめから。実ヘッドセット品質は未検証です。</p></details>
+        <details class="audio-box" id="human-audio"><summary>自分で対応する音声を準備</summary><p id="audio-note">合成音声ならマイク許可なしで試せます。マイクは任意で、ヘッドホンを使ってください。入力はローカル模擬通話にだけ流れます。</p><div class="buttons"><button id="synthetic">合成音声を準備</button><button id="microphone">マイクを準備</button><button id="audio-stop" disabled>対応側のブラウザ音声を解除</button></div><label class="volume">再生音量 <input id="volume" type="range" min="0" max="0.5" step="0.01" value="0.06"> <span id="volume-value">6%</span></label><details><summary>音声の確認について</summary><p id="volume-note" class="small">聴取は未確認。音量は控えめから。実ヘッドセット品質は未検証です。</p></details></details>
         <details class="media-details"><summary>この通話の技術情報・音声診断</summary>
           <p id="reception-diagnostic" class="small"></p>
           <p id="hangup-note" class="small">終話と試験停止は別の操作です。consoleサーバーは残ります。</p>

@@ -908,7 +908,7 @@ setup.receive({type:"setup",action:"status",ok:true,phase:"idle",
 control.receive({...idleStatus, state:"mock-ai", handoff:"準備未確認・交代は実行していません"});
 assert.match($("journey-state").textContent, /交代準備.*未確認/);
 assert.match($("journey-next").textContent, /交代は実行しておらず.*AIは停止していません/);
-assert.match($("activity-detail").textContent, /再試行または終話/);
+assert.match($("activity-detail").textContent, /人相当へ模擬交代.*再度選ぶか終話/);
 assert.equal($("handoff").disabled, false);
 control.receive({...idleStatus, state:"mock-ai", handoff:"準備失敗・元応対を維持"});
 assert.match($("journey-next").textContent, /元のAI応対を維持/);
@@ -1179,7 +1179,7 @@ for (const setupFirst of [true, false]) {
   assert.equal(el("beginner-mic").hidden, false);
   assert.equal(el("beginner-mic").disabled, false);
   assert.equal(el("caller-microphone").disabled, false);
-  assert.match(el("journey-next").textContent, /相手役のマイクを接続する/);
+  assert.match(el("journey-next").textContent, /このPCのマイクを準備する/);
   el("api-source").value = "external-pcm"; // Editing the later form cannot relabel the captured call.
   setupPage.receive({type:"setup",action:"status",ok:true,phase:"running",browser_audio_selected:true});
   assert.equal(el("beginner-mic").hidden, false);
@@ -1507,7 +1507,7 @@ const customerResultCheck = (async () => {
   assert.match(copies[0], /氏名: 相手が確認済み: 架空の桜/);
   assert.match(copies[0], /用件: 確認待ち: 架空の資料相談/);
   assert.match(copies[0], /折り返し先: 辞退/);
-  assert.match(el("result-copy-feedback").textContent, /コピーしました.*会話文字は含まれず.*サーバー保存とは別/);
+  assert.match(el("result-copy-feedback").textContent, /コピーしました.*会話文字は含まれず.*履歴への保存とは別/);
   assert.equal(el("beginner-reset").disabled, true, "copying receipt fields is not transcript preservation");
   rejectCopy = true; await el("result-copy").onclick();
   assert.equal(copies.length, 1);
@@ -1581,6 +1581,15 @@ const historyCoverageCheck = (async () => {
   assert.equal(historyStatus.dataset.stale, "false");
   assert.equal(fixture.elements.get("history-refresh").textContent, "更新");
   assert.equal(list.children[0].children[0].children.find(el => el.tagName === "LABEL").children[0].disabled, false);
+  historyResponse = {records:[],last_write_status:"saved"};
+  legacyRecords = [];
+  await vm.runInNewContext("refreshReceptionHistory()",page);
+  historyReadFails = true;
+  await vm.runInNewContext("refreshReceptionHistory()",page);
+  assert.match(historyStatus.textContent, /読み込めません.*前回読み込んだ受付履歴は表示されていません/);
+  historyReadFails = false;
+  historyResponse = {records:[record],last_write_status:"saved"};
+  await vm.runInNewContext("refreshReceptionHistory()",page);
   storageFails = true;
   vm.runInNewContext("updateReceptionHistory()",page);
   assert.match(historyStatus.textContent, /受付履歴: 1件.*ブラウザ内の記録は読み取れないか/);
@@ -1597,7 +1606,7 @@ const historyCoverageCheck = (async () => {
   historyResponse = {records:[record],last_write_status:"saved"};
   await vm.runInNewContext("refreshReceptionHistory()",page);
   const entry = list.children[0].children[0];
-  const show = entry.children.find(el => el.textContent === "会話記録を開く");
+  const show = entry.children.find(el => el.textContent === "会話文字を開く");
   const transcript = entry.children.find(el => el.className === "history-transcript-container");
   const openTranscript = async () => { if (!transcript.hidden) await show.listeners.click(); await show.listeners.click(); };
   const guidance = entry.children.find(el => el.className === "history-reception-guidance");
@@ -1640,7 +1649,9 @@ const historyCoverageCheck = (async () => {
   const columns = candidateEntry.children[0].children;
   assert.deepEqual(columns.map(column => column.children[0].textContent), ["日時", "氏名", "用件", "対応状況"]);
   assert.equal(columns[2].children[1].textContent, "架空");
-  assert.match(columns[2].children[2].textContent, /AI候補・相手未確認.*一致は未確認/);
+  assert.match(columns[2].children[2].textContent, /AI候補・未確認/);
+  assert.doesNotMatch(columns[2].children[2].textContent, /一致は未確認/);
+  assert.match(candidateEntry.children.find(el => el.tagName === "DETAILS").children[1].textContent, /会話文字との一致は未確認/);
   const evidence = candidateEntry.children.at(-1).children[1];
   assert.equal(evidence.textContent, "保存された確認根拠はありません。");
   record.confirmations = {name:{output_state:"llm-semantic",question_spans:[],answer:"架空の返答"}};
