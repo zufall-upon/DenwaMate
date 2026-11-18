@@ -92,6 +92,20 @@ body[data-view="reception"] #stop,
 body[data-view="reception"] #stop-reason { display:none; }
 body[data-view="reception"][data-result-open="true"] .workspace-content > .columns { display:none; }
 body[data-view="reception"][data-rearmed="true"] .workspace-content > .columns { display:none; }
+body[data-view="reception"][data-rearmed="true"] #beginner-intro,
+body[data-view="reception"][data-rearmed="true"] #beginner-key,
+body[data-view="reception"][data-rearmed="true"] #beginner-key-settings,
+body[data-view="reception"][data-rearmed="true"] #beginner-start-explanation { display:none; }
+body[data-view="reception"] #beginner-intro,
+body[data-view="reception"] #beginner-key,
+body[data-view="reception"] #beginner-key-settings,
+body[data-view="reception"] #beginner-start-explanation,
+body[data-view="reception"]:not([data-rearmed="true"]) #beginner-start { display:none; }
+body[data-view="reception"][data-precall="true"] .call-actions > div:has(#handoff),
+body[data-view="reception"][data-precall="true"] .call-actions > div:has(#hangup),
+body[data-view="reception"][data-precall="true"] .conversation-and-intake,
+body[data-view="reception"][data-precall="true"] #human-audio { display:none; }
+body[data-view="reception"][data-show-human-audio="false"] #human-audio { display:none; }
 body[data-confirming="true"] #beginner-intro,
 body[data-confirming="true"] .next-state,
 body[data-confirming="true"] #beginner-key,
@@ -119,9 +133,10 @@ body[data-result-open="true"] #recent-reception { display:none; }
 .recent-reception p { margin:5px 0 10px; }
 body[data-view="reception"] .call-actions > div:has(#stop) { display:none; }
 @media(max-width:700px) { .journey { padding:20px; } .call-actions { grid-template-columns:repeat(2,minmax(0,1fr)); } .beginner-result .fields { grid-template-columns:1fr; } }
+@media(max-width:700px) { body[data-view="reception"] .conversation-and-intake .reception-panel { order:-1; } }
 
 /* Customer settings keep key management; internal controls and the CLI remain. */
-body[data-view=settings] .workspace-content > :not(summary):not(#settings-intro):not(#goal-nav):not(#api-panel),
+body[data-view=settings] .workspace-content > :not(summary):not(#settings-intro):not(#settings-pc-check):not(#goal-nav):not(#api-panel),
 body[data-view=settings] #goal-phone,
 body[data-view=settings] #goal-try,
 body[data-view=settings] #goal-reception,
@@ -131,6 +146,8 @@ body[data-view=settings] #api-fields,
 body[data-view=settings] #api-status { display:none; }
 body[data-view=settings] #goal-nav { grid-template-columns:minmax(0,1fr); }
 #customer-key-feedback:empty { display:none; }
+body[data-view="settings"] #settings-intro { margin-bottom:0; border-bottom:0; border-radius:12px 12px 0 0; }
+body[data-view="settings"] #api-panel { border-top:0; border-radius:0 0 12px 12px; }
 
 body[data-view=reception] #synthetic { display:none; }
 
@@ -146,6 +163,7 @@ body[data-view="settings"] #goal-nav,
 body[data-view="history"] #reception-history > summary { display:none; }
 body[data-view="reception"] #activity-banner { justify-content:flex-end; }
 body[data-view="reception"][data-standard-end="true"] #activity-banner { display:none; }
+body[data-view="reception"] #activity-banner:has(#beginner-stop[hidden]) { display:none; }
 #call-end-slot:empty { display:none; }
 body[data-view="history"] #history-intro { margin-bottom:0; border-bottom:0; border-radius:12px 12px 0 0; }
 body[data-view="history"] #reception-history { border-top:0; border-radius:0 0 12px 12px; }

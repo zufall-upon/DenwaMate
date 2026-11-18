@@ -131,13 +131,14 @@ $("api-key").dispatch("input"); $("api-save-key").click();
 assert.equal(setup.sent.at(-1).action, "save-key");
 assert.equal($("api-key").value, "");
 setup.receive({type:"setup",action:"save-key",ok:false,phase:"idle",key_state:"not_saved"});
-assert.match($("customer-key-feedback").textContent, /保存を確認できません/);
+assert.match($("customer-key-feedback").textContent, /保存処理に失敗.*保存状態を確認/);
 setup.receive({type:"setup",action:"save-key",ok:true,phase:"idle",key_state:"saved"});
 assert.match($("customer-key-feedback").textContent, /保存を受け付けました/);
+assert.equal($("customer-key-edit").open, false, "saved keys do not show an input by default");
 $("api-delete-key").click();
 assert.equal(setup.sent.at(-1).action, "delete-key");
 setup.receive({type:"setup",action:"delete-key",ok:false,phase:"idle",key_state:"saved"});
-assert.match($("customer-key-feedback").textContent, /削除を確認できません/);
+assert.match($("customer-key-feedback").textContent, /削除処理に失敗.*保存状態を確認/);
 setup.receive({type:"setup",action:"delete-key",ok:true,phase:"idle",key_state:"not_saved"});
 assert.match($("beginner-call-conditions").textContent, /会話300秒・usage420秒/);
 assert.doesNotMatch($("beginner-call-conditions").textContent, /上限を設けません/);
@@ -387,7 +388,7 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
     budget:{mode:"browser-user-operation",allowed:true,reason:"user_confirmation"}});
   callPage.onopen(); callPage.receive(idleStatus);
   setupPage.receive({type:"setup",action:"save-key",ok:false,phase:"idle",key_state:"not_saved"});
-  assert.match(el("customer-key-feedback").textContent, /保存を確認できません/);
+  assert.match(el("customer-key-feedback").textContent, /保存処理に失敗.*保存状態を確認/);
   assert.doesNotMatch(el("journey-state").textContent, /会話または操作を完了できません/);
   setupPage.receive({type:"setup",action:"audio-prepare",ok:false,phase:"idle",key_state:"not_saved"});
   assert.match(el("journey-state").textContent, /会話または操作を完了できません/);
@@ -428,6 +429,33 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
 }
 console.log("PASS: key failure isolation, disconnected microphone, ending and independent terminal states.");
 
+// PC-call confirmation is reached from settings without preparing a call,
+// sending a request, or acquiring a microphone before explicit consent.
+{
+  const f = createFixtureDocument(), start = Socket.instances.length;
+  const page = {...context,document:f.document,window:{addEventListener() {}}};
+  vm.runInNewContext(script,page,{filename:"app-settings-pc-entry-regression.js",timeout:5000});
+  const sockets = Socket.instances.slice(start), setupPage = sockets.find(s => s.url.endsWith("/setup"));
+  const callPage = sockets.find(s => s.url.endsWith("/control")), el = id => f.elements.get(id);
+  setupPage.receive({type:"ready",token:"settings-fixture",phase:"idle",key_state:"saved",
+    budget:{mode:"browser-user-operation",allowed:true}});
+  callPage.onopen(); callPage.receive(idleStatus);
+  el("nav-settings").click();
+  assert.equal(f.document.body.dataset.view, "settings");
+  assert.equal(el("customer-key-edit").open, false);
+  assert.equal(el("settings-pc-start").disabled, false);
+  const before = setupPage.sent.length, microphones = microphoneRequests;
+  el("settings-pc-start").click();
+  assert.equal(f.document.body.dataset.view, "reception");
+  assert.equal(el("beginner-confirm").hidden, false);
+  assert.equal(el("beginner-terms").checked, false);
+  assert.equal(el("beginner-cost").checked, false);
+  assert.equal(el("beginner-confirm-start").disabled, true);
+  assert.equal(setupPage.sent.length, before);
+  assert.equal(microphoneRequests, microphones);
+  assert.match(css, /body\[data-view="reception"\]:not\(\[data-rearmed="true"\]\) #beginner-start \{ display:none; \}/);
+}
+
 // A finished setup's public diagnostic distinguishes a definite connection
 // failure from an unconfirmed connection. Other UI errors keep their own facts.
 {
@@ -441,7 +469,7 @@ console.log("PASS: key failure isolation, disconnected microphone, ending and in
   callPage.onopen(); callPage.receive(idleStatus);
   vm.runInNewContext('beginnerError="接続を完了できませんでした。もう一度確認してください。";renderJourney()',page);
   assert.equal(el("journey-state").textContent, "接続を完了できませんでした");
-  assert.equal(el("journey-next").textContent, "もう一度確認してください。");
+  assert.match(el("journey-next").textContent, /設定と接続先.*終了を確認できません/);
   assert.equal(f.document.body.dataset.journeyTone, "error");
   vm.runInNewContext('beginnerError="開始条件を確認できません。キーと設定を確認してください。";renderJourney()',page);
   assert.equal(el("journey-state").textContent, "開始条件を確認できません");
@@ -480,6 +508,7 @@ console.log("PASS: key failure isolation, disconnected microphone, ending and in
   outcome("connection_refused","connect_attempt","incoming-fault");
   assert.equal(el("journey-state").textContent, "AIへの接続を完了できませんでした");
   assert.equal(f.document.body.dataset.journeyTone, "error");
+  assert.match(el("journey-next").textContent, /受付結果を見る.*接続先/);
   outcome("timeout","connect_attempt","incoming-timeout");
   assert.equal(el("journey-state").textContent, "AIとの接続状態は未確認です");
   assert.equal(f.document.body.dataset.journeyTone, "warning");
@@ -493,6 +522,7 @@ console.log("PASS: key failure isolation, disconnected microphone, ending and in
   callPage.receive({...startupFault,target_attached:true});
   assert.equal(el("stop").disabled, false);
   assert.equal(f.document.body.dataset.showEmergency, "true");
+  assert.match(el("journey-next").textContent, /安全停止を要求.*終了は別に確認/);
   callPage.receive({...startupFault,summary:{channel_observation:{ended:false},
     end_reason:"end-unconfirmed",fields:idleStatus.fields}});
   assert.equal(el("journey-state").textContent, "会話が終わったか確認できません");
@@ -503,6 +533,7 @@ console.log("PASS: key failure isolation, disconnected microphone, ending and in
   assert.match(css, /data-journey-tone="error"[\s\S]*?background:#fff0ed/);
   assert.match(css, /data-journey-tone="success"[\s\S]*?background:#e9f4ee/);
   assert.match(css, /body\[data-view="reception"\]\[data-rearmed="true"\] \.workspace-content > \.columns \{ display:none; \}/);
+  assert.match(css, /body\[data-view="reception"\]\[data-rearmed="true"\] #beginner-intro,[\s\S]*?#beginner-start-explanation \{ display:none; \}/);
 }
 console.log("PASS: fictional startup failure, uncertainty and unrelated operation errors remain distinct.");
 
@@ -957,6 +988,9 @@ for (const [state, expected] of [
   assert.match($("private-proxy-status").textContent, expected, state);
   assert.doesNotMatch($("private-proxy-status").textContent, /session|PCM|観測/);
 }
+control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"pending"}});
+assert.match($("private-proxy-staged").textContent, /本文はこの画面では確認できません/);
+assert.doesNotMatch($("private-proxy-staged").textContent, /fixture A/);
 control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"reviewing",media_sent:true,
   recovery_capable:true,reflected_audio_after_dispatch:true,uncertain:true}});
 assert.match($("private-proxy-status").textContent, /一部を送出.*聴取・了承は未確認.*送出状況は不明.*取り消せません/);
@@ -973,12 +1007,16 @@ assert.match($("journey-next").textContent, /AIへの指示は指示欄で状態
 assert.doesNotMatch($("journey-next").textContent, /AIに指示できます/);
 control.receive({type:"result",ok:true});
 control.receive({...callStatus,private_proxy:{selected:true,available:true,revision:1,state:"pending",uncertain:false}});
+assert.equal($("private-proxy-staged").hidden, false);
+assert.match($("private-proxy-staged").textContent, /fixture A/);
 $("private-proxy-cancel").click();
 assert.equal(control.sent.at(-1).action, "proxy-cancel");
 assert.equal(control.sent.at(-1).revision, 1);
 assert.equal(Object.hasOwn(control.sent.at(-1), "text"), false);
 control.receive({type:"result",ok:true});
 control.receive({...callStatus,private_proxy:{selected:true,available:true,revision:2,state:"cancelled",uncertain:false}});
+assert.equal($("private-proxy-staged").hidden, true);
+assert.doesNotMatch($("private-proxy-staged").textContent, /fixture A/);
 $("private-proxy-input").value = "fixture B"; $("private-proxy-input").oninput();
 $("private-proxy-send").click();
 assert.equal(control.sent.at(-1).action, "proxy-send");
@@ -989,6 +1027,7 @@ control.receive({...callStatus,state:"human",binding:{...callStatus.binding,owne
   private_proxy:{selected:true,available:false,revision:null,state:"frozen",uncertain:false}});
 assert.equal($("private-proxy-input").disabled, true);
 assert.equal($("private-proxy-input").value, "");
+assert.doesNotMatch($("private-proxy-staged").textContent, /fixture A|fixture B/);
 assert.match($("private-proxy-status").textContent, /停止/);
 assert.match($("journey-state").textContent, /音声が切断/);
 control.receive({...callStatus,state:"human",binding:{...callStatus.binding,owner:"human"},
@@ -1404,9 +1443,9 @@ const customerResultCheck = (async () => {
   assert.equal(el("beginner-reset").disabled, true, "copying receipt fields is not transcript preservation");
   rejectCopy = true; await el("result-copy").onclick();
   assert.equal(copies.length, 1);
-  assert.match(el("result-copy-feedback").textContent, /コピーできませんでした.*手書き/);
+  assert.match(el("result-copy-feedback").textContent, /コピーできませんでした.*会話文字.*別に控え/);
   page.navigator.clipboard = undefined; await el("result-copy").onclick();
-  assert.match(el("result-copy-feedback").textContent, /利用できません.*手書き/);
+  assert.match(el("result-copy-feedback").textContent, /利用できません.*会話文字.*別に控え/);
   assert.equal(el("beginner-reset").disabled, true);
   el("result-unsaved-ack").checked = true; el("result-unsaved-ack").dispatch("input");
   assert.equal(el("beginner-reset").disabled, false);
@@ -1709,7 +1748,14 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       for (let i = 0; i < 100; i++) { if (await evaluate(expression)) return; await delay(50); }
       throw new Error(label);
     };
-    const click = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).click();true`);
+    const click = async selector => {
+      if (selector === "#beginner-start" &&
+          !await evaluate("document.querySelector('#beginner-start').getClientRects().length")) {
+        await evaluate("document.querySelector('#nav-settings').click();true");
+        return evaluate("document.querySelector('#settings-pc-start').click();true");
+      }
+      return evaluate(`document.querySelector(${JSON.stringify(selector)}).click();true`);
+    };
     const checked = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).checked`);
     const text = selector => evaluate(`document.querySelector(${JSON.stringify(selector)}).innerText`);
     const assertHeaderState = async label => {
@@ -1734,11 +1780,10 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await assertHeaderState("connected idle");
     assert.equal(await text("#journey-state"), "会話は未開始です", "expired idle state must not imply disconnection");
     assert.match(await text("#journey-next"), /期限.*開始できません/);
-    assert.match(await text("#beginner-expiry"), /期限.*切れ/);
-    assert.match(await text("#beginner-expiry"), /2026年11月16日23時59分59秒.*日本時間/);
-    assert.equal(await text("#beginner-start"), "このPCで会話する");
-    assert.match(await text("#beginner-start-explanation"), /開始前に利用条件と費用を確認/);
-    assert.match(await text("#beginner-key"), /保存済み/);
+    assert.match(await evaluate("document.querySelector('#beginner-expiry').textContent"), /期限.*切れ/);
+    assert.match(await evaluate("document.querySelector('#beginner-expiry').textContent"), /2026年11月16日23時59分59秒.*日本時間/);
+    assert.equal(await evaluate("document.querySelector('#beginner-start').getClientRects().length"), 0);
+    assert.equal(await evaluate("document.querySelector('#beginner-key').getClientRects().length"), 0);
     assert.equal(await evaluate("document.body.dataset.view"), "reception");
     assert.equal(await evaluate("document.querySelector('#nav-reception').getAttribute('aria-current')"), "page");
     assert.equal(await evaluate("document.querySelector('#api-panel').getClientRects().length"), 0);
@@ -1925,13 +1970,14 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await capture("history-empty-desktop.png");
     assert.equal(await evaluate("document.activeElement.id"), "nav-history");
     await click("#nav-reception");
-    // Missing key is visible in the reception and opens setup without sending
-    // a key, starting a call or acquiring a microphone.
+    // Missing keys are handled in settings without sending a key, starting a
+    // call or acquiring a microphone.
     await evaluate(`fixture.reply("status",true,{key_state:"not_saved"});true`);
-    assert.equal(await evaluate("document.querySelector('#beginner-key-settings').hidden"), false);
-    await click("#beginner-key-settings");
+    assert.equal(await evaluate("document.querySelector('#beginner-key-settings').getClientRects().length"), 0);
+    await click("#nav-settings");
     assert.equal(await evaluate("document.body.dataset.view"), "settings");
     assert.equal(await evaluate("document.querySelector('#api-panel').open"), true);
+    assert.equal(await evaluate("document.querySelector('#customer-key-edit').open"), true);
 
     for (const selector of ["#goal-phone", "#goal-try", "#goal-reception", "#dots-try", "#technical-info", "#api-mode", "#api-fields"]) {
       assert.equal(await evaluate("document.querySelector(" + JSON.stringify(selector) + " ).getClientRects().length"), 0, selector);
@@ -1942,7 +1988,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await capture("settings-narrow.png", 390);
     await evaluate(`fixture.reply("status",true,{key_state:"saved"});true`);
     await click("#nav-reception");
-    assert.match(await text("#beginner-key"), /保存済み/);
+    assert.equal(await evaluate("document.querySelector('#beginner-key').getClientRects().length"), 0);
     assert.equal(await evaluate("document.querySelector('#api-mode').value"), "live");
     assert.equal(await evaluate("document.querySelector('#start').disabled"), false,
       "viewing detailed settings must not make the separate mock exercise unavailable");
@@ -2237,8 +2283,8 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       fixture.reply("reset",true,{budget:{mode:"external-self-confirmation",allowed:false,reason:"price_expired"},
         browser_user_budget:{mode:"browser-user-operation",allowed:true,reason:"user_confirmation",monetary_cap_guaranteed:false}});
       fixture.status=makeStatus();fixture.emit();true`);
-    assert.match(await text("#beginner-expiry"), /有料.*アプリ外.*金額上限を保証しません/);
-    assert.doesNotMatch(await text("#beginner-expiry"), /期限|2026/);
+    assert.match(await evaluate("document.querySelector('#beginner-expiry').textContent"), /有料.*アプリ外.*金額上限を保証しません/);
+    assert.doesNotMatch(await evaluate("document.querySelector('#beginner-expiry').textContent"), /期限|2026/);
     const oldStarts = await evaluate("fixture.actions.filter(x=>x.message.action==='start').length");
     await capture("normal-idle-desktop.png");
     const oldPrepares = await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length");
