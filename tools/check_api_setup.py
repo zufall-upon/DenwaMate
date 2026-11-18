@@ -3883,7 +3883,7 @@ if __name__ == "__main__":
         def test_beginner_private_choice_and_controls_in_firefox(self):
             """Real DOM and public setup, with an isolated nonbilling runner."""
             from datetime import datetime, timezone
-            from check_foolproof_ui import fixture
+            from check_foolproof_ui import fixture, open_pc_call_confirmation
             now = datetime(2026, 11, 15, 3, 49, tzinfo=timezone.utc)
             (app.lab.PRIVATE / 'runs').mkdir(mode=0o700, parents=True, exist_ok=True)
             entered, release, seen = threading.Event(), threading.Event(), []
@@ -3932,7 +3932,7 @@ if __name__ == "__main__":
                                          not driver.js("return document.querySelector('#beginner-start').disabled"),
                                          5, 'saved-key beginner screen unavailable')
                         driver.js("document.querySelector('#api-private-proxy').checked=true;return true")
-                        driver.click('#beginner-start')
+                        open_pc_call_confirmation(driver)
                         self.assertFalse(driver.js("return document.querySelector('#beginner-terms').checked"))
                         self.assertFalse(driver.js("return document.querySelector('#beginner-cost').checked"))
                         self.assertTrue(driver.js("return document.querySelector('#beginner-confirm-start').disabled"))
@@ -3965,13 +3965,14 @@ if __name__ == "__main__":
                                 document.querySelector('#api-private-proxy').checked=false;
                                 fixtureProject(true);
                                 const p=document.querySelector('#private-proxy');
-                                return {inside: !!p.closest('#journey'), view:document.body.dataset.view,
+                                return {callPanel: !!p.closest('#call-panel'), settings: !!p.closest('#api-panel'),
+                                  view:document.body.dataset.view,
                                   shown:p.getClientRects().length > 0, enabled:!document.querySelector('#private-proxy-input').disabled,
                                   fits:document.documentElement.scrollWidth <= innerWidth,
                                   next:document.querySelector('#journey-next').textContent};
                             """)
                             self.assertIn('必要に応じてAIに指示できます', projection.pop('next'))
-                            self.assertEqual(projection, {'inside': True, 'view': 'reception', 'shown': True,
+                            self.assertEqual(projection, {'callPanel': True, 'settings': False, 'view': 'reception', 'shown': True,
                                                           'enabled': True, 'fits': True})
                     finally:
                         release.set()

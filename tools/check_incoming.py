@@ -4479,7 +4479,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
     def test_normal_browser_public_finish_rearm(self):
         """The normal Firefox entry reaches the real runner, with loopback peers only."""
         from check_browser import Driver
-        from check_foolproof_ui import fixture_history, save_capture_exclusive
+        from check_foolproof_ui import fixture_history, open_pc_call_confirmation, save_capture_exclusive
         from private_store import PrivateKeyStore
         from urllib.request import urlopen
         from websockets.sync.client import connect
@@ -4604,8 +4604,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     """), "ok")
                     lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-start').disabled"),
                                  8, "normal start unavailable")
-                    self.assertEqual(driver.text("#beginner-start"), "このPCで会話する")
-                    self.assertIn("実電話", driver.text("#beginner-intro"))
+                    self.assertFalse(driver.js("return document.querySelector('#beginner-start').checkVisibility()"))
+                    self.assertIn("設定", driver.text("#journey-next"))
+                    self.assertEqual(driver.text("#settings-pc-start"), "このPCで会話する")
                     self.assertEqual(driver.js("return document.querySelector('#start').getClientRects().length"), 0)
                     self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (0, 0))
                     def capture_screen(label):
@@ -4630,7 +4631,12 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                       hidden:b.hidden,disabled:b.disabled,
                                       problem:document.querySelector('#beginner-problem').hidden};""")
                             raise AssertionError(f"{error}: {detail}; phase={server.setup.snapshot()['phase']}") from None
-                        driver.click("#beginner-start")
+                        open_pc_call_confirmation(driver)
+                        self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")),
+                                         (number - 1, number - 1))
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-terms').checked"))
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-cost').checked"))
+                        self.assertTrue(driver.js("return document.querySelector('#beginner-confirm-start').disabled"))
                         self.assertIn("通常利用では会話時間・応答回数の上限を設けません", driver.text("#beginner-call-conditions"))
                         self.assertNotIn("300秒", driver.text("#beginner-call-conditions"))
                         driver.click("#beginner-terms")
@@ -4809,7 +4815,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(driver.js("const s=document.createElement('script');s.textContent=" +
                         json.dumps(old_cancel) + ";document.head.append(s);s.remove();" +
                         "return document.documentElement.dataset.oldCancel"), "sent")
-                    lab.wait_for(lambda: "中止を確認できませんでした" in driver.text("#journey-next"),
+                    lab.wait_for(lambda: "中止を確認できませんでした" in driver.text("#journey-state"),
                                  5, "old owner nonce was not rejected")
                     self.assertFalse(server.setup.stop_event.is_set())
                     self.assertIs(second.call["ai"], second.resources["ai"])

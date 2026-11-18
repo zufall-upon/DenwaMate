@@ -162,7 +162,8 @@ def fixture_development_controls(driver, enabled=True):
       if (ENABLED) {
         const style = document.createElement('style');
         style.id = 'fixture-development-controls';
-        style.textContent = 'body[data-view=settings] #goal-phone,body[data-view=settings] #goal-try,body[data-view=settings] #goal-reception,body[data-view=settings] #dots-try,body[data-view=settings] #phone-setup,body[data-view=settings] #reception-setup,body[data-view=settings] #technical-info,body[data-view=settings] #api-mode,body[data-view=settings] label[for=api-mode],body[data-view=settings] #api-fields,body[data-view=settings] #api-status,body[data-view=reception] .workspace-content,body[data-view=reception] #technical-info,body[data-view=reception] .handoff-feedback,body[data-view=reception] .reception-panel .buttons,body[data-view=reception] #synthetic,body[data-view=reception] #stop {display:block!important}';
+        style.textContent = 'body[data-view=settings] #goal-nav {display:grid!important}';
+        style.textContent += 'body[data-view=settings] #goal-phone,body[data-view=settings] #goal-try,body[data-view=settings] #goal-reception,body[data-view=settings] #dots-try,body[data-view=settings] #phone-setup,body[data-view=settings] #reception-setup,body[data-view=settings] #technical-info,body[data-view=settings] #api-mode,body[data-view=settings] label[for=api-mode],body[data-view=settings] #api-fields,body[data-view=settings] #api-status,body[data-view=reception] .workspace-content,body[data-view=reception] #technical-info,body[data-view=reception] .handoff-feedback,body[data-view=reception] .reception-panel .buttons,body[data-view=reception] #synthetic,body[data-view=reception] #stop {display:block!important}';
         document.head.appendChild(style);
       }
       return true;
@@ -418,6 +419,21 @@ threading.Event().wait()
         live.close()
 
 
+def open_pc_call_confirmation(driver):
+    """Use the visible public entry, including the retained next-call action."""
+    if driver.js("return document.querySelector('#beginner-start').checkVisibility()"):
+        driver.click("#beginner-start")
+    else:
+        driver.click("#nav-settings")
+        lab.wait_for(lambda: driver.js(
+            "const b=document.querySelector('#settings-pc-start');return b.checkVisibility() && !b.disabled"),
+            5, "settings PC-call entry unavailable")
+        driver.click("#settings-pc-start")
+    lab.check(driver.js(
+        "return document.body.dataset.view==='reception' && document.querySelector('#beginner-confirm').checkVisibility()"),
+        "public PC-call entry did not open confirmation")
+
+
 def exercise(output):
     with fixture() as (console, server, driver):
         driver.viewport(1360, 1000)
@@ -464,13 +480,25 @@ def exercise(output):
             driver.viewport(width, 1000)
             driver.js("scrollTo(0,0);return true")
             lab.check(driver.js("return document.documentElement.scrollWidth<=innerWidth"), "initial view overflows")
-            lab.check(driver.js("const r=document.querySelector('#beginner-start').getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&!document.querySelector('#beginner-start').disabled"), "beginner action is not in the initial viewport")
-            expiry = driver.text("#beginner-expiry")
-            lab.check("有料" in expiry and "アプリ外" in expiry and "期限" not in expiry, "normal cost guidance missing or old trial deadline exposed")
+            lab.check(not driver.js("return document.querySelector('#beginner-start').checkVisibility()"),
+                      "PC-call check must use its separate settings entry")
+            lab.check(driver.js("return document.querySelector('#nav-settings').checkVisibility()"),
+                      "PC-call settings navigation is unavailable")
             lab.check(driver.js("return document.body.dataset.view==='reception' && !document.querySelector('#api-panel').checkVisibility()"), "settings dominate initial view")
             lab.check(driver.js("return !document.querySelector('#technical-info').open"), "technical details dominate initial view")
             lab.check("synthetic-foolproof-key" not in driver.js("return document.body.innerText"), "fixture key exposed")
             save_capture_exclusive(output / f"after-first-{name}.png", base64.b64decode(driver.call("/screenshot")))
+            open_pc_call_confirmation(driver)
+            lab.check(driver.js("return document.querySelector('#beginner-confirm').getBoundingClientRect().height>0 && document.documentElement.scrollWidth<=innerWidth"),
+                      "public confirmation is hidden or overflows")
+            lab.check(driver.js("return !document.querySelector('#beginner-terms').checked && !document.querySelector('#beginner-cost').checked && document.querySelector('#beginner-confirm-start').disabled"),
+                      "confirmation bypassed explicit consent")
+            confirmation = driver.text("#beginner-confirm")
+            lab.check("料金はアプリ外" in confirmation and "期限" not in confirmation and
+                      "300秒" not in driver.text("#beginner-call-conditions"),
+                      "normal confirmation cost or timing guidance changed")
+            lab.check(server.setup.thread is None, "opening confirmation started a runner")
+            driver.click("#beginner-back")
 
         fixture_development_controls(driver)
         driver.js("document.querySelector('#technical-info').open=true;return true")
@@ -482,7 +510,8 @@ def exercise(output):
         lab.check(driver.js("return document.querySelector('#start').disabled"), "second start still enabled")
         lab.check("二重" in driver.text("#try-reason"), "double-start reason missing")
         driver.click("#nav-settings")
-        driver.click("#api-panel>summary")
+        if not driver.js("return document.querySelector('#api-panel').open"):
+            driver.click("#api-panel>summary")
         lab.check(driver.js("return document.querySelector('#api-panel').open"), "active setup/cancellation route is inaccessible")
         driver.click("#api-panel>summary")
         driver.click("#nav-reception")
@@ -510,7 +539,9 @@ def exercise(output):
         lab.check("交代済み" in driver.text("#journey-state"), "human owner not prominent")
         ai = console.call["ai"]
         old_packets = ai.packets
-        driver.click("#audio-stop")
+        # Completed handoffs no longer show preparation controls. Simulate
+        # this fixture browser losing its audio via the real release path.
+        driver.js("releaseAudio();return true")
         lab.wait_for(lambda: "切断" in driver.text("#handoff-status"), 5, "human media disconnect missing")
         lab.check(driver.js("return document.querySelector('#handoff-status').checkVisibility()"), "human disconnect is hidden")
         lab.check("切断" in driver.text("#journey-state"), "disconnected human route presented as successful handoff")
