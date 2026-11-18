@@ -342,6 +342,57 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertTrue(console.cancel.is_set(), "pending action erased accepted stop")
                 handover.assert_not_called()
                 concurrent_finish.assert_called_once_with("test-stop", "console-cancel")
+            # A stop at action-lock release must be handled either by the
+            # finishing action or by the stop itself, never left without an owner.
+            for browser_stop in (True, False):
+                with self.subTest(stop_at_release_browser=browser_stop):
+                    console.cancel.clear()
+                    releasing, stop_coordinated = threading.Event(), threading.Event()
+                    failures = []
+                    class ReleaseBoundaryLock:
+                        def __init__(self):
+                            self.raw = threading.Lock()
+                        def acquire(self, blocking=True):
+                            return self.raw.acquire(blocking=blocking)
+                        def release(self):
+                            if threading.current_thread() is handoff_thread:
+                                releasing.set()
+                                if not stop_coordinated.wait(3):
+                                    raise RuntimeError("fixture stop did not reach action release")
+                            self.raw.release()
+                    def stop_at_release():
+                        try:
+                            if not releasing.wait(3):
+                                raise RuntimeError("fixture action did not reach release")
+                            # If release holds the console lock, stop must wait
+                            # for that atomic handoff. Otherwise accept stop now,
+                            # while the action lock is still unavailable.
+                            if original_lock.acquire(blocking=False):
+                                original_lock.release()
+                            else:
+                                stop_coordinated.set()
+                            console.action({"action": "stop", **binding}, browser=browser_stop)
+                        except BaseException as error:
+                            failures.append(type(error).__name__)
+                        finally:
+                            stop_coordinated.set()
+                    with patch.object(console, "action_lock", ReleaseBoundaryLock()), \
+                            patch.object(console, "handover") as handover, \
+                            patch.object(console, "request_finish") as release_finish:
+                        handoff_thread = threading.Thread(target=handoff_action)
+                        stop_thread = threading.Thread(target=stop_at_release)
+                        stop_thread.start()
+                        handoff_thread.start()
+                        handoff_thread.join(5)
+                        stop_thread.join(5)
+                        self.assertFalse(handoff_thread.is_alive())
+                        self.assertFalse(stop_thread.is_alive())
+                        self.assertEqual(failures, [])
+                        self.assertTrue(console.cancel.is_set())
+                        handover.assert_called_once_with()
+                        self.assertEqual(release_finish.call_count, 1)
+                        self.assertIn(release_finish.call_args.args,
+                                      [("test-stop", "console-stop"), ("test-stop", "console-cancel")])
             # A new explicit mock start still clears a prior terminal stop.
             mock = object.__new__(app.Console)
             mock.lock, mock.action_lock = threading.RLock(), threading.Lock()

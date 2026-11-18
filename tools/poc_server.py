@@ -1496,11 +1496,9 @@ class Console:
 
     def action(self, command, *, browser=False):
         if command.get("action") == "stop":
-            if browser:
-                with self.lock:
+            with self.lock:
+                if browser:
                     self.validate_browser_action(command)
-                    self.cancel.set()
-            else:
                 self.cancel.set()
             if not self.action_lock.acquire(blocking=False):
                 self.event("停止要求", "処理中の操作を中断後、試験端点を解放します。")
@@ -1542,9 +1540,18 @@ class Console:
             # A requested stop is a terminal control outcome, not a media error.
             # start_call has already released its partially created endpoints.
         finally:
-            if self.cancel.is_set() and self.call:
-                self.request_finish("test-stop", 'console-cancel')
-            self.action_lock.release()
+            # Stop latches cancellation under this same lock. Either this
+            # action retains responsibility for finishing, or it releases the
+            # action lock before a new stop can delegate that responsibility.
+            with self.lock:
+                finish_cancelled_call = self.cancel.is_set() and self.call is not None
+                if not finish_cancelled_call:
+                    self.action_lock.release()
+            if finish_cancelled_call:
+                try:
+                    self.request_finish("test-stop", 'console-cancel')
+                finally:
+                    self.action_lock.release()
 
     def close(self):
         with self.lock:
