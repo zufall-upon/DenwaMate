@@ -4898,7 +4898,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
         driver.click("#private-proxy-send")
         lab.wait_for(lambda: state("sent") and first_started.is_set(), 5, "private interpretation missing")
         old_revision = console.status()["private_proxy"]["revision"]
-        self.assertEqual(private_requests[0]["model"], "chosen-backend")  # captured at call creation
+        self.assertEqual(private_requests[0]["model"], "gpt-6-luna")  # captured at call creation
         payload = json.loads(private_requests[0]["input"][0]["content"])
         self.assertEqual((payload["revision"], payload["instruction"]), (old_revision, private))
         self.assertFalse(any(c.get("item", {}).get("type") == "message" for c in commands))
@@ -4928,9 +4928,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
         lab.wait_for(lambda: console.local_caller.received_frames > resumed_frames, 3,
                      "same-call synthetic output did not resume")
         if reflection is not None:
-            lab.wait_for(lambda: console.status()['private_proxy']['reflected_audio_after_dispatch'] and
-                         '発話要求後に反射PCMを観測' in driver.text('#private-proxy-status'), 5,
-                         'post-dispatch reflected audio observation missing from public UI')
+            lab.wait_for(lambda: console.status()['private_proxy']['reflected_audio_after_dispatch'], 5,
+                         'post-dispatch reflected audio observation missing from internal status')
+            self.assertNotIn('反射PCM', driver.text('#private-proxy-status'))
             self.assertTrue(console.status()['private_proxy']['recovery_capable'])
         screenshot("private-requested.png")
         if reflection is not None:
@@ -4981,7 +4981,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
             self.assertTrue(any('私的事情' in item['instruction'] and not item['current'] for item in reviewed_b['private_directives']))
             lab.wait_for(lambda: console.local_caller.received_frames > held, 5, 'reviewed B PCM did not reach same caller')
             lab.wait_for(lambda: console.status()['private_proxy']['media_sent'] and
-                         '媒体へ送出' in driver.text('#private-proxy-status'), 5, 'media send distinction missing')
+                         '一部を送出' in driver.text('#private-proxy-status'), 5, 'media send distinction missing')
             with console.local_caller.playback.mutex:
                 played = list(console.local_caller.playback.queue)
             self.assertTrue(any(frame == struct.pack('<h', 9000) * 160 for frame in played), 'B PCM missing')
@@ -5045,7 +5045,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                             os.killpg(process.pid, signal.SIGKILL); process.wait(timeout=3)
 
     def _run_incoming_browser_reception(self, driver, technology, root, live=False, via_ui=False):
-        from check_foolproof_ui import save_capture_exclusive
+        from check_foolproof_ui import save_capture_exclusive, fixture_development_controls
         caller = None if via_ui else RegisteredCaller() if technology == "PJSIP" else AudioCaller()
         live_server = app.LoopbackLiveServer("prompt") if live else None
         attempts, startups, startup_timers = [], [], []
@@ -5175,6 +5175,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                               for key in ("asterisk", "bridge") if resources.get(key)},
                 "caller_error": getattr(caller, "error", None),
             })
+        def expose_development_controls():
+            fixture_development_controls(driver)
+            driver.js("""
+              const style=document.querySelector('#fixture-development-controls');
+              style.textContent += 'body[data-view=reception] #clear-transcript,body[data-view=reception] #conversation-meta,body[data-view=reception] #listen-box:not([hidden]),body[data-view=reception][data-result-open=true] .workspace-content>.columns {display:block!important}';
+              document.querySelector('#human-audio').open=true;
+              return true;
+            """)
         def observe(stage, console):
             nonlocal manager, opened, exercised, observed_call, caller
             if console.ready.is_set() and not opened:
@@ -5182,6 +5190,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 record_lifecycle("ready", console)
                 driver.call("/window/rect", {"width": 1360, "height": 1350})
                 driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
+                expose_development_controls()
                 lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "incoming UI unavailable")
                 driver.js("document.querySelector('#other-features').open=true;return true")
                 self.assertTrue(driver.js("return document.querySelector('#start').disabled"))
@@ -5229,8 +5238,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertIs(console.call, call)
                     self.assertTrue(peer.active)
                     self.assertEqual(console.endpoint["owner"], "ai")
-                    self.assertIn("ローカル試験", driver.text("#mode-tag"))
-                    self.assertIn("ローカル試験connector", driver.text("#ai-detail"))
+                    self.assertIn("交代の準備に失敗", driver.text("#mode-tag"))
+                    self.assertIn("ローカル試験connector",
+                                  driver.js("return document.querySelector('#mode-notice').textContent"))
+                    self.assertIn("ローカル試験connector",
+                                  driver.js("return document.querySelector('#ai-detail').textContent"))
                     self.assertNotIn("synthetic-key", driver.js("return document.body.innerText"))
                     if via_ui:
                         from websockets.exceptions import ConnectionClosed
@@ -5400,8 +5412,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertNotIn("synthetic-key", json.dumps(observation))
                 self.assertEqual(console.status()["field_revisions"], {"name": 2, "purpose": 1, "callback": 1})
                 lab.wait_for(lambda: "春野" in driver.text("#field-name") and "辞退" == driver.text("#field-callback"), 4, "Rust snapshot not rendered")
-                self.assertIn("模擬Responses" if live else "模擬backend", driver.text("#reception-kind"))
-                self.assertEqual(driver.text("#phone-kind"), "ローカル模擬着信" if technology == "Local" else "PJSIP 着信")
+                self.assertEqual(driver.text("#reception-kind"), "（架空データ）")
+                self.assertEqual(driver.js("return document.querySelector('#phone-kind').textContent"),
+                                 "ローカル模擬着信" if technology == "Local" else "PJSIP 着信")
                 self.assertEqual(console.status()["incoming_technology"], technology)
                 if via_ui:
                     # Real Firefox capture of synthetic data from this same UI
@@ -5463,6 +5476,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                                " " + "mock-delegation".encode().hex() + " " + "confirm".encode().hex())
                     self.assertNotIn("春野で合っています".encode().hex(), receipt)
                     driver.call("/refresh", {})
+                    expose_development_controls()
                     lab.wait_for(lambda: "接続済み" in driver.text("#connection") and
                                  not driver.js("return document.querySelector('#conversation').hidden"), 8, "UI reconnect failed")
                     driver.js("document.querySelector('#other-features').open=true;return true")
@@ -5792,6 +5806,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     server_thread.start()
                                     check_api_setup.boundary_checks(self, port, server.setup, attempts)
                                     driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
+                                    expose_development_controls()
                                     lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "setup UI unavailable")
                                     driver.js("showWorkspace('settings');document.querySelector('#api-panel').open=true;const m=document.querySelector('#api-mode');m.value='live';m.dispatchEvent(new Event('change'));document.querySelector('#api-key').value='synthetic-key';return true")
                                     lab.wait_for(lambda: not driver.js("return document.querySelector('#api-save-key').disabled"), 5, "key save unavailable")
@@ -5800,6 +5815,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     self.assertEqual(driver.js("return document.querySelector('#api-key').value"), "")
                                     self.assertNotIn("synthetic-key", driver.js("return document.documentElement.outerHTML"))
                                     driver.call("/refresh", {})
+                                    expose_development_controls()
                                     lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "setup UI unavailable after reload")
                                     # Exercise the external selector through the actual UI. A
                                     # later edit to disabled controls cannot alter this call.
@@ -5837,9 +5853,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                          const backend = document.querySelector('#api-backend'); backend.value = 'responses'; backend.dispatchEvent(new Event('change'));
                                         document.querySelector('#api-source').value = 'phone-free';
                                         for (const [id, value] of Object.entries({'api-key':'synthetic-key','api-model':'chosen-local-model',
-                                          'api-voice':'chosen-local-voice','api-backend-model':'chosen-backend','api-elapsed':'30','api-usage':'60'}))
+                                          'api-voice':'chosen-local-voice','api-backend-model':'gpt-6-luna','api-elapsed':'30','api-usage':'60'}))
                                           document.getElementById(id).value = value;
-                                        for (const id of ['api-spec','api-live-consent','api-backend-consent']) document.getElementById(id).checked = true;
+                                        for (const id of ['api-spec','api-live-consent','api-backend-consent','api-private-proxy']) document.getElementById(id).checked = true;
                                         return true;
                                     """)
                                     lab.wait_for(lambda: not driver.js("return document.querySelector('#api-check').disabled"), 5, "setup channel unavailable")
@@ -5893,6 +5909,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     driver.click("#clear-transcript")
                                     lab.wait_for(lambda: server.setup.current.status()["transcript"]["revision"] == 2, 5, "frozen clear failed")
                                     driver.call("/refresh", {})
+                                    expose_development_controls()
                                     lab.wait_for(lambda: "接続済み" in driver.text("#connection") and
                                                  not driver.js("return document.querySelector('#conversation').hidden"), 8, "finished reconnect failed")
                                     driver.js("document.querySelector('#other-features').open=true;return true")
@@ -5920,6 +5937,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 5, "setup reset failed")
                                     lab.wait_for(lambda: driver.js("return document.querySelector('#conversation').hidden"), 5, "old conversation visible in next generation")
                                     driver.call("/refresh", {})
+                                    expose_development_controls()
                                     lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "UI reconnect after reset failed")
                                     driver.js("showWorkspace('history');return true")
                                     self.assertIn("春野", driver.text("#history-list"))
@@ -6051,7 +6069,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 if not via_ui: self.assertEqual(result["connector_kind"], "injected-test")
                 self.assertEqual((startups[0]["model"], startups[0]["audio"]["output"]["voice"]),
                                  ("chosen-local-model", "chosen-local-voice"))
-                self.assertEqual(startups[0]["delegation"]["responses"]["model"], "chosen-backend")
+                self.assertEqual(startups[0]["delegation"]["responses"]["model"], "gpt-6-luna" if via_ui else "chosen-backend")
                 self.assertEqual(list(live_server.commands).count("session.close"), 1)
             else:
                 argv = ["--accept", "--technology", technology, "--wait-seconds", "8", "--max-elapsed", "25", "--browser-port", str(port)]
@@ -9364,7 +9382,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                                               "callback": "確認待ち: " + value})
                             self.assertFalse(final["reception_complete"])
                         else:
-                            self.assertEqual(final["status"], "applied")
+                            self.assertEqual(final["status"], "applied",
+                                             (case, field, final.get("result"), final.get("reason")))
                     if case == "incomplete-callback":
                         self.assertEqual((console.history_save, console.reception_closing), ("not-attempted", "idle"))
                         self.assertEqual(console.history_store.read(), history_before)
@@ -10984,9 +11003,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.js("localStorage.setItem('denwamate.reception-history.v1','{broken-local-fixture');return true")
                     driver.call('/refresh', {})
                     lab.wait_for(lambda: console.call_record_id in driver.js("return Array.from(document.querySelectorAll('#history-list li[data-call-id]'), e=>e.dataset.callId)") and
-                                 'ブラウザ内履歴は保存・読出し未確認' in driver.text('#history-status'),
+                                 '以前のブラウザ内の記録は読み取れないか' in driver.text('#history-status'),
                                  8, 'legacy corruption hid valid server history')
-                    self.assertIn('サーバー: 1件', driver.text('#history-status'))
+                    self.assertIn('受付履歴: 1件', driver.text('#history-status'))
                     self.assertEqual(driver.js("return localStorage.getItem('denwamate.reception-history.v1')"), '{broken-local-fixture')
                     driver.js("localStorage.setItem('denwamate.reception-history.v1', " + json.dumps(json.dumps(legacy, ensure_ascii=False)) + ");return true")
                 for operation in ('getItem', 'setItem'):
@@ -10996,8 +11015,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         try:
                             driver.js("updateReceptionHistory({identifiers:{call_record_id:" + json.dumps(unsaved_id) + "}},'unsaved fixture summary');return true")
                             self.assertIn(console.call_record_id, driver.js("return Array.from(document.querySelectorAll('#history-list li[data-call-id]'), e=>e.dataset.callId)"))
-                            self.assertIn('サーバー: 1件', driver.text('#history-status'))
-                            self.assertIn('ブラウザ内履歴は保存・読出し未確認', driver.text('#history-status'))
+                            self.assertIn('受付履歴: 1件', driver.text('#history-status'))
+                            self.assertIn('以前のブラウザ内の記録は読み取れないか', driver.text('#history-status'))
                             self.assertNotIn('unsaved fixture summary', driver.js("return document.querySelector('#history-list').textContent"))
                         finally:
                             driver.js("Storage.prototype[" + json.dumps(operation) + "]=window.historyStorageOriginal;delete window.historyStorageOriginal;return true")
@@ -11011,8 +11030,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 driver.click(transcript_button)
                 lab.wait_for(lambda: '全文断片000' in driver.text('#history-list') and '全文断片119' in driver.text('#history-list'),
                              8, 'full selected transcript not displayed')
-                self.assertIn('発信者STT', driver.text('#history-list'))
-                self.assertIn('AI生成文字', driver.text('#history-list'))
+                self.assertIn('相手（音声認識）', driver.text('#history-list'))
+                self.assertIn('AI（生成文字）', driver.text('#history-list'))
                 self.assertIn('AI区間で受信した会話文字は保存済み', driver.text('#history-list'))
                 self.assertIn('通話全体の会話文字は不完全', driver.text('#history-list'))
                 self.assertIn('有人区間の会話文字は未取得', driver.text('#history-list'))
@@ -11279,7 +11298,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(saved[0], record)
                     self.assertEqual(saved[1]['handling'], {'status': 'in_progress', 'revision': 1})
                     driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
-                    lab.wait_for(lambda: '終話未確認' in driver.text('#history-list') and
+                    lab.wait_for(lambda: '通話終了は未確認' in driver.text('#history-list') and
                                  second.call_record_id in driver.js("return Array.from(document.querySelectorAll('#history-list li[data-call-id]'), e=>e.dataset.callId)"), 8, 'unconfirmed record not displayed')
                     reset(port)
                 finally:
@@ -11334,14 +11353,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     return driver.js('return document.querySelector(' + json.dumps(active_selector) + ')?.textContent || ""')
                 lab.wait_for(active_text, 8, 'active reception history not displayed')
                 active_label = driver.js('return document.querySelector(' + json.dumps(active_selector) + ').textContent')
-                self.assertIn('受付時点・終話未確認', active_label)
-                self.assertNotIn('終話を観測', active_label)
+                self.assertIn('受付中・通話終了は未確認', active_label)
+                self.assertNotIn('通話の終了を記録', active_label)
                 driver.js('showWorkspace("history");document.querySelector(' + json.dumps(active_selector + ' > details') +
                           ').open=true;document.querySelector(' + json.dumps(active_selector + ' details details') + ').open=true;return true')
                 semantic_text = driver.text(active_selector)
-                self.assertIn('確認対象（Lunaの解釈）: 直前に整理した氏名', semantic_text)
-                self.assertIn('Lunaの意味判断（音声送出・受聴は未検証）', semantic_text)
-                self.assertNotIn('AI生成文字: 直前に整理した氏名', semantic_text)
+                self.assertIn('確認対象（AIの解釈）: 直前に整理した氏名', semantic_text)
+                self.assertIn('AIによる意味の判断（音声の送出・相手の聴取は未検証）', semantic_text)
+                self.assertNotIn('AIの確認文（生成文字）: 直前に整理した氏名', semantic_text)
                 self.assertNotIn('送出区間: null', semantic_text)
                 self.assertTrue(driver.js('showWorkspace("history");const e=document.querySelector(' +
                     json.dumps(active_selector + ' .history-confirmation') + ');e.scrollIntoView({block:"center"});' +
@@ -11423,7 +11442,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 with self.assertRaises(ValueError): history.save(record)
                 self.assertEqual(path.read_bytes(), b'{corrupt fixture')
                 driver.call('/refresh', {})
-                lab.wait_for(lambda: '読出し未確認' in driver.text('#history-status'), 8, 'corrupt history not displayed')
+                lab.wait_for(lambda: '履歴を読み込めませんでした' in driver.text('#history-status'), 8, 'corrupt history not displayed')
                 driver.js("showWorkspace('history');document.querySelector('#reception-history').scrollIntoView();return true")
                 save_capture_exclusive(capture_dir / 'read-failure.png', base64.b64decode(driver.call('/screenshot')))
         finally:

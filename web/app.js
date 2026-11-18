@@ -26,7 +26,7 @@ const stateNames = {idle: "待機", starting: "模擬着信を準備中", "waiti
 function message(text) { $("action-message").textContent = text; }
 function error(error) { stats.errors.push(String(error)); stats.errors = stats.errors.slice(-10); message(String(error)); }
 const receptionHistoryKey = "denwamate.reception-history.v1";
-let serverReceptionRecords = [], serverHistoryState = "確認中", serverHistoryRequest = 0, historyRefreshKey = "";
+let serverReceptionRecords = [], serverHistoryState = "履歴を読み込み中です。", serverHistoryRequest = 0, historyRefreshKey = "";
 let historyReadKey = null, historyReadSerial = 0;
 let historyBusy = false, historyNeedsRefresh = false, historyNotice = "";
 let historyRenderKey = "";
@@ -84,14 +84,14 @@ function receptionFieldLabel(label, provenance) {
   if (typeof label !== "string") return "未取得";
   if (label.startsWith("確認済み:")) {
     if (provenance?.origin === "ai") {
-      const quote = provenance.quote_alignment === "matched" ? "原文引用一致" : "原文対応未確認";
-      return `発信者確認済み（AI候補・${quote}）: ${label.slice("確認済み:".length).trimStart()}`;
+      const quote = provenance.quote_alignment === "matched" ? "会話文字と一致" : "会話文字との一致は未確認";
+      return `相手が確認済み（AI候補・${quote}）: ${label.slice("確認済み:".length).trimStart()}`;
     }
-    return label.replace("確認済み:", "発信者確認済み:");
+    return label.replace("確認済み:", "相手が確認済み:");
   }
   if (label.startsWith("確認待ち:") && provenance?.origin === "ai") {
-    const quote = provenance.quote_alignment === "matched" ? "原文引用一致" : "原文対応未確認";
-    return `AI候補・発信者未確認（${quote}）: ${label.slice("確認待ち:".length).trimStart()}`;
+    const quote = provenance.quote_alignment === "matched" ? "会話文字と一致" : "会話文字との一致は未確認";
+    return `AI候補・相手未確認（${quote}）: ${label.slice("確認待ち:".length).trimStart()}`;
   }
   return label;
 }
@@ -105,14 +105,15 @@ function customerFieldLabel(label, provenance) {
   return label;
 }
 function receptionReviewGuidance(fields, provenance = {}) {
+  const correction = "対応状況の変更では受付内容を訂正できません。";
   if (!fields || ["name", "purpose", "callback"].some(key => !fields[key] ||
       !["missing", "pending", "confirmed", "refused"].includes(fields[key].state)))
-    return "受付項目の状態は未確認です。会話文字を開いて確認し、人が対応を判断してください。受付項目はこの画面から直接訂正できません。";
+    return `受付内容は未確認です。会話文字を確認してください。${correction}`;
   if (["name", "purpose", "callback"].some(key => fields[key].state === "pending" && provenance[key]?.origin === "ai"))
-    return "AI候補は発信者未確認です。同じ通話の会話文字を開き、人が対応を判断してください。対応状況の変更は受付項目の訂正ではありません。";
+    return `AI候補は相手に確認されていません。会話文字を確認してください。${correction}`;
   if (["name", "purpose", "callback"].some(key => ["missing", "pending"].includes(fields[key].state)))
-    return "未取得または確認待ちの項目があります。会話文字を開いて確認し、人が対応してください。受付項目はこの画面から直接訂正できません。";
-  return "受付項目の状態を確認してください。対応状況の変更は受付項目の訂正ではありません。";
+    return `未取得または確認待ちの項目があります。会話文字を確認してください。${correction}`;
+  return `受付内容を確認してください。${correction}`;
 }
 function receptionHistory() {
   const raw = localStorage.getItem(receptionHistoryKey);
@@ -135,7 +136,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
   const stored = serverReceptionRecords.slice().reverse().map(record => {
     const li = document.createElement("li"), time = document.createElement("strong"), text = document.createElement("p");
     const end = record.end_reason === "reception-active" && record.end_status === "unconfirmed" ?
-      "受付時点・終話未確認" : ({ended: "終話を観測", fault: "異常終了", unconfirmed: "終話未確認"}[record.end_status] || "終話未確認");
+      "受付中・通話終了は未確認" : ({ended: "通話の終了を記録", fault: "異常終了", unconfirmed: "通話終了は未確認"}[record.end_status] || "通話終了は未確認");
     const label = (item, field) => !item ? "未確認" : item.state === "missing" ? "未取得" : item.state === "refused" ? "辞退" :
       receptionFieldLabel(`${item.state === "confirmed" ? "確認済み" : "確認待ち"}: ${item.value}`, record.candidate_provenance?.[field]);
     const entry = document.createElement("details"), heading = document.createElement("summary");
@@ -177,7 +178,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
         if (data.call_record_id !== record.call_record_id || !Array.isArray(data.fragments)) throw new Error("identity");
         if (data.status === "unavailable") { transcript.textContent = "この通話の全文記録はありません（旧履歴を含む）。"; return; }
         const note = document.createElement("p"), pre = document.createElement("pre"), turns = [];
-        note.textContent = `${data.status === "saved" ? "AI区間で受信した会話文字は保存済み" : "AI区間の会話文字は保存未完了・欠落の可能性あり"}。${transcriptCoverageText(data.coverage)} 発信者はSTT、AIは生成文字です。実際の発声や受聴を証明しません。`;
+        note.textContent = `${data.status === "saved" ? "AI区間で受信した会話文字は保存済み" : "AI区間の会話文字は保存未完了・欠落の可能性あり"}。${transcriptCoverageText(data.coverage)} 相手は音声認識の文字、AIは生成文字です。実際の発声や受聴を証明しません。`;
         for (const part of data.fragments) {
           if (!part || !["caller", "assistant"].includes(part.speaker) || typeof part.text !== "string") throw new Error("fragment");
           let turn = turns[turns.length - 1];
@@ -190,7 +191,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
         }
         const clock = ms => Number.isFinite(ms) ? `${Math.floor(ms / 60000)}:${(ms % 60000 / 1000).toFixed(1).padStart(4, "0")}` : "時刻未取得";
         pre.className = "history-transcript";
-        pre.textContent = turns.map(turn => `[${clock(turn.start)}–${clock(turn.end)}] ${turn.speaker === "caller" ? "発信者STT" : "AI生成文字"}${turn.late ? "（停止・交代後の遅着）" : ""}\n${turn.text}`).join("\n\n") || "会話文字は記録されていません。";
+        pre.textContent = turns.map(turn => `[${clock(turn.start)}–${clock(turn.end)}] ${turn.speaker === "caller" ? "相手（音声認識）" : "AI（生成文字）"}${turn.late ? "（停止・交代後の遅着）" : ""}\n${turn.text}`).join("\n\n") || "会話文字は記録されていません。";
         transcript.replaceChildren(note, pre);
       } catch (_) { transcript.textContent = "会話文字の読出しは未確認です。"; }
       finally { show.disabled = false; }
@@ -200,10 +201,10 @@ function renderReceptionHistory(records, browserUnavailable = false) {
     const labels = {name: "氏名", purpose: "用件", callback: "折り返し先"};
     const evidenceLines = Object.entries(record.confirmations || {}).map(([field, evidence]) => {
       const semantic = evidence.output_state === "llm-semantic";
-      const questionLabel = semantic && !evidence.question_spans?.length ? "確認対象（Lunaの解釈）" : "AI生成文字";
-      const output = semantic ? "確認方式: Lunaの意味判断（音声送出・受聴は未検証）" :
-        `送出区間: ${evidence.output_first}–${evidence.output_last}`;
-      return `${labels[field] || field}（revision ${evidence.revision}）\n${questionLabel}: ${evidence.question}\n発信者STT: ${evidence.answer}\n${output}`;
+      const questionLabel = semantic && !evidence.question_spans?.length ? "確認対象（AIの解釈）" : "AIの確認文（生成文字）";
+      const output = semantic ? "確認方法: AIによる意味の判断（音声の送出・相手の聴取は未検証）" :
+        `音声の送出区間: ${evidence.output_first}–${evidence.output_last}`;
+      return `${labels[field] || field}\n${questionLabel}: ${evidence.question}\n相手の返答（音声認識）: ${evidence.answer}\n${output}`;
     });
     evidenceText.className = "history-confirmation";
     evidenceText.textContent = evidenceLines.length ? `${evidenceLines.join("\n\n")}\n\n送出の観測は相手の受聴の証明ではありません。` : "保存された確認根拠はありません。";
@@ -213,13 +214,17 @@ function renderReceptionHistory(records, browserUnavailable = false) {
   });
   const legacy = records.filter(r => !ids.has(r.id)).slice().reverse().map(record => {
     const li = document.createElement("li"), entry = document.createElement("details"), heading = document.createElement("summary"), time = document.createElement("strong"), text = document.createElement("p");
-    heading.textContent = `${record.observedAt} / このブラウザのみの記録`;
+    heading.textContent = `${record.observedAt} / 以前の記録（このブラウザのみ）`;
     time.textContent = `このブラウザで保存: ${record.observedAt}`;
     text.textContent = record.summary;
     entry.append(heading, time, text); li.append(entry); return li;
   });
   $("history-list").replaceChildren(...stored, ...legacy);
-  $("history-status").textContent = `サーバー: ${serverHistoryState} / ブラウザのみ: ${legacy.length}件（重複はサーバーを表示）${browserUnavailable ? " / ブラウザ内履歴は保存・読出し未確認。終了結果を控えてください。" : ""}`;
+  const historyState = legacy.length ?
+    serverHistoryState.replace("受付履歴はまだありません。", "現在の受付履歴は0件です。") : serverHistoryState;
+  $("history-status").textContent = historyState +
+    (legacy.length ? ` 以前の記録（このブラウザのみ）: ${legacy.length}件。` : "") +
+    (browserUnavailable ? " 以前のブラウザ内の記録は読み取れないか、保存を確認できません。終了結果を控えてください。" : "");
   $("history-action-status").textContent = historyNotice;
   $("history-refresh").disabled = historyBusy;
   const unhandled = serverReceptionRecords.filter(record =>
@@ -271,11 +276,12 @@ async function refreshReceptionHistory({preserveDrafts = false, refreshKey = nul
     if (refreshKey !== null) historyRefreshKey = refreshKey;
     if (!preserveDrafts) historyRenderKey = "";
     if (recovering) historyNotice = "最新の保存内容を読み込みました。内容を確認してから変更できます。";
-    serverHistoryState = `${data.records.length}件${data.last_write_status === "failed" ? " / 直近の保存は失敗・終了結果を控えてください" : ""}`;
+    serverHistoryState = (data.records.length ? `受付履歴: ${data.records.length}件。` : "受付履歴はまだありません。") +
+      (data.last_write_status === "failed" ? " 直近の保存は失敗しました。終了結果を控えてください。" : "");
   } catch (_) {
     if (serial !== serverHistoryRequest) return;
     historyNeedsRefresh = true;
-    serverHistoryState = "最新の読出し未確認・表示中は前回読めた内容です";
+    serverHistoryState = "最新の履歴を読み込めませんでした。表示中の内容があれば前回のものです。再読み込みしてください。";
   } finally {
     if (historyReadSerial === serial) historyReadKey = null;
   }
@@ -451,21 +457,25 @@ function render(s) {
   $("private-proxy-stage").disabled = !proxyReady || !$("private-proxy-input").value.trim();
   $("private-proxy-hold").disabled = !proxyReady;
   $("private-proxy-cancel").disabled = !proxyReady || proxy.state === "idle";
-  const proxyStates = {idle: "指示はまだありません。", pending: "未送信の指示を保留中。送るか取消できます。",
-    sent: "Responsesへの送信を要求しました。意味判断・発話・相手の聴取は未確認です。",
-    ready: "判断を受け取りました。発話の送出は未確認です。", requested: "伝える内容の発話を要求しました。実際の送出・聴取・相手の了承は未確認です。",
-    holding: "発話を保留中です。すでに届いた音声は取り消せません。", clarify: "指示の意味を確認できません。書き直してください。",
-    failed: "指示の意味判断を完了できませんでした。発話は保留中です。書き直して再試行できます。",
-     cancelled: "指示を取消しました。発話は保留中です。意味判断が始まっていた場合、その処理の取消は未確認です。", uncertain: "送信済みの処理は取消を確認できません。発話の保留を維持します。",
-     waiting: "新しい指示の判断は受け取りました。以前の音声を区別できないため、発話はまだ要求していません。",
-     reviewing: "新しい発話を要求し、音声区間を現在の指示と照らして審査中です。送出・聴取・了承は未確認です。",
-     "not-sent": "審査できた音声を時間内に送れませんでした。次の指示、終話、有人交代を選べます。",
-     "media-sent": "審査した音声の一部を媒体へ送出しました。続くAI音声は保留中で、次の指示を送れます。相手の聴取や了承は未確認です。",
-     frozen: "AI区間は停止しました。", unavailable: "この通話では非公開指示を利用できません。利用条件と本人の費用確認を見直してください。取消後の音声復帰は未完成です。"};
+  const proxyStates = {idle: "指示はまだありません。", pending: "未送信の指示を保留中です。送るか取消できます。",
+    sent: "指示の送信を要求しました。AIの判断・発話と相手の聴取は未確認です。",
+    ready: "指示の判断を受け取りました。発話の送出・相手の聴取は未確認です。",
+    requested: "AIに発話を要求しました。送出・相手の聴取・了承は未確認です。",
+    holding: "発話を保留中です。送出済み音声は取り消せません。", clarify: "指示の意味を確認できません。書き直してください。",
+    failed: "指示を判断できませんでした。発話は保留中です。書き直して再試行できます。",
+    cancelled: "指示を取消しました。発話は保留中です。送信済み処理の取消は未確認です。",
+    uncertain: "送信済み処理の取消は未確認です。発話は保留中です。",
+    waiting: "指示の判断を受け取りました。以前の音声と区別できないため、発話はまだ要求していません。",
+    reviewing: "AIに発話を要求し、確認中です。送出・相手の聴取・了承は未確認です。",
+    "not-sent": "確認した音声を時間内に送れませんでした。次の指示、終話、有人交代を選べます。",
+    "media-sent": "確認した音声の一部を送出しました。続くAI音声は保留中です。相手の聴取・了承は未確認です。",
+    frozen: "AI区間は停止しました。", unavailable: "この通話では非公開指示を利用できません。取消後の音声復帰は未完成です。"};
   const proxyMessage = proxy?.state === "reviewing" && proxy.media_sent
-    ? "審査した音声の一部を媒体へ送出し、続く区間を審査中です。相手の聴取や了承は未確認です。"
+    ? "確認した音声の一部を送出し、続く音声を確認中です。相手の聴取・了承は未確認です。"
     : (proxyStates[proxy?.state] || proxyStates.unavailable);
-  $("private-proxy-status").textContent = proxyMessage + (proxy?.recovery_capable ? " 同じsessionへの反射接続を観測。" : "") + (proxy?.reflected_audio_after_dispatch ? " この指示の発話要求後に反射PCMを観測（内容や生成元の証明ではありません）。" : "") + (proxy?.uncertain ? (proxy.recovery_capable ? " 以前の音声の送出状況は不明で、既送出分は取り消せません。" : " 過去の送信の完了が不明なため、このAI区間では自動再開できません。") : "");
+  $("private-proxy-status").textContent = proxyMessage + (proxy?.uncertain ? (proxy.recovery_capable ?
+    " 以前の音声の送出状況は不明で、送出済み音声は取り消せません。" :
+    " 過去の送信の完了が不明なため、このAI区間では自動再開できません。") : "");
   const external = !!s.external_caller;
   $("listen-box").hidden = !s.local_caller || external;
   $("listen").disabled = !s.local_caller || external || s.binding?.owner !== "ai" || !["greeting", "mock-ai"].includes(s.state);

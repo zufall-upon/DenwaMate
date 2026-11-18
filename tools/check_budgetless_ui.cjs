@@ -95,7 +95,11 @@ assert.match(html, /マイク音声をOpenAIのLiveに送り.*会話をResponses
 assert.match(html, /有人交代後の会話は記録されません/);
 assert(html.indexOf('id="private-proxy"') < html.indexOf('id="other-features"'),
   "private controls must be reachable without opening detailed settings");
-assert.match(html, /実APIでは指示がクラウドへ届きます/);
+const privatePanel = html.match(/<section id="private-proxy"[\s\S]*?<\/section>/)[0];
+assert.match(privatePanel, /外部に送信.*追加料金/);
+assert.match(privatePanel, /私的事情を話さないことは未検証/);
+assert.match(privatePanel, /未送出.*送信済み処理の取消は確認できず.*送出済み音声は取り消せません/);
+assert.doesNotMatch(privatePanel, /試作|観測用接続/);
 assert.match(html, /合計最大4回/);
 assert.match(html, /観測用接続を1本追加/);
 // This text is shown for every source, so scope each statement to its source.
@@ -764,6 +768,26 @@ control.receive(callStatus);
 assert.equal($("private-proxy").hidden, false);
 assert.equal($("private-proxy-input").disabled, false);
 assert.match($("journey-next").textContent, /必要に応じてAIに指示できます/);
+for (const [state, expected] of [
+  ["pending", /未送信.*保留/], ["sent", /送信を要求.*未確認/],
+  ["requested", /発話を要求.*聴取・了承は未確認/],
+  ["holding", /保留中.*送出済み音声は取り消せません/],
+  ["cancelled", /取消.*保留中.*送信済み処理の取消は未確認/],
+  ["waiting", /発話はまだ要求していません/],
+  ["reviewing", /発話を要求.*送出.*未確認/],
+  ["media-sent", /一部を送出.*保留中.*聴取・了承は未確認/],
+]) {
+  control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state,recovery_capable:true,
+    reflected_audio_after_dispatch:true}});
+  assert.match($("private-proxy-status").textContent, expected, state);
+  assert.doesNotMatch($("private-proxy-status").textContent, /session|PCM|観測/);
+}
+control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"reviewing",media_sent:true,
+  recovery_capable:true,reflected_audio_after_dispatch:true,uncertain:true}});
+assert.match($("private-proxy-status").textContent, /一部を送出.*聴取・了承は未確認.*送出状況は不明.*取り消せません/);
+control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"uncertain",uncertain:true,recovery_capable:false}});
+assert.match($("private-proxy-status").textContent, /取消は未確認.*自動再開できません/);
+control.receive(callStatus);
 $("private-proxy-input").value = "fixture A"; $("private-proxy-input").oninput();
 $("private-proxy-stage").click();
 assert.equal(control.sent.at(-1).action, "proxy-stage");
@@ -1076,15 +1100,59 @@ const historyCoverageCheck = (async () => {
     end_reason:"fixture",snapshot:"terminal",fields:{name:{state:"missing"},purpose:{state:"pending",value:"架空"},
       callback:{state:"refused"}}};
   const data = {call_record_id:record.call_record_id,status:"saved",coverage:savedCoverage,fragments:[]};
+  let historyResponse = {records:[],last_write_status:"none"}, historyReadFails = false, storageFails = false;
+  let legacyRecords = [];
   const page = {...context,document:fixture.document,window:{addEventListener() {}},fixtureRecord:record,
-    fetch:async url => { assert.equal(url, "/reception-transcript/fixture-history"); return {ok:true,json:async () => data}; }};
+    localStorage:{getItem() { if (storageFails) throw new Error("fixture unavailable"); return JSON.stringify(legacyRecords); }},
+    fetch:async url => {
+      if (url === "/reception-history") return historyReadFails ? {ok:false} : {ok:true,json:async () => historyResponse};
+      assert.equal(url, "/reception-transcript/fixture-history"); return {ok:true,json:async () => data};
+    }};
   vm.runInNewContext(script,page,{filename:"app-history-coverage-fixture.js",timeout:5000});
-  vm.runInNewContext("serverReceptionRecords = [fixtureRecord]; renderReceptionHistory([])",page);
+  await vm.runInNewContext("refreshReceptionHistory()",page);
+  const historyStatus = fixture.elements.get("history-status");
+  assert.equal(historyStatus.textContent, "受付履歴はまだありません。");
+  assert.equal(list.children.length, 0);
+  legacyRecords = [{id:"old-fictional",observedAt:"fixture-time",summary:"架空の以前の記録"}];
+  vm.runInNewContext("updateReceptionHistory()",page);
+  assert.equal(historyStatus.textContent, "現在の受付履歴は0件です。 以前の記録（このブラウザのみ）: 1件。");
+  assert.equal(list.children.length, 1);
+  historyResponse = {records:[record],last_write_status:"saved"};
+  legacyRecords.push({id:"fixture-history",observedAt:"fixture-time",summary:"重複"});
+  await vm.runInNewContext("refreshReceptionHistory()",page);
+  assert.equal(historyStatus.textContent, "受付履歴: 1件。 以前の記録（このブラウザのみ）: 1件。");
+  assert.doesNotMatch(historyStatus.textContent, /サーバー|重複/);
+  assert.equal(list.children.length, 2);
+  historyReadFails = true;
+  await vm.runInNewContext("refreshReceptionHistory()",page);
+  assert.match(historyStatus.textContent, /読み込めません.*前回.*再読み込み/);
+  assert.doesNotMatch(historyStatus.textContent, /まだありません/);
+  assert.equal(list.children.length, 2);
+  assert.equal(list.children[0].children[0].children.find(el => el.tagName === "LABEL").children[0].disabled, true);
+  historyReadFails = false;
+  await vm.runInNewContext("refreshReceptionHistory()",page);
+  assert.match(fixture.elements.get("history-action-status").textContent, /最新の保存内容を読み込みました/);
+  assert.equal(list.children[0].children[0].children.find(el => el.tagName === "LABEL").children[0].disabled, false);
+  storageFails = true;
+  vm.runInNewContext("updateReceptionHistory()",page);
+  assert.match(historyStatus.textContent, /受付履歴: 1件.*ブラウザ内の記録は読み取れないか/);
+  assert.equal(list.children.length, 1);
+  storageFails = false; legacyRecords = [];
+  historyResponse = {records:[],last_write_status:"failed"};
+  await vm.runInNewContext("refreshReceptionHistory()",page);
+  assert.match(historyStatus.textContent, /まだありません.*直近の保存は失敗/);
+  legacyRecords = [{id:"old-fictional",observedAt:"fixture-time",summary:"架空の以前の記録"}];
+  vm.runInNewContext("updateReceptionHistory()",page);
+  assert.match(historyStatus.textContent, /現在の受付履歴は0件.*直近の保存は失敗.*以前の記録/);
+  assert.equal(list.children.length, 1);
+  legacyRecords = [];
+  historyResponse = {records:[record],last_write_status:"saved"};
+  await vm.runInNewContext("refreshReceptionHistory()",page);
   const entry = list.children[0].children[0];
   const show = entry.children.find(el => el.textContent === "この通話のAI区間の会話文字を表示");
   const transcript = entry.children.at(-1);
   const guidance = entry.children.find(el => el.className === "history-reception-guidance");
-  assert.match(guidance.textContent, /未取得または確認待ち.*会話文字.*直接訂正できません/);
+  assert.match(guidance.textContent, /未取得または確認待ち.*会話文字.*受付内容を訂正できません/);
   await show.listeners.click();
   let note = transcript.children[0].textContent;
   assert.match(vm.runInNewContext("receptionProcessingText(undefined)", page), /処理理由は記録されていないか、この画面では未確認/);
@@ -1119,11 +1187,15 @@ const historyCoverageCheck = (async () => {
     connection_generation:1,ai_segment_id:"fixture-segment"}};
   vm.runInNewContext("serverReceptionRecords = [fixtureRecord]; renderReceptionHistory([])",page);
   const candidateEntry = list.children[0].children[0];
-  assert.equal(candidateEntry.children[1].textContent, "終話を観測");
+  assert.equal(candidateEntry.children[1].textContent, "通話の終了を記録");
   assert.doesNotMatch(candidateEntry.children[2].textContent, /fixture-history|通話ID|Rust|試験connector/);
-  assert.match(candidateEntry.children[2].textContent, /発信者確認済み.*AI候補・発信者未確認.*原文対応未確認/);
+  assert.match(candidateEntry.children[2].textContent, /相手が確認済み.*AI候補・相手未確認.*会話文字との一致は未確認/);
+  assert.equal(vm.runInNewContext(`receptionFieldLabel("確認済み: 架空", {origin:"ai",quote_alignment:"matched"})`, page),
+    "相手が確認済み（AI候補・会話文字と一致）: 架空");
+  assert.equal(vm.runInNewContext(`receptionFieldLabel("確認待ち: 架空", {origin:"ai",quote_alignment:"matched"})`, page),
+    "AI候補・相手未確認（会話文字と一致）: 架空");
   assert.match(candidateEntry.children.find(el => el.className === "history-reception-guidance").textContent,
-    /AI候補は発信者未確認.*会話文字.*対応状況の変更は受付項目の訂正ではありません/);
+    /AI候補は相手に確認されていません.*会話文字.*受付内容を訂正できません/);
   console.log("PASS: coverage observation JST, unknown values and saved/incomplete distinction in current and history views.");
 })();
 
@@ -1729,13 +1801,13 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#nav-history");
     await evaluate("document.querySelector('#history-list li details').open=true;true");
     assert.match(await text("#history-list"), /架空/);
-    assert.match(await text("#history-list"), /発信者確認済み.*AI候補・発信者未確認.*原文対応未確認/s);
+    assert.match(await text("#history-list"), /相手が確認済み.*AI候補・相手未確認.*会話文字との一致は未確認/s);
     await click(".history-transcript-button");
     await waitFor("document.querySelector('.history-transcript')?.innerText.includes('架空の搬入相談')", "synthetic transcript unavailable");
     assert.match(await text("#history-list"), /会話文字は保存済み/);
     await capture("ai-candidate-history.png", 1360, "#reception-history");
     await evaluate("(async()=>{window.failFixtureHistory=true;await refreshReceptionHistory();return true})()");
-    assert.match(await text("#history-status"), /最新の読出し未確認/);
+    assert.match(await text("#history-status"), /最新の履歴を読み込めません/);
     assert.match(await text("#history-list"), /架空/);
     assert.equal(await evaluate("document.querySelector('#history-list select').disabled"), true);
     await capture("history-unconfirmed-desktop.png", 1360, "#reception-history");
