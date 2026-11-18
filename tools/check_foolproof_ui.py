@@ -4,6 +4,7 @@ import sys
 sys.dont_write_bytecode = True
 import argparse
 import base64
+import json
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -152,6 +153,22 @@ def fixture(setup_connector=None):
                         raise
 
 
+
+def fixture_development_controls(driver, enabled=True):
+    # Explicitly exercise retained development controls only in this isolated
+    # test fixture; customer captures run without this temporary stylesheet.
+    driver.js("""
+      document.getElementById('fixture-development-controls')?.remove();
+      if (ENABLED) {
+        const style = document.createElement('style');
+        style.id = 'fixture-development-controls';
+        style.textContent = 'body[data-view=settings] #goal-phone,body[data-view=settings] #goal-try,body[data-view=settings] #goal-reception,body[data-view=settings] #dots-try,body[data-view=settings] #phone-setup,body[data-view=settings] #reception-setup,body[data-view=settings] #technical-info,body[data-view=settings] #api-mode,body[data-view=settings] label[for=api-mode],body[data-view=settings] #api-fields,body[data-view=settings] #api-status,body[data-view=reception] .workspace-content,body[data-view=reception] #technical-info,body[data-view=reception] .handoff-feedback,body[data-view=reception] .reception-panel .buttons,body[data-view=reception] #synthetic,body[data-view=reception] #stop {display:block!important}';
+        document.head.appendChild(style);
+      }
+      return true;
+    """.replace("ENABLED", "true" if enabled else "false"))
+
+
 def exercise_dots(output):
     """Public UI with an isolated nonbilling device fixture; no Dots or API."""
     class AudioFixture:
@@ -185,6 +202,7 @@ def exercise_dots(output):
             self.phase, self.confirmed, self.armed, self.reason = "idle", False, False, "所有した音声経路を解除しました。"
 
     with fixture() as (_console, server, driver):
+        fixture_development_controls(driver)
         fake = AudioFixture()
         server.setup.audio = fake
         driver.click("#nav-settings")
@@ -248,6 +266,7 @@ def exercise_dots(output):
         driver.click("#dots-prepare")
         lab.wait_for(lambda: fake.phase == "prepared", 5, "second preparation failed")
         driver.call("/refresh", {})
+        fixture_development_controls(driver)
         lab.wait_for(lambda: fake.phase == "idle" and fake.releases == 3, 5, "reload restarted or retained preparation")
         lab.check(server.setup.thread is None, "reload restarted runner")
         driver.click("#nav-settings")
@@ -267,7 +286,7 @@ def exercise_dots(output):
         driver.click("#dots-prepare")
         lab.wait_for(lambda: fake.arm_calls == before + 1 and server.setup.audio_owner is not None, 5, "prepared handoff not claimed")
         lab.check(server.setup.thread is None and fake.phase == "prepared", "claim unexpectedly started a runner")
-    print("PASS: public Dots setup fixture, refusal, duplicate, explicit route/manual steps, cancellation and reload; no actual Dots or API.")
+    print("PASS: fixture-only development Dots controls, refusal, duplicate, explicit route/manual steps, cancellation and reload; no actual Dots or API.")
 
 
 def exercise_pipewire_dots(original_sink):
@@ -284,6 +303,7 @@ def exercise_pipewire_dots(original_sink):
     writer = None
     try:
         with fixture(setup_connector=connector) as (_console, server, driver):
+            fixture_development_controls(driver)
             driver.click("#nav-settings")
             driver.click("#dots-try > summary")
             def fixture_arm(audio):
@@ -402,6 +422,9 @@ def exercise(output):
     with fixture() as (console, server, driver):
         driver.viewport(1360, 1000)
         driver.click("#nav-settings")
+        for selector in ("#goal-phone", "#goal-try", "#goal-reception", "#api-mode"):
+            lab.check(not driver.js("return document.querySelector(" + json.dumps(selector) + ").getClientRects().length"), "development control exposed in customer settings")
+        fixture_development_controls(driver)
         for selector, target in (("#goal-phone", "phone-setup"), ("#goal-ai", "api-panel"),
                                  ("#goal-try", "dots-try"), ("#goal-reception", "technical-info")):
             driver.click(selector)
@@ -427,7 +450,7 @@ def exercise(output):
         lab.wait_for(lambda: server.setup.snapshot()["phase"] == "prepared", 4, "public prepare failed")
         lab.check(driver.js("return document.querySelector('#api-key').value") == "", "submitted key not cleared")
         lab.check(driver.js("return document.querySelector('#api-start').disabled"), "unknown costs allowed a paid start")
-        lab.check("再入力だけでは解除されません" in driver.text("#api-start-reason"), "budget stop presented as an editable field")
+        lab.check("再入力で解消するとは限りません" in driver.text("#api-start-reason"), "budget stop presented as an editable field : " + driver.text("#api-start-reason"))
         lab.check(server.setup.thread is None, "configuration started the runner")
         driver.click("#api-cancel")
         lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 4, "prepared settings not cancelled")
@@ -436,21 +459,24 @@ def exercise(output):
                 driver.click(f"#{target}>summary")
         driver.js("const e=document.querySelector('#api-mode');e.value='mock';e.dispatchEvent(new Event('change'));return true")
         driver.click("#nav-reception")
+        fixture_development_controls(driver, False)
         for width, name in ((1360, "desktop"), (390, "narrow"), (320, "320")):
             driver.viewport(width, 1000)
             driver.js("scrollTo(0,0);return true")
             lab.check(driver.js("return document.documentElement.scrollWidth<=innerWidth"), "initial view overflows")
             lab.check(driver.js("const r=document.querySelector('#beginner-start').getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight&&!document.querySelector('#beginner-start').disabled"), "beginner action is not in the initial viewport")
-            lab.check("2026年11月16日23時59分59秒" in driver.text("#beginner-expiry") and
-                      "日本時間" in driver.text("#beginner-expiry"), "fixed price deadline missing")
+            expiry = driver.text("#beginner-expiry")
+            lab.check("有料" in expiry and "アプリ外" in expiry and "期限" not in expiry, "normal cost guidance missing or old trial deadline exposed")
             lab.check(driver.js("return document.body.dataset.view==='reception' && !document.querySelector('#api-panel').checkVisibility()"), "settings dominate initial view")
             lab.check(driver.js("return !document.querySelector('#technical-info').open"), "technical details dominate initial view")
             lab.check("synthetic-foolproof-key" not in driver.js("return document.body.innerText"), "fixture key exposed")
             save_capture_exclusive(output / f"after-first-{name}.png", base64.b64decode(driver.call("/screenshot")))
 
+        fixture_development_controls(driver)
+        driver.js("document.querySelector('#technical-info').open=true;return true")
         before = sum(event["kind"] == "着信" for event in console.events)
-        driver.click("#start")
-        driver.click("#start")
+        driver.js("document.querySelector('#start').click();return true")
+        driver.js("document.querySelector('#start').click();return true")
         lab.wait_for(lambda: driver.text("#call-state") == "模擬AI応対", 15, "public nonbilling trial did not reach AI")
         lab.check(sum(event["kind"] == "着信" for event in console.events) == before + 1, "double click started two calls")
         lab.check(driver.js("return document.querySelector('#start').disabled"), "second start still enabled")
@@ -465,7 +491,7 @@ def exercise(output):
         lab.check(driver.js("return document.querySelector('#handoff-status').checkVisibility()"), "handoff failure is hidden in technical details")
         lab.check("準備失敗" in driver.js("return document.querySelector('#call-panel').innerText"), "handoff failure not visible beside call controls")
         lab.check(driver.text("#call-state") == "模擬AI応対", "rejected preparation stopped AI")
-        lab.check("合成音声を準備" in driver.text("#handoff-reason"), "handoff remedy absent")
+        lab.check("自分で話す準備" in driver.text("#handoff-reason"), "handoff remedy absent")
         for width, name in ((1360, "desktop"), (390, "narrow")):
             driver.viewport(width, 1000)
             driver.js("document.querySelector('#call-panel').scrollIntoView();return true")
@@ -476,6 +502,7 @@ def exercise(output):
         driver.click("#correction")
         lab.wait_for(lambda: "確認待ち" in driver.text("#field-name"), 4, "correction state missing")
         driver.js("document.querySelector('#volume').value=0;document.querySelector('#volume').dispatchEvent(new Event('input'));return true")
+        driver.js("document.querySelector('#human-audio').open=true;return true")
         driver.click("#synthetic")
         lab.wait_for(lambda: "準備済み" in driver.text("#audio-status"), 10, "synthetic handoff media not ready")
         driver.click("#handoff")
@@ -500,12 +527,12 @@ def exercise(output):
         lab.check("終了" in driver.text("#journey-state"), "terminal summary not prominent")
         lab.check(not driver.js("return document.querySelector('#result').hidden"), "terminal result hidden")
         with patch.object(console, "prepare_media", side_effect=RuntimeError("synthetic startup failure")):
-            driver.click("#start")
+            driver.js("document.querySelector('#start').click();return true")
             lab.wait_for(lambda: driver.text("#call-state") == "媒体障害で終了", 8, "startup failure was not shown")
             lab.check("完了できません" in driver.text("#journey-state"), "failure not prominent")
             lab.check("確認" in driver.text("#journey-next"), "failure recovery instruction missing")
         lab.check(not list(console.workspace.glob("call-*")), "owned call resources remain")
-    print("PASS: public goal navigation, real form input, missing-field reasons, paid stop, initial 1360/390/320px images, double start, intake/correction, handoff, hangup and failure recovery. No real API or microphone.")
+    print("PASS: customer settings hide development controls; isolated development-control fixture checks forms, refusal, cancellation, mock calls, correction, handoff and failure recovery. No real API or microphone.")
 
 
 def main():
