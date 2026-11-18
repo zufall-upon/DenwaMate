@@ -741,6 +741,10 @@ class LiveContractTests(unittest.TestCase):
             self.assertIn("折り返しが必要なら氏名と用件の後で番号を一度だけ", instructions)
             self.assertIn("未取得や辞退でも繰り返さない", instructions)
             self.assertIn("取次・通知・発信・外部操作を行えると約束しない", instructions)
+            for text in ("未確認の項目だけをまとめて一度短く確認", "辞退済みの項目を再び復唱・確認しない",
+                         "訂正や追加があれば変更部分だけを確認", "相手の話を最後まで聞く",
+                         "受付更新と保存を待つ間", "アプリが締めを依頼するので、先に締めを重ねない"):
+                self.assertIn(text, instructions)
         self.assertEqual(paid["delegation"]["responses"]["max_output_tokens"], 1024)
         self.assertIn("input", paid)
 

@@ -1315,7 +1315,7 @@ if __name__ == "__main__":
                                'plan_registration': {'status': 'registered'},
                                'plan_conditions': api_budget.developer_plan_conditions('browser', private_proxy=True, technical_short=True, managed_response_stop=True)}}
             probe.check_ready(good)
-            for field, value in (('limit_usd', 30), ('pending_attempts', 1), ('allowed', False)):
+            for field, value in (('limit_usd', 29), ('pending_attempts', 1), ('allowed', False)):
                 changed = copy.deepcopy(good); changed['budget'][field] = value
                 with self.subTest(field=field), self.assertRaises(probe.ProbeError): probe.check_ready(changed)
             changed = copy.deepcopy(good); changed['budget']['plan_conditions']['elapsed'] = 300
@@ -1507,7 +1507,17 @@ if __name__ == "__main__":
                     self.assertIn('取消後の復帰、AIが私的事情を話さないことや', html)
                     self.assertIn('実APIでは未検証', html)
                     self.assertIn('観測用接続を1本追加', html)
-                    self.assertIn('累積30 USD以内', html)
+                    self.assertIn('id="api-cost-text"', html)
+                    self.assertIn('今回の接続に同意します', html)
+                    page = http.client.HTTPConnection('127.0.0.1', port, timeout=3)
+                    try:
+                        page.request('GET', '/app.js')
+                        script_response = page.getresponse()
+                        self.assertEqual(script_response.status, 200)
+                        script = script_response.read().decode('utf-8')
+                    finally:
+                        page.close()
+                    self.assertIn('累積30 USD以内', script)
                     self.assertNotIn('実APIでは利用停止中です', html)
                     with connect(origin.replace('http:', 'ws:') + '/setup', origin=origin, proxy=None) as setup:
                         token = json.loads(setup.recv(timeout=3))['token']
@@ -2680,6 +2690,7 @@ if __name__ == "__main__":
                 capture('blocked')
                 driver.click('#api-cancel')
                 app.lab.wait_for(lambda: server.setup.phase == 'idle', 5, 'cancel did not return to setup')
+                driver.click('#dots-try summary')
                 driver.click('#dots-prepare')
                 app.lab.wait_for(lambda: server.setup.audio.phase == 'prepared', 5, 'audio fixture not prepared')
                 driver.click('#dots-scan')
@@ -3877,7 +3888,7 @@ if __name__ == "__main__":
             entered, release, seen = threading.Event(), threading.Event(), []
             def runner(args, **_hooks):
                 seen.append((args.incoming_private_proxy, args.model, args.voice, args.backend_model,
-                             args.incoming_browser_audio))
+                             args.incoming_browser_audio, args.max_elapsed, args.max_usage_seconds))
                 entered.set()
                 if not release.wait(10):
                     raise RuntimeError('fixture did not release')
@@ -3930,8 +3941,12 @@ if __name__ == "__main__":
                         self.assertEqual(seen, [])
                         driver.click('#beginner-cost')
                         driver.click('#beginner-confirm-start')
-                        self.assertTrue(entered.wait(5))
-                        self.assertEqual(seen, [(False, 'gpt-live-1', 'harema', 'gpt-6-luna', True)])
+                        self.assertTrue(entered.wait(5), {
+                            'phase': server.setup.snapshot().get('phase'),
+                            'journey': driver.js("return document.querySelector('#journey-next').textContent"),
+                            'api': driver.js("return document.querySelector('#api-start-reason').textContent"),
+                            'actions': driver.js('return fixtureActions')})
+                        self.assertEqual(seen, [(False, 'gpt-live-1', 'harema', 'gpt-6-luna', True, 300.0, 420.0)])
                         self.assertEqual(driver.js('return fixtureMicRequests'), 0)
                         self.assertEqual(driver.js("return document.querySelector('#api-key').value"), '')
                         unavailable = driver.js("""
@@ -3941,7 +3956,7 @@ if __name__ == "__main__":
                               next:document.querySelector('#journey-next').textContent};
                         """)
                         self.assertTrue(unavailable['disabled'])
-                        self.assertIn('非公開の文字指示は利用できません', unavailable['next'])
+                        self.assertIn('相手役が用件を話せます', unavailable['next'])
                         self.assertNotIn('AIに指示できます', unavailable['next'])
                         for width in (1360, 390):
                             driver.viewport(width, 1000)
@@ -3954,7 +3969,7 @@ if __name__ == "__main__":
                                   fits:document.documentElement.scrollWidth <= innerWidth,
                                   next:document.querySelector('#journey-next').textContent};
                             """)
-                            self.assertIn('非公開の文字でAIに指示できます', projection.pop('next'))
+                            self.assertIn('必要に応じてAIに指示できます', projection.pop('next'))
                             self.assertEqual(projection, {'inside': True, 'view': 'reception', 'shown': True,
                                                           'enabled': True, 'fits': True})
                     finally:

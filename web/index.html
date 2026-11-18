@@ -3,12 +3,12 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>DenwaMate · ローカル音声PoC</title>
+  <title>DenwaMate · 受付</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/app.js" defer></script>
 </head>
 <body data-view="reception" data-call-active="false" data-work-active="false">
-  <header><div class="brand"><span class="mark" aria-hidden="true">D</span><div><strong>DenwaMate</strong><span class="subtitle">電話番の、つながる実験。</span></div></div><span id="mode-tag" class="tag">画面に接続しています</span></header>
+  <header><div class="brand"><span class="mark" aria-hidden="true">D</span><div><strong>DenwaMate</strong><span class="subtitle">受付と履歴</span></div></div><span id="mode-tag" class="tag">画面に接続しています</span></header>
   <nav class="workspace-nav" aria-label="画面の切り替え">
     <button id="nav-reception" type="button" aria-current="page">受付</button>
     <button id="nav-history" type="button">受付履歴</button>
@@ -20,35 +20,35 @@
   </div>
   <main>
     <section id="journey" class="panel journey" aria-labelledby="journey-title">
-      <p class="eyebrow">自分が相手役になって一件試す</p><h1 id="journey-title">AI受付を試す</h1>
+      <p class="eyebrow">RECEPTION</p><h1 id="journey-title">受付</h1>
       <div id="beginner-intro">
-      <p>自分が相手役としてマイクから用件を話し、AIが応対します。この試験では電話回線を使いません。会話では必要に応じて、試験用の折り返し先も確認します。終了後は受付結果とAI区間の会話文字の保存状態を確認できます。非公開の文字指示は詳細設定で別途許可する機能です。この開始では使いません。</p>
+      <p>このPCのマイクで相手役として話し、AIの受付を確認できます。終了後は結果を履歴で見られます。</p>
       <div id="beginner-expiry" class="notice">音声や受付処理は有料です。料金はアプリ外で管理してください。アプリは金額上限を保証しません。</div>
-      <p class="small">実電話の常用受付はまだ準備中です。電話の設定と実機での着信・聴取は確認されていません。</p>
+      <p class="small">実電話の接続・着信受付はまだ準備中です。</p>
       </div>
       <div class="next-state" role="status" aria-live="polite"><strong id="journey-state">画面に接続しています</strong><p id="journey-next">接続が終わるまでお待ちください。</p></div>
       <p id="beginner-key" class="small">キーの保存状態を確認中です。</p>
       <button id="beginner-key-settings" type="button" hidden>キーの設定を開く</button>
       <div class="buttons beginner-actions">
-        <button id="beginner-start" class="primary" aria-describedby="beginner-start-explanation" disabled>AI受付を始める前の確認へ</button>
+        <button id="beginner-start" class="primary" aria-describedby="beginner-start-explanation" disabled>このPCで会話する</button>
         <button id="beginner-mic" hidden>相手役のマイクを接続する</button>
         <button id="beginner-results" hidden>受付結果を見る</button>
-        <button id="start" aria-describedby="try-reason" disabled>非課金の模擬体験</button>
       </div>
-      <p id="try-reason" class="small">接続状況を確認中です。</p>
-      <p id="beginner-start-explanation">「AI受付を始める前の確認へ」では確認画面を開くだけで、接続や音声送信は始まりません。音声会話と受付内容をまとめる処理は有料です。非公開の文字指示や音声審査を使う場合も料金が生じます。</p>
+      <p id="beginner-start-explanation" class="small">開始前に利用条件と費用を確認します。</p>
+      <section id="recent-reception" class="recent-reception" hidden aria-label="未対応の受付">
+        <strong>未対応の受付</strong><p id="recent-reception-text"></p><button id="recent-history" type="button">履歴を見る</button>
+      </section>
       <div id="beginner-problem" class="notice" hidden>
         <p>直前の操作や保存の状態を確認してください。保持中の内容は控えられます。新しい試験は自動では始まりません。</p>
         <button id="beginner-acknowledge" type="button">内容を確認して開始画面へ戻る</button>
       </div>
       <section id="beginner-confirm" class="beginner-confirm" aria-labelledby="beginner-confirm-title" hidden>
         <h2 id="beginner-confirm-title">始める前の確認</h2>
-        <p>相手役のマイク音声をOpenAIのLiveへ送り会話します。受付内容をまとめるため、会話は管理されたResponses処理にも送られます。ブラウザのマイク許可は次の別操作で求められます。</p>
-        <p>この開始では非公開指示と追加の観測用接続を使いません。非公開指示は詳細設定で別途明示的に選ぶ機能です。AIが私的な事情を話さないことや相手の聴取は実APIでは未検証です。</p>
+        <p>マイク音声をOpenAIのLiveに送り、受付内容をまとめるため会話をResponsesにも送ります。マイク許可は次の操作で求められます。</p>
         <p id="beginner-call-conditions">gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。接続は今回の明示操作ごとに1回で、自動再接続しません。時間条件は設定を確認してください。</p>
         <label class="setup-check"><input id="beginner-terms" type="checkbox"> 今回の利用条件と相手役の音声を上記の処理に利用することを確認し、同意します</label>
         <label class="setup-check"><input id="beginner-cost" type="checkbox"> <span id="beginner-cost-text">音声会話と受付処理に料金が生じることを理解し、今回の接続に同意します</span></label>
-        <p class="small">アプリは金額の検算や超過検出をしません。</p>
+        <p class="small">料金はアプリ外で管理してください。金額の超過検出は行いません。</p>
         <div class="buttons"><button id="beginner-confirm-start" class="primary" disabled>同意して会話を始める</button><button id="beginner-back">戻る</button></div>
         <p id="beginner-confirm-reason" class="small"></p>
       </section>
@@ -65,7 +65,8 @@
         <h2 id="beginner-result-title">受付結果</h2>
         <p id="beginner-result-state"></p>
         <dl class="fields"><div><dt>氏名</dt><dd id="beginner-name">未取得</dd></div><div><dt>用件</dt><dd id="beginner-purpose">未取得</dd></div><div><dt>折り返し先</dt><dd id="beginner-callback">未取得</dd></div></dl>
-        <p id="beginner-save"></p><p id="beginner-transcript"></p>
+        <p id="beginner-save"></p><p id="beginner-transcript-brief"></p>
+        <details><summary>会話文字の保存について</summary><p id="beginner-transcript"></p></details>
         <label id="result-unsaved-review" class="setup-check" hidden><input id="result-unsaved-ack" type="checkbox"> 保存が未完了または未確認の内容を確認し、必要な内容を控えました</label>
         <button id="beginner-history">受付履歴を開く</button>
         <button id="beginner-reset" hidden>結果を確認して戻る</button>
@@ -177,15 +178,15 @@
     </details>
     <details id="reception-setup" class="panel setup-panel"><summary><strong>受付を始める</strong><span class="small">実電話の常用受付は準備中です</span></summary><p id="reception-start-reason">実番号の接続と、自然な会話での受付品質をまだ確認していません。常用の受付は開始できません。まず非課金で操作を試し、次に電話接続と実AIの動作を確認します。</p><button id="begin-reception" disabled aria-describedby="reception-start-reason">実電話の受付を始める（未対応）</button><p class="small"><a href="#phone-setup">電話の準備状況を見る</a> · <a href="#journey">非課金のお試しへ戻る</a></p></details>
     <div class="columns">
-      <section id="call-panel" class="panel call-panel"><div class="panel-heading"><h2>通話と会話</h2><span id="connection" class="pill">画面接続中…</span></div>
+      <section id="call-panel" class="panel call-panel"><div class="panel-heading"><h2>会話と受付内容</h2><span id="connection" class="pill">画面接続中…</span></div>
         <div class="call-state"><span id="state-dot" class="dot"></span><div><span class="label">現在の状態</span><h3 id="call-state">待機</h3></div></div>
         <div class="buttons call-actions"><div><button id="handoff" disabled aria-describedby="handoff-reason">人相当へ模擬交代</button><small id="handoff-reason">試験中に使えます。</small></div><div><button id="hangup" disabled aria-describedby="hangup-reason">終話</button><small id="hangup-reason">通話を終了します。</small></div><div><button id="stop" class="danger" disabled aria-describedby="stop-reason">試験停止</button><small id="stop-reason">準備中も中断できます。</small></div></div>
         <div class="handoff-feedback" role="status" aria-live="polite"><strong id="handoff-status">未要求</strong><small id="handoff-detail">操作の受理と媒体観測を分離</small></div>
-        <p id="action-message" role="status" aria-live="polite">起動した自分の試験通話だけを操作します。</p>
+        <p id="action-message" role="status" aria-live="polite"></p>
         <div class="conversation-and-intake">
         <section id="conversation" class="conversation" aria-label="AI区間の会話文字" hidden>
-          <div class="conversation-heading"><h3>AI区間の会話文字</h3><button id="clear-transcript" disabled>表示窓を消去</button></div>
-          <p class="small">発信者の認識文字とAIの生成文字です。受付結果や相手の聴取とは別です。</p>
+          <div class="conversation-heading"><h3>会話文字</h3><button id="clear-transcript" disabled>表示窓を消去</button></div>
+          <p class="small">AI応対中の認識・生成文字です。有人交代後の会話は記録されません。</p>
           <ol id="conversation-list" class="conversation-list" aria-label="会話文字の到着順"></ol>
           <p id="conversation-empty" class="small">表示できる会話文字はまだありません。</p>
           <p id="conversation-meta" class="small" role="status"></p>
@@ -197,8 +198,9 @@
         <label class="scenario-label" for="scenario">お試しの音声（着信前に選択）</label><select id="scenario"><option value="tone">トーン · 媒体の経路診断</option><option value="speech">日本語合成発話 · 一貫シナリオ</option></select><p id="scenario-hint" class="small">発信者530 Hz / 模擬AI660 Hz / 合成人側900 Hz</p>
         <div id="listen-box" class="audio-box" hidden><h3>電話なし試験の返答を再生</h3><p class="small">マイクを使わない再生専用です。途中からの音声のみで、聴取できたことは別途確認が必要です。人への交代とは別です。</p><button id="listen">返答を再生（マイクなし）</button><button id="listen-stop" disabled>再生を停止</button><span id="listen-status" role="status">未再生</span></div>
         <div id="external-box" class="audio-box" hidden><h3>発信者の音声</h3><p id="external-status" class="small"></p><p class="small">ブラウザの発信者用マイクは、有人交代で使う受付側マイクとは別です。ヘッドセットを使い、両役を同じ画面で同時に使わないでください。外部PCMを使う場合は従来の専用音路を使います。</p><button id="caller-microphone" type="button" disabled>発信者マイクを接続</button><button id="caller-stop" type="button" disabled>発信者マイクを解除</button><p id="caller-status" class="small">発信者マイクは未接続です。</p></div>
-        <div class="audio-box"><h3>交代する前に、こちらの音声を準備</h3><p id="audio-note">合成音声ならマイク許可なしで試せます。マイクは任意で、ヘッドホンを使ってください。入力はローカル模擬通話にだけ流れます。</p><div class="buttons"><button id="synthetic">合成音声を準備</button><button id="microphone">マイクを準備（任意）</button><button id="audio-stop" disabled>ブラウザ音声解除</button></div><label class="volume">再生音量 <input id="volume" type="range" min="0" max="0.5" step="0.01" value="0.06"> <span id="volume-value">6%</span></label><p id="volume-note" class="small">聴取は未確認。音量は控えめから。実ヘッドセット品質は未検証です。</p></div>
+        <details class="audio-box" id="human-audio"><summary>自分で話す準備（任意）</summary><p id="audio-note">合成音声ならマイク許可なしで試せます。マイクは任意で、ヘッドホンを使ってください。入力はローカル模擬通話にだけ流れます。</p><div class="buttons"><button id="synthetic">合成音声を準備</button><button id="microphone">マイクを準備（任意）</button><button id="audio-stop" disabled>ブラウザ音声解除</button></div><label class="volume">再生音量 <input id="volume" type="range" min="0" max="0.5" step="0.01" value="0.06"> <span id="volume-value">6%</span></label><p id="volume-note" class="small">聴取は未確認。音量は控えめから。実ヘッドセット品質は未検証です。</p></details>
         <details class="media-details"><summary>この通話の技術情報・音声診断</summary>
+          <p id="reception-diagnostic" class="small"></p>
           <p id="hangup-note" class="small">終話と試験停止は別の操作です。consoleサーバーは残ります。</p>
           <div class="engine-row"><span>Asterisk <b id="asterisk">停止</b></span><span>Rust <b id="rust">停止</b></span><span>媒体 <b id="media">未観測</b></span></div>
           <div class="metrics" aria-label="媒体の観測"><span>発信者→ブラウザ <b id="rx">0</b> frames</span><span>ブラウザ→発信者 <b id="tx">0</b> frames</span><span>Worklet再生処理 <b id="played">0</b> frames</span></div><p class="small media-note">媒体到達・再生処理の観測と、人が聞けたことは別です。ブラウザの聴取は未確認です。</p>
@@ -208,15 +210,15 @@
     <section id="result" class="panel timeline-panel" hidden><h2>この試験の終了結果</h2><p id="result-summary"></p><p class="small">次の試験開始までメモリ内で保持。音声認識・意味理解・人の聴取品質を証明する結果ではありません。</p></section>
     <div id="history-intro" class="panel">
       <p class="eyebrow">保存した受付</p><h1>受付履歴</h1>
-      <p>用件を選ぶと、確認した内容・会話文字・人の対応状況を見られます。保存状態と実際の聴取は別です。</p>
+      <p>用件を選んで内容を確認し、対応状況を管理できます。</p>
     </div>
     <details id="reception-history" class="panel setup-panel" open><summary><strong>保存した用件</strong><span class="small">ローカルサーバーとこのブラウザの記録</span></summary>
-      <p class="small">着信受付とAI区間で受信した会話文字は画面が閉じていても、このPCのローカルサーバーに別々に保存します。有人交代後の会話は記録されません。古いブラウザ内の記録も残し、由来を分けて表示します。暗号化や別端末との同期はありません。表示窓の消去では保存済みの会話文字や用件は消えません。保存・読出しに失敗した場合は終了結果を控えてください。</p>
-      <p class="small">対応状況は人が用件を管理するための印です。受付項目の確認、通話の終了、AIの受付成功や折り返しの実施を示すものではありません。サーバー保存分だけ変更できます。</p>
+      <p class="small">受付内容とAI応対中の会話文字はこのPCに保存します。有人交代後の会話は記録されません。</p>
       <button id="history-refresh" type="button">最新の履歴を読み込む</button>
       <p id="history-name-note" class="small">氏名は音声認識の表記です。漢字の指定がない場合、漢字は確認されていません。</p><p id="history-status" class="small" role="status">保存状態を確認中です。</p><p id="history-action-status" class="small" role="status"></p><ol id="history-list"></ol>
     </details>
     <details id="technical-info" class="panel setup-panel"><summary><strong>技術情報・診断</strong><span class="small">接続の内訳と試験記録</span></summary>
+    <button id="start" aria-describedby="try-reason" disabled>非課金の模擬体験</button><p id="try-reason" class="small">接続状況を確認中です。</p>
     <div id="local-note" class="local-note">外線発信なし<br>OpenAI接続なし<br>音声ファイル保存なし</div>
     <section class="status-grid" aria-label="現在の接続">
       <div class="status-card"><span class="label">電話の接続</span><strong id="phone-kind">模擬SIP</strong><small id="phone-detail">実Asterisk · 外線未接続</small></div>
@@ -226,7 +228,7 @@
     <section class="panel timeline-panel"><div class="panel-heading"><h2>この実験の時系列</h2><span class="small">最大60件 · 生音声は保存しません</span></div><ol id="timeline" class="timeline" aria-live="polite"></ol></section>
     </details>
     </details>
-    <footer><strong>今回確認済み：</strong>このWindows/WSL環境でのローカル画面起動。<strong>未確認：</strong>実AIによる受付成功と費用、本人のマイク・ヘッドセットでの音声入出力と聴取、固定HGW・携帯Bluetooth・既存番号を使う実電話、配布パッケージ。両電話経路の初版要件は維持しています。<br>AudioSocketとブラウザ橋渡しは交換可能なPoC方式で、最終製品方式や公開許可ではありません。</footer>
+    <footer>受付記録はこのPCに保存されます。音声は保存しません。</footer>
   </main>
 </body>
 </html>

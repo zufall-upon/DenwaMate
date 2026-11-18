@@ -95,6 +95,15 @@ function receptionFieldLabel(label, provenance) {
   }
   return label;
 }
+// Keep provenance in the saved record while presenting the confirmation
+// distinction, rather than its implementation details, in the work area.
+function customerFieldLabel(label, provenance) {
+  if (typeof label !== "string") return "未取得";
+  if (label.startsWith("確認済み:")) return label.replace("確認済み:", "相手が確認済み:");
+  if (label.startsWith("確認待ち:"))
+    return label.replace("確認待ち:", provenance?.origin === "ai" ? "AI候補・未確認:" : "確認待ち:");
+  return label;
+}
 function receptionReviewGuidance(fields, provenance = {}) {
   if (!fields || ["name", "purpose", "callback"].some(key => !fields[key] ||
       !["missing", "pending", "confirmed", "refused"].includes(fields[key].state)))
@@ -132,7 +141,10 @@ function renderReceptionHistory(records, browserUnavailable = false) {
     const label = (item, field) => !item ? "未確認" : item.state === "missing" ? "未取得" : item.state === "refused" ? "辞退" :
       receptionFieldLabel(`${item.state === "confirmed" ? "確認済み" : "確認待ち"}: ${item.value}`, record.candidate_provenance?.[field]);
     const entry = document.createElement("details"), heading = document.createElement("summary");
-    heading.textContent = `${record.observed_at} / ${label(record.fields?.name, "name")} / ${label(record.fields?.purpose, "purpose")}`;
+    const handling = handlingOf(record);
+    const compact = (item, field) => !item ? "未確認" : item.state === "missing" ? "未取得" : item.state === "refused" ? "辞退" :
+      customerFieldLabel(`${item.state === "confirmed" ? "確認済み" : "確認待ち"}: ${item.value}`, record.candidate_provenance?.[field]);
+    heading.textContent = `${coverageObservationTime(record.observed_at)} / ${compact(record.fields?.name, "name")} / ${compact(record.fields?.purpose, "purpose")} / ${handlingNames[handling.status]}`;
     entry.open = openEntries.has(record.call_record_id);
     time.textContent = `サーバー保存: ${record.observed_at} / ${source} / ${end} (${record.end_reason}) / ${snapshot}`;
     text.textContent = `通話ID: ${record.call_record_id} / 氏名: ${label(record.fields?.name, "name")} / 用件: ${label(record.fields?.purpose, "purpose")} / 折り返し先: ${label(record.fields?.callback, "callback")}`;
@@ -140,7 +152,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
     guidance.className = "history-reception-guidance";
     guidance.textContent = receptionReviewGuidance(record.fields, record.candidate_provenance || {});
     li.dataset.callId = record.call_record_id;
-    const handling = handlingOf(record), labelControl = document.createElement("label"), select = document.createElement("select"), save = document.createElement("button");
+    const labelControl = document.createElement("label"), select = document.createElement("select"), save = document.createElement("button");
     labelControl.textContent = historyNeedsRefresh ? `人の対応状況（前回読込: ${handlingNames[handling.status]}・最新未確認）` :
       `人の対応状況（保存済み: ${handlingNames[handling.status]}）`;
     select.setAttribute("aria-label", `通話 ${record.call_record_id} の人の対応状況`);
@@ -212,6 +224,14 @@ function renderReceptionHistory(records, browserUnavailable = false) {
   $("history-status").textContent = `サーバー: ${serverHistoryState} / ブラウザのみ: ${legacy.length}件（重複はサーバーを表示）${browserUnavailable ? " / ブラウザ内履歴は保存・読出し未確認。終了結果を控えてください。" : ""}`;
   $("history-action-status").textContent = historyNotice;
   $("history-refresh").disabled = historyBusy;
+  const unhandled = serverReceptionRecords.filter(record =>
+    record.end_reason !== "reception-active" && handlingOf(record).status === "unhandled");
+  $("recent-reception").hidden = historyNeedsRefresh || unhandled.length === 0;
+  const recent = unhandled.at(-1);
+  $("recent-reception-text").textContent = recent ?
+    `${unhandled.length}件 · ${customerFieldLabel(recent.fields?.purpose?.state === "confirmed" ?
+      "確認済み: " + recent.fields.purpose.value : recent.fields?.purpose?.state === "pending" ?
+      "確認待ち: " + recent.fields.purpose.value : "用件未取得", recent.candidate_provenance?.purpose)}` : "";
 }
 function updateReceptionHistory(summary, text) {
   let records = [], browserUnavailable = false;
@@ -346,7 +366,7 @@ function renderConversation(s) {
     const first = group.parts[0], ms = typeof first.start_ms === "number" ? `約 ${(first.start_ms / 1000).toFixed(1)}秒` : "時刻未確認";
     li.className = group.speaker; li.dataset.groupId = `${identity}/${group.segment}/display-${index}`;
     li.dataset.groupStart = first.arrival_sequence; li.dataset.segment = group.segment;
-    label.className = "conversation-label"; label.textContent = `${group.speaker === "caller" ? "発信者 · 認識入力" : "AI · 生成発話"} / ${ms} / AI区間`;
+    label.className = "conversation-label"; label.textContent = `${group.speaker === "caller" ? "相手" : "AI"} / ${ms}`;
     bubble.className = "conversation-bubble";
     for (const part of group.parts) {
       const fragment = document.createElement("span"); fragment.dataset.sequence = part.arrival_sequence;
@@ -470,9 +490,9 @@ function render(s) {
   $("step-human").textContent = humanLabel;
   $("audio-note").textContent = live ? "合成音声ならマイク許可なしで試せます。任意のマイクは明示操作と許可が必要です。交代後の入力はこの着信の相手へ流れます。" : "合成音声ならマイク許可なしで試せます。マイクは任意で、ヘッドホンを使ってください。入力はローカル模擬通話にだけ流れます。";
   $("phone-kind").textContent = incoming ? (s.incoming_technology === "Local" ? "ローカル模擬着信" : `${s.incoming_technology} 着信`) : "模擬SIP";
-  $("reception-kind").textContent = incoming ? (live ? (s.reception_mode === "responses" ? (injected ? "（ローカル模擬Responses提案・Rust状態）" : "（Responses提案・Rust状態）") : "（構造化受付は未接続）") : "（模擬backend提案・Rust状態）") : "（架空テキスト投入）";
-  $("reception-note").textContent = (live ? "受付状態は未確認や誤りを含み得ます。有人区間の録音・文字起こしはしません。" : "音声認識・実AIの結果ではありません。確認待ち・訂正・辞退の状態を試します。有人区間の録音・文字起こしはしません。") +
-    (incoming ? " " + receptionProcessingText(privateProxyIdentity(s) ? s.delegation_observation : null) : "");
+  $("reception-kind").textContent = incoming && live && !injected ? "" : "（架空データ）";
+  $("reception-note").textContent = incoming && live && !injected ? "確認待ちの項目は、内容を確かめて対応してください。" : "これは架空データです。";
+  $("reception-diagnostic").textContent = incoming ? receptionProcessingText(privateProxyIdentity(s) ? s.delegation_observation : null) : "";
   $("hangup-note").textContent = incoming ? "終話＝対象channelの終了を観測。PJSIPのBYE応答は受入側では未観測。試験停止は自分の単回受入を中断します。" : "終話＝BYE応答を確認。試験停止＝処理中も自分の試験通話を中断。どちらもconsoleサーバーは残ります。";
   if (incoming && s.scenario) {
     $("scenario").value = s.scenario;
@@ -494,7 +514,7 @@ function render(s) {
   $("media").textContent = s.ai_packets || s.human.to_browser ? "フレーム観測" : "未観測";
   $("rx").textContent = s.human.to_browser; $("tx").textContent = s.human.from_browser; $("played").textContent = s.human.played_frames;
   for (const name of ["name", "purpose", "callback"])
-    $("field-" + name).textContent = receptionFieldLabel(s.fields[name], s.candidate_provenance?.[name]);
+    $("field-" + name).textContent = customerFieldLabel(s.fields[name], s.candidate_provenance?.[name]);
   const active = !["idle", "ended", "fault"].includes(s.state);
   $("scenario").disabled = active || pending;
   $("start").disabled = incoming || !connected || pending || active;
@@ -540,6 +560,7 @@ function renderJourney(s = lastStatus) {
   const callView = !incoming && !active && (setupPhase !== "idle" || setupBusy) ? null : s;
   document.body.dataset.callView = String(!!callView);
   document.body.dataset.callDetails = String(active || !!callView?.transcript);
+  document.body.dataset.resultOpen = String(!$("beginner-result").hidden);
   const humanDisconnected = callView?.state === "human" && !callView.human?.ready;
   const handoffFailed = callView?.state === "handoff-failed";
   const endUnconfirmed = endObservationUnconfirmed(callView);
@@ -547,6 +568,7 @@ function renderJourney(s = lastStatus) {
   const preparationFailed = callView?.state === "mock-ai" && callView.handoff?.startsWith("準備失敗");
   const canTry = !!s && !incoming && connected && !pending && !active && setupPhase === "idle" && !setupBusy &&
     !beginnerError && !setupFailure && $("beginner-confirm").hidden;
+  document.body.dataset.confirming = String(!$("beginner-confirm").hidden);
   // ConsoleSwitch permits only mock stop while a separate setup is prepared.
   // Recompute here as either the setup or the call channel may arrive first.
   $("handoff").disabled = !connected || pending || s?.state !== "mock-ai" || mockPreparationOverlap;
@@ -590,7 +612,7 @@ function renderJourney(s = lastStatus) {
       "「接続を中止する」でこの画面の準備を中止できます。" :
       "この画面からは開始や取消ができません。準備した画面で状態を確認してください。";
     const usedNote = usedExternalSlot ? "中止しても使用済みの単回枠は戻りません。" : "";
-    return `${$("api-start-reason").textContent} ${ownerAction} ${usedNote} ${preparedNavigation} 準備が解除され、ほかの条件が整ってボタンが有効なら、受付の「非課金の模擬体験」を使えます。`;
+    return `${$("api-start-reason").textContent} ${ownerAction} ${usedNote} ${preparedNavigation} 準備が解除され、条件が整ってボタンが有効なら、設定の技術情報から「非課金の模擬体験」を使えます。`;
   };
   $("beginner-start").hidden = stoppable || reviewBeforeStart || problem || !$("beginner-confirm").hidden;
   $("beginner-start").disabled = !connected || !setupToken || !s || stoppable || reviewBeforeStart || problem;
@@ -619,7 +641,7 @@ function renderJourney(s = lastStatus) {
     blockedExternalSlot ? $("api-start-reason").textContent :
     !hasKey ? "先にキーの設定が必要です。" : !ready ? "画面と現在の試験状態を確認してください。" :
     "両方を確認してから開始できます。開始後にブラウザのマイク許可が必要です。";
-  let state = "まだ会話は始まっていません", next = "「AI受付を始める前の確認へ」で条件を確認できます。";
+  let state = "会話はまだ始まっていません", next = "「このPCで会話する」から始められます。";
   if (!connected || !setupToken) {
     state = "画面との接続を確認できません";
     next = "接続が切れても会話が終わったとは限りません。画面を開き直して状態を確認してください。";
@@ -657,7 +679,7 @@ function renderJourney(s = lastStatus) {
       "受付結果や会話文字を処理中です。「受付結果を見る」で現在の状態を確認できます。" :
       "「受付結果を見る」で内容と保存状態を確認してください。";
     if (rearmed) {
-      state = "次の受付を待っています";
+      state = "次の会話を始められます";
       next = (callView?.state === "fault" ?
         "前の通話は媒体障害で終了しました。結果の保存と回収は確認済みです。" : "") +
         "直前の結果は「受付結果を見る」から確認できます。次の会話は自分で開始するまで接続しません。";
@@ -665,7 +687,7 @@ function renderJourney(s = lastStatus) {
     if (!incoming && setupPhase === "idle") {
       state = endUnconfirmed ? "模擬体験の終話は未確認です" : "模擬体験は終了しました";
       next = "模擬の結果は「受付結果を見る」へ。 " + (blockedExternalSlot ?
-        $("api-start-reason").textContent : "相手役の声で試す場合は「AI受付を始める前の確認へ」を押してください。");
+        $("api-start-reason").textContent : "「このPCで会話する」から次の会話を始められます。");
     }
   } else if (stoppable) {
     const localCallerLive = !!callerBinding && !!callerStream?.getTracks().some(track => track.readyState === "live");
@@ -673,9 +695,9 @@ function renderJourney(s = lastStatus) {
         (!browserCallerSelected || localCallerLive)) {
       const privateNote = s.private_proxy?.selected === false ||
         (privateProxyIdentity(s) === proxyIdentity && proxySelectedAuthoritative === false) ?
-        "この通話では非公開の文字指示を選択していません。" : privateProxyReady(s) ? "本人は非公開の文字でAIに指示できます。" :
-        s.private_proxy?.available ? "非公開指示の操作状況は指示欄を確認してください。" : "現在、非公開の文字指示は利用できません。";
-      state = "会話中です"; next = `相手役が用件を話せます。${privateNote}終わるときは「会話を終える」を押してください。`;
+        "" : privateProxyReady(s) ? "必要に応じてAIに指示できます。" :
+        s.private_proxy?.available ? "AIへの指示は指示欄で状態を確認してください。" : "";
+      state = "AIが応対中です"; next = `相手役が用件を話せます。${privateNote}`;
     } else if (browserCallerSelected && s?.external_caller?.ready && !localCallerLive) {
       state = "マイクの接続を確認できません"; next = "音声が途切れた可能性があります。会話を終了し、接続状態を確認してください。";
     } else if (!incoming && (callView?.state === "mock-ai" || (setupPhase === "prepared" && active))) {
@@ -698,7 +720,7 @@ function renderJourney(s = lastStatus) {
     if (blockedExternalSlot) next += ` ${$("api-start-reason").textContent}`;
   } else if (setupPhase === "idle" && blockedExternalSlot) {
     state = "AI受付を開始できません";
-    next = `${$("api-start-reason").textContent} 上の「受付履歴」「設定」を開けます。受付の「非課金の模擬体験」は、ほかの条件が整いボタンが有効なら使えます。`;
+    next = `${$("api-start-reason").textContent} 上の「受付履歴」「設定」を開けます。`;
   } else if (price !== "valid") {
     state = "会話は未開始です"; next = "価格根拠の期限切れ・不明のため、今は開始できません。同意しても解除されません。";
   }
@@ -718,15 +740,13 @@ function renderJourney(s = lastStatus) {
     setupPhase === "prepared" ? (active ?
       "準備と別のお試しの状態を確認してください。画面を切り替えても準備は中止されません。" :
       "この準備では会話はまだ始まっていません。画面を切り替えても準備は中止されません。") :
-    "画面を切り替えても、この試験は続きます。";
+    "画面を切り替えても会話は続きます。";
   $("beginner-problem").hidden = !problem;
   $("beginner-acknowledge").disabled = stoppable || !connected || !setupToken || setupPhase !== "idle";
-  const liveMode = incoming && s?.incoming_mode === "live";
-  $("mode-tag").textContent = state + (liveMode ?
-    (s.connector_kind === "injected-test" ? " · ローカル試験・非課金" : " · 実API接続要求") : "");
+  $("mode-tag").textContent = state;
   $("try-reason").textContent = canTry ? "合成音と架空データの模擬体験です。" : "試験中は二重に開始できません。";
   $("journey-link").href = "#call-panel"; $("journey-link").textContent = "通話と停止操作へ";
-  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? "先に下の「合成音声を準備」。未準備の交代要求は拒否されます。" : "こちらの音声は準備済みです。交代するとAIへの送信を止めます。";
+  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? "相手役と同じマイクは同時に使えません。交代には別の音声準備が必要です。" : "下の「自分で話す準備」から音声を準備してください。") : "こちらの音声は準備済みです。交代するとAIへの送信を止めます。";
   $("hangup-reason").textContent = !active ? "通話が始まると使えます。" : pending ? "操作の完了を待つか、試験停止を選んでください。" : "この通話を通常の手順で終了します。";
   if (mockPreparationOverlap) {
     $("handoff-reason").textContent = $("hangup-reason").textContent =
@@ -734,8 +754,12 @@ function renderJourney(s = lastStatus) {
   }
   $("stop-reason").textContent = !active ? "動作中の試験はありません。" : "準備中・処理中も自分の試験を中断できます。";
   for (const name of ["name", "purpose", "callback"])
-    $("beginner-" + name).textContent = receptionFieldLabel(callView?.fields?.[name] || callView?.summary?.fields?.[name] || "未取得", callView?.candidate_provenance?.[name]);
-  $("beginner-result-state").textContent = terminal ? state : "会話はまだ終了していません。";
+    $("beginner-" + name).textContent = customerFieldLabel(callView?.fields?.[name] || callView?.summary?.fields?.[name] || "未取得", callView?.candidate_provenance?.[name]);
+  const endedObserved = callView?.summary?.channel_observation ?
+    callView.summary.channel_observation.ended === true : callView?.summary?.sip_bye_confirmed === true;
+  $("beginner-result-state").textContent = !terminal ? "会話はまだ終了していません。" :
+    callView?.state === "fault" && endedObserved ? "会話を正常に終了できませんでした。" :
+    !endedObserved || endUnconfirmed ? "会話の終了は未確認です。" : "会話は終了しました。";
   $("beginner-save").textContent = !incoming ? "この受付の保存状態は確認できません。" :
     s.history_save === "saved" ? (s.summary ? "受付結果は保存されました。項目ごとの確認状態もご覧ください。" : "会話中の内容は保存済みですが、終了後の結果はまだ確認できません。") :
     s.history_save === "saving" ? "受付結果を保存中です。まだ保存完了ではありません。" :
@@ -752,6 +776,9 @@ function renderJourney(s = lastStatus) {
     open: "AI区間の会話文字を記録中です。保存はまだ完了していません。", incomplete: "AI区間の会話文字の保存は未完了で、欠落の可能性があります。",
     failed: "AI区間の会話文字の保存に失敗しました。", "not-attempted": "AI区間の会話文字は保存されていません。"})[callView?.transcript_save] || "AI区間の会話文字の保存状態は確認できません。";
   $("beginner-transcript").textContent = `${transcriptSave}${callView?.transcript_coverage || callView?.transcript_save ? transcriptCoverageText(callView.transcript_coverage) : ""}${callView?.transcript_save === "saved" ? " 音声や実際の聴取の証明ではありません。" : ""}`;
+  $("beginner-transcript-brief").textContent = ({saved: "会話文字：保存済み", open: "会話文字：保存中",
+    incomplete: "会話文字：保存未完了", failed: "会話文字：保存に失敗",
+    "not-attempted": "会話文字：未保存"})[callView?.transcript_save] || "会話文字：保存状態は未確認";
   $("beginner-history").textContent = callView?.history_save === "saved" ?
     "受付履歴で保存内容を確認" : "受付履歴を確認（今回の保存は未確認）";
 }
@@ -774,6 +801,7 @@ function showWorkspace(view) {
 for (const name of ["reception", "history", "settings"])
   $("nav-" + name).onclick = () => showWorkspace(name);
 $("activity-return").onclick = () => { showWorkspace("reception"); $("journey").scrollIntoView(); };
+$("recent-history").onclick = () => { showWorkspace("history"); $("reception-history").scrollIntoView(); };
 $("beginner-acknowledge").onclick = () => {
   if ($("beginner-acknowledge").disabled) return;
   beginnerError = ""; setupFailure = false; renderJourney();
@@ -1348,7 +1376,9 @@ $("beginner-confirm-start").onclick = () => {
   $("api-mode").value = "live"; $("api-fields").hidden = false;
   $("api-source").value = "browser-pcm"; $("api-model").value = "gpt-live-1"; $("api-voice").value = "harema";
   $("api-backend").value = "responses"; $("api-backend-model").value = "gpt-6-luna";
-  const legacyTrial = setupBudget?.mode === "external-self-confirmation";
+  // The injected test backend still requires bounded fixture timing. The
+  // ordinary browser-user-operation route remains unbounded by trial limits.
+  const legacyTrial = setupTestBackend || setupBudget?.mode === "external-self-confirmation";
   $("api-elapsed").value = legacyTrial ? "300" : "0"; $("api-usage").value = legacyTrial ? "420" : "0";
   shortTimingPrevious = {};
   // The beginner route never inherits a previous detailed-mode opt-in.

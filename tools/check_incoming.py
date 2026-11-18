@@ -4106,7 +4106,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.session, driver.bidi_url = caps["sessionId"], caps["capabilities"]["webSocketUrl"]
                     driver.viewport(1360, 1100)
                     driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
-                    lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "normal UI unavailable")
+                    lab.wait_for(lambda: driver.js("return document.querySelector('#connection').textContent.includes('接続済み')"),
+                                 8, "normal UI unavailable")
                     # Reuse the public browser fixture's oscillator-backed
                     # MediaStream; never call the physical getUserMedia.
                     self.assertEqual(driver.js("""
@@ -4125,7 +4126,20 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     """), "ok")
                     lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-start').disabled"),
                                  8, "normal start unavailable")
+                    self.assertEqual(driver.text("#beginner-start"), "このPCで会話する")
+                    self.assertIn("実電話", driver.text("#beginner-intro"))
+                    self.assertEqual(driver.js("return document.querySelector('#start').getClientRects().length"), 0)
                     self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (0, 0))
+                    def capture_screen(label):
+                        if os.environ.get("DENWAMATE_TRANSIENT_CAPTURES") != "1":
+                            return
+                        capture_dir = lab.PRIVATE / "captures"
+                        capture_dir.mkdir(mode=0o700, exist_ok=True)
+                        path = capture_dir / ("customer-" + label + "-" + uuid.uuid4().hex + ".png")
+                        driver.js("scrollTo(0,0);return true")
+                        save_capture_exclusive(path, base64.b64decode(driver.call("/screenshot")))
+                        print("FICTIONAL_CUSTOMER_CAPTURE=" + str(path), flush=True)
+                    capture_screen("start")
 
                     def start_call(number):
                         try:
@@ -4194,12 +4208,69 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         finally:
                             manager.close()
 
+                    def complete_second_with_correction_and_refusal(console):
+                        """Use the advertised semantic tool and the owned browser caller, not an API."""
+                        engine, commands, peer = wires[1].engine, captures[1], console.call["ai"]
+                        def emit(event): engine.emit(event)
+                        def say(text, speaker="caller"):
+                            emit({"type": "session.input_transcript.delta" if speaker == "caller" else "session.output_transcript.delta",
+                                  "delta": text, "start_ms": 1, "end_ms": 2})
+                            lab.wait_for(lambda: peer.ai.transcript_snapshot() and
+                                         peer.ai.transcript_snapshot()[-1]["text"] == text, 3, "fixture text missing")
+                        def response(event):
+                            emit({"type": "response.event", "delegation_id": "finish-fictional", "event": event})
+                        def propose(tool, field, operation, value, revision, evidence, question="", refresh=False):
+                            version = None
+                            if refresh:
+                                peek = propose(tool + "-context", field, "review", "", revision, evidence)
+                                version = peek["context"]["version"]
+                            args = dict(field=field, operation=operation, value=value, revision=revision,
+                                        evidence=evidence, question=question, context_version=version)
+                            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                                "call_id": tool, "name": "record_reception_update",
+                                "arguments": json.dumps(args, ensure_ascii=False)}})
+                            def output():
+                                return next((json.loads(item["item"]["output"]) for item in commands
+                                             if item.get("item", {}).get("call_id") == tool), None)
+                            lab.wait_for(lambda: output() is not None, 6, "fixture receipt missing: " + tool)
+                            return output()
+                        emit({"type": "session.delegation.created", "delegation": {"id": "finish-fictional", "target": "responses"}})
+                        response({"type": "response.created", "response": {"id": "finish-fictional-response"}})
+                        correction = "用件は請求書の相談に訂正します。急ぎません。折り返し先はお伝えしません。"
+                        say(correction)
+                        changed = propose("correct-purpose", "purpose", "set", "請求書の相談。急ぎません", 1, correction)
+                        self.assertEqual((changed["status"], changed["reception_complete"]), ("applied", False))
+                        refused = propose("refuse-callback", "callback", "refuse", "", 0, correction)
+                        self.assertEqual((refused["status"], refused["fields"]["callback"], refused["reception_complete"]),
+                                         ("applied", "辞退", False))
+                        self.assertIsNone(console.reception_finish_request)
+                        say("お名前と訂正後のご用件は、こちらでよろしいですか。", "assistant")
+                        answer = "はい、その内容でお願いします。"
+                        say(answer)
+                        for field, value, revision in (("name", "架空の水野", 1), ("purpose", "請求書の相談。急ぎません", 2)):
+                            result = propose("confirm-" + field, field, "confirm", value, revision, answer,
+                                             "名前と訂正後の用件", refresh=True)
+                            self.assertEqual((result["status"], result["reception_complete"]), ("applied", False), result)
+                        result = propose("review-finish", "purpose", "review", "", 2, answer, refresh=True)
+                        self.assertTrue(result["reception_complete"], result)
+                        lab.wait_for(lambda: any(c["type"] == "session.commentary.append" and
+                                                 c.get("event_id", "").startswith("reception_end_")
+                                                 for c in commands), 6, "short ending not requested")
+                        self.assertEqual(sum(c["type"] == "session.commentary.append" and
+                                             c.get("event_id", "").startswith("reception_end_") for c in commands), 1)
+                        say("受付を承りました。お電話ありがとうございました。", "assistant")
+                        emit({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\x80" * 320).decode()})
+                        response({"type": "response.completed", "response": {"id": "finish-fictional-response", "output": []}})
+
                     first = start_call(1)
                     reception(1, "架空の若月", "会議の相談")
+                    lab.wait_for(lambda: "確認待ち" in driver.text("#field-name") or "未確認" in driver.text("#field-name"),
+                                 8, "first candidate not rendered")
+                    capture_screen("active")
                     first_binding = dict(first.status()["binding"])
                     first_nonce = owner_starts[0][1]
                     remote_end(first)
-                    lab.wait_for(lambda: "次の受付を待っています" in driver.text("#journey-state"),
+                    lab.wait_for(lambda: "次の会話を始められます" in driver.text("#journey-state"),
                                  30, "normal first call did not rearm in the real UI")
                     self.assertEqual(server.setup.snapshot()["result"]["reason"], "channel-ended")
                     self.assertEqual(first.summary["end_reason"], "channel-ended")
@@ -4210,6 +4281,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (1, 1))
                     self.assertFalse(driver.js("return document.querySelector('#beginner-start').hidden"))
                     self.assertFalse(driver.js("return document.querySelector('#beginner-results').hidden"))
+                    lab.wait_for(lambda: not driver.js("return document.querySelector('#recent-reception').hidden"),
+                                 8, "unhandled receipt not shown")
+                    self.assertIn("会議の相談", driver.text("#recent-reception-text"))
                     self.assertNotIn("synthetic-key", driver.js("return document.body.innerText"))
                     with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
                         records = json.load(reply)["records"]
@@ -4220,13 +4294,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         archived = json.load(reply)
                     self.assertEqual(archived["status"], "saved")
                     self.assertIn("架空の若月です", [part["text"] for part in archived["fragments"]])
+                    capture_screen("next")
                     if os.environ.get("DENWAMATE_TRANSIENT_CAPTURES") == "1":
-                        capture_dir = lab.PRIVATE / "captures"
-                        capture_dir.mkdir(mode=0o700, exist_ok=True)
-                        path = capture_dir / ("normal-public-next-waiting-" + uuid.uuid4().hex + ".png")
-                        driver.js("scrollTo(0,0);return true")
-                        save_capture_exclusive(path, base64.b64decode(driver.call("/screenshot")))
-                        print("FICTIONAL_NORMAL_NEXT_WAITING_CAPTURE=" + str(path), flush=True)
+                        driver.click("#beginner-results")
+                        capture_screen("result")
+                        driver.click("#beginner-history")
+                        lab.wait_for(lambda: "架空の若月" in driver.text("#history-list"), 5, "fictional history missing")
+                        capture_screen("history")
+                        driver.click("#nav-reception")
 
                     second = start_call(2)
                     second_binding = dict(second.status()["binding"])
@@ -4263,17 +4338,23 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     wires[0].engine.emit({"type": "session.input_transcript.delta",
                                           "delta": "古い架空イベント", "start_ms": 1, "end_ms": 2})
                     reception(2, "架空の水野", "資料の相談")
+                    visible = driver.js("return document.body.innerText")
+                    for diagnostic in ("Python console", "架空の受付例を投入", "操作の受理と媒体観測を分離", "媒体の経路診断"):
+                        self.assertNotIn(diagnostic, visible)
+                    lab.wait_for(lambda: "確認待ち" in driver.text("#field-name") or "未確認" in driver.text("#field-name"),
+                                 8, "unconfirmed candidate not rendered")
                     self.assertNotIn("古い架空イベント",
                                      [part["text"] for part in second.status()["transcript"]["fragments"]])
-                    remote_end(second)
+                    complete_second_with_correction_and_refusal(second)
                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 30, "second call did not rearm")
-                    self.assertEqual(second.summary["end_reason"], "channel-ended")
+                    self.assertEqual(second.summary["end_reason"], "reception-complete")
                     self.assertEqual(second.history_save, "saved")
                     with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
                         records = json.load(reply)["records"]
                     second_saved = next(item for item in records if item["call_record_id"] == second_binding["call_record_id"])
                     self.assertEqual((second_saved["end_status"], second_saved["fields"]["name"]["value"],
-                                      second_saved["fields"]["purpose"]["value"]), ("ended", "架空の水野", "資料の相談"))
+                                      second_saved["fields"]["purpose"]["value"]), ("ended", "架空の水野", "請求書の相談。急ぎません"))
+                    self.assertEqual(second_saved["fields"]["callback"]["state"], "refused")
                     with urlopen(f"http://127.0.0.1:{port}/reception-transcript/{second_binding['call_record_id']}", timeout=3) as reply:
                         second_archive = json.load(reply)
                     self.assertEqual(second_archive["status"], "saved")
@@ -4292,7 +4373,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     boundary_binding = dict(boundary.status()["binding"])
                     original_note = boundary.note_finish_request
                     boundary_faults = []
-                    lab.wait_for(lambda: driver.text("#journey-state") == "会話中です",
+                    lab.wait_for(lambda: driver.text("#journey-state") == "AIが応対中です",
                                  8, "boundary call not yet rendered as active")
                     def disconnect_before_gate(call, reason, source, trigger=None):
                         original_note(call, reason, source, trigger)
@@ -4311,7 +4392,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(boundary.summary["end_reason"], "media-fault")
                     self.assertEqual(boundary.summary["media_diagnostic"]["first_error"], boundary_faults[0])
                     self.assertTrue(boundary.media_fault_precedes_finish())
-                    lab.wait_for(lambda: "次の受付を待っています" in driver.text("#journey-state"),
+                    lab.wait_for(lambda: "次の会話を始められます" in driver.text("#journey-state"),
                                  10, "saved and recovered fault did not rearm")
                     recovered = server.setup.snapshot()
                     self.assertEqual((recovered["phase"], recovered["result"]["reason"]), ("idle", "media-fault"))
@@ -4343,7 +4424,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-results').hidden") and
                                  not driver.js("return document.querySelector('#beginner-reset').hidden"),
                                  8, "failed result not displayed")
-                    self.assertNotIn("次の受付を待っています", driver.text("#journey-state"))
+                    self.assertNotIn("次の会話を始められます", driver.text("#journey-state"))
                     driver.click("#beginner-results")
                     self.assertFalse(driver.js("return document.querySelector('#result-unsaved-review').hidden"))
                     self.assertTrue(driver.js("return document.querySelector('#beginner-reset').disabled"))
@@ -4378,7 +4459,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(server.setup.snapshot()["phase"], "finished")
                     lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-results').hidden"),
                                  8, "unconfirmed cleanup not rendered")
-                    self.assertNotIn("次の受付を待っています", driver.text("#journey-state"))
+                    self.assertNotIn("次の会話を始められます", driver.text("#journey-state"))
                     self.assertTrue(driver.js("return document.querySelector('#beginner-start').hidden"))
                     self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (5, 5))
                     driver.js("testOsc.stop();testOscContext.close();return true")
@@ -9108,7 +9189,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
             caller.close()
 
     def test_reception_saved_announcement_controls_end_over_websocket(self):
-        for case in ("sent", "interrupted", "unsent", "preceding-audio", "discarded", "save-failed", "incomplete-callback", "landline-callback", "corrected-callback", "short-name-purpose"):
+        for case in ("sent", "refused", "interrupted", "additional", "unsent", "preceding-audio", "discarded", "save-failed", "incomplete-callback", "landline-callback", "corrected-callback", "short-name-purpose"):
             with self.subTest(case=case):
                 caller, manager, exercised, stopped = AudioCaller(silent=True), None, False, threading.Event()
                 commands = []
@@ -9172,6 +9253,15 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         return
                     for field, value, statement in (("name", "青木", "青木です"), ("purpose", "見積もり", "見積もりです"),
                                                     ("callback", "09012345678", "09012345678です")):
+                        if field == "callback" and case == "refused":
+                            statement = "折り返し先はお伝えしません"
+                            say("折り返し先はどうされますか。", "assistant")
+                            say(statement)
+                            say("承知しました。", "assistant")
+                            propose("callback-refuse", "callback", "refuse", "", 0, statement)
+                            final = output("callback-refuse")
+                            self.assertEqual((final["status"], final["fields"]["callback"]), ("applied", "辞退"), final)
+                            continue
                         if field == "callback" and case == "incomplete-callback":
                             # A literal candidate can retain punctuation/space;
                             # this is still an incomplete ten-digit mobile.
@@ -9224,8 +9314,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertTrue(final["reception_complete"])
                     lab.wait_for(lambda: any(item["type"] == "session.commentary.append" for item in commands), 4,
                                  "saved receipt did not request the ending announcement")
-                    if case == "interrupted":
-                        say("あ、訂正があります")
+                    if case in {"interrupted", "additional"}:
+                        say("あ、訂正があります" if case == "interrupted" else "追加でお願いがあります")
                         lab.wait_for(lambda: console.reception_closing == "interrupted", 3, "interruption not observed")
                         self.assertIsNotNone(console.call)
                     else:
@@ -9236,16 +9326,21 @@ class IncomingAcceptanceTests(unittest.TestCase):
                             lab.wait_for(lambda: peer.output_to_bridge_bytes > before, 2, "preceding output missing")
                             time.sleep(0.12)
                         say("受付を承りました。お電話ありがとうございました。", "assistant")
-                        if case in {"sent", "discarded"}:
+                        if case in {"sent", "refused", "discarded"}:
+                            serial = console.reception_finish_serial
+                            console.request_reception_finish(peer)
+                            self.assertEqual(console.reception_finish_serial, serial,
+                                             "assistant output must not cause a second closing for the same caller turn")
+                            self.assertEqual(sum(item["type"] == "session.commentary.append" for item in commands), 1)
                             previous = int(console.media()["output_dropped"])
-                            size = 320 if case == "sent" else 50000
+                            size = 320 if case in {"sent", "refused"} else 50000
                             entered, release = threading.Event(), threading.Event()
                             real_save = console.history_store.save
                             def hold_terminal(record):
                                 entered.set()
                                 if not release.wait(5): raise OSError('terminal receipt fixture timeout')
                                 return real_save(record)
-                            patcher = patch.object(console.history_store, 'save', side_effect=hold_terminal) if case == 'sent' else None
+                            patcher = patch.object(console.history_store, 'save', side_effect=hold_terminal) if case in {'sent', 'refused'} else None
                             if patcher: patcher.start()
                             try:
                                 emit({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\x80" * size).decode()})
@@ -9258,12 +9353,15 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                 self.assertTrue(entered.wait(6), 'terminal save did not begin')
                                 self.assertEqual((console.state, console.ending, console.status()['history_save']),
                                                  ('ended', 'reception-complete', 'saving'))
-                                self.assertEqual(console.history_store.read()[0]['end_status'], 'unconfirmed')
+                                def this_receipt():
+                                    return next(row for row in console.history_store.read()
+                                                if row['call_record_id'] == console.call_record_id)
+                                self.assertEqual(this_receipt()['end_status'], 'unconfirmed')
                                 release.set()
                                 lab.wait_for(lambda: console.history_save == 'saved' and
-                                             console.history_store.read()[0]['end_status'] == 'ended',
+                                             this_receipt()['end_status'] == 'ended',
                                              5, 'terminal receipt not saved')
-                                self.assertEqual(console.history_store.read()[0]["end_status"], "ended")
+                                self.assertEqual(this_receipt()["end_status"], "ended")
                                 # Model the external media reporting a failure
                                 # only after the intentional close and save.
                                 console.note_media_failure('managed-audio', 'managed-audio-failed')
@@ -9274,13 +9372,13 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         else:
                             time.sleep(1.2)
                             self.assertIsNotNone(console.call, "text without output must not end the call")
-                    if case != "sent":
+                    if case not in {"sent", "refused"}:
                         stopped.set()
                 try:
                     code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "20"], observe, stopped)
                     self.assertTrue(exercised)
                     self.assertEqual(code, 0, result)
-                    if case == "sent":
+                    if case in {"sent", "refused"}:
                         self.assertEqual((result['reason'], result['end_reason']),
                                          ('reception-complete', 'reception-complete'))
                         self.assertIsNone(result['media_diagnostic']['first_error'])

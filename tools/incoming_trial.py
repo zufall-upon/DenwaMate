@@ -227,6 +227,7 @@ class IncomingConsole(app.Console):
         self.reception_finish_serial = 0
         self.reception_finish_request = None
         self.reception_finish_thread = None
+        self.reception_finish_attempt = None
         self.no_response = {'state': 'not-started', 'prompt': 'not-requested', 'ending': 'not-requested',
                             'interpretation': 'local-output-observation-not-listening'}
         self.context = INCOMING_CONTEXTS[technology]
@@ -1281,10 +1282,18 @@ class IncomingConsole(app.Console):
             if (not call or call["ai"] is not peer or getattr(self, "proxy_busy", False) or not self.reception_snapshot or self.history_save != "saved" or
                     not self.reception_ready(call['control_port'])):
                 return
+            # A repeated receipt for unchanged caller input and fields must not
+            # request another closing, even if the first announcement was
+            # unconfirmed. A new caller turn may supersede it.
+            observation = peer.completion_observation()
+            caller_sequence = max((event[1] for event in observation["timeline"] if event[0] == "caller"), default=0)
+            attempt = (self.reception_identity, copy.deepcopy(self.reception_snapshot["fields"]), caller_sequence)
+            if self.reception_finish_attempt == attempt:
+                return
+            self.reception_finish_attempt = attempt
             self.reception_finish_serial += 1
             self.reception_finish_request = {"serial": self.reception_finish_serial, "call": call,
-                "fields": copy.deepcopy(self.reception_snapshot["fields"]),
-                "transcript_count": peer.ai.transcript_count}
+                "fields": attempt[1], "transcript_count": peer.ai.transcript_count}
             self.reception_closing = "pending"
             if self.reception_finish_thread and self.reception_finish_thread.is_alive():
                 return
@@ -1413,7 +1422,7 @@ class IncomingConsole(app.Console):
                     text = "".join(item[2] for item in events if item[0] == "assistant")
                     interval = peer.text_output_context(text, events)
                     if ("承りました" in text and "ありがとう" in text and interval is not None and
-                            time.monotonic() - observation["last_output_send"] >= 0.8):
+                            time.monotonic() - observation["last_output_send"] >= 1.2):
                         first, last = interval["output_first"], interval["output_last"]
                         try:
                             output = lab.send_control(call["control_port"], f"ROUTPUT {self.reception_identity} {first} {last}")

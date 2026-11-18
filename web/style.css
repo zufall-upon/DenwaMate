@@ -70,3 +70,51 @@ body[data-review-result="true"] #try-reason { display:none; }
   .activity-banner .buttons { flex-shrink:0; }
   .activity-banner button { padding:8px; }
 }
+
+/* The work area shows the customer's current task. Diagnostic and fixture
+   controls remain in the implementation, not on the normal reception view. */
+body[data-view="reception"] #mode-notice,
+body[data-view="reception"] #connection,
+body[data-view="reception"] .handoff-feedback,
+body[data-view="reception"] #call-panel .steps,
+body[data-view="reception"] .scenario-label,
+body[data-view="reception"] #scenario,
+body[data-view="reception"] #scenario-hint,
+body[data-view="reception"] #listen-box,
+body[data-view="reception"] #external-box,
+body[data-view="reception"] .media-details,
+body[data-view="reception"] .reception-panel > .buttons,
+body[data-view="reception"] .reception-panel > p:last-child,
+body[data-view="reception"] #conversation-meta,
+body[data-view="reception"] .conversation-details,
+body[data-view="reception"] #clear-transcript,
+body[data-view="reception"] #stop,
+body[data-view="reception"] #stop-reason { display:none; }
+body[data-view="reception"][data-result-open="true"] .workspace-content > .columns { display:none; }
+body[data-confirming="true"] #beginner-intro,
+body[data-confirming="true"] .next-state,
+body[data-confirming="true"] #beginner-key,
+body[data-confirming="true"] #beginner-key-settings,
+body[data-confirming="true"] #beginner-start-explanation,
+body[data-confirming="true"] #recent-reception,
+body[data-work-active="true"] #recent-reception,
+body[data-work-active="true"] #beginner-key,
+body[data-result-open="true"] #beginner-intro,
+body[data-result-open="true"] #beginner-start-explanation,
+body[data-result-open="true"] #recent-reception { display:none; }
+#action-message:empty { display:none; }
+#human-audio summary { cursor:pointer; font-weight:650; }
+#human-audio > p { margin-top:10px; }
+.journey { padding:28px; }
+.journey h1 { margin-bottom:6px; }
+.next-state { padding:16px 18px; margin:18px 0; border-radius:10px; background:#eef7f3; }
+.next-state p { margin:4px 0 0; }
+.beginner-actions .primary { min-height:48px; padding:11px 24px; }
+.conversation-and-intake .reception-panel { border:1px solid var(--line); }
+.beginner-result .fields { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:14px; }
+.beginner-result details { margin-bottom:14px; }
+.recent-reception { margin-top:20px; padding:16px; border:1px solid var(--line); border-radius:10px; }
+.recent-reception[hidden] { display:none; }
+.recent-reception p { margin:5px 0 10px; }
+body[data-view="reception"] .call-actions > div:has(#stop) { display:none; }
+@media(max-width:700px) { .journey { padding:20px; } .call-actions { grid-template-columns:repeat(2,minmax(0,1fr)); } .beginner-result .fields { grid-template-columns:1fr; } }

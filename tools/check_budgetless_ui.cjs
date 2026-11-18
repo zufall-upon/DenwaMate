@@ -82,19 +82,17 @@ vm.runInNewContext("Date.now = () => Date.parse('2026-11-16T14:00:00Z')", contex
 const $ = id => { assert(elements.has(id), `missing required element: ${id}`); return elements.get(id); };
 assert(![...elements.keys()].some(id => id === "api-budget" || id.startsWith("budget-")));
 assert(!html.includes("API利用額を照合する"));
-assert.match(html, /自分が相手役になって一件試す/);
-assert.match(html, /自分が相手役としてマイクから用件を話し/);
-assert.match(html, /音声会話と受付内容をまとめる処理は有料です。非公開の文字指示や音声審査を使う場合も料金が生じます/);
+assert.match(html, /このPCで会話する/);
+assert.match(html, /このPCのマイクで相手役として話し/);
+assert.match(html, /音声や受付処理は有料.*料金はアプリ外で管理/);
 assert.match(html, /今回の接続に同意します/);
 assert.match(html, /アプリは金額超過を検出せず/);
 assert.doesNotMatch(html, /2026年11月16日23時59分59秒（日本時間）/);
-assert.match(html, /電話回線を使いません/);
-assert.match(html, /試験用の折り返し先も確認/);
-assert.match(html, /終了後は受付結果とAI区間の会話文字の保存状態/);
-assert.match(html, /「AI受付を始める前の確認へ」では確認画面を開くだけで、接続や音声送信は始まりません/);
-assert.match(html, /音声会話と受付内容をまとめる処理は有料/);
-assert.match(html, /今回確認済み：<\/strong>このWindows\/WSL環境でのローカル画面起動/);
-assert.match(html, /未確認：<\/strong>実AIによる受付成功と費用、本人のマイク・ヘッドセットでの音声入出力と聴取/);
+assert.match(html, /実電話の接続・着信受付はまだ準備中/);
+assert.match(html, /終了後は結果を履歴で見られます/);
+assert.match(html, /開始前に利用条件と費用を確認/);
+assert.match(html, /マイク音声をOpenAIのLiveに送り.*会話をResponsesにも送ります/);
+assert.match(html, /有人交代後の会話は記録されません/);
 assert(html.indexOf('id="private-proxy"') < html.indexOf('id="other-features"'),
   "private controls must be reachable without opening detailed settings");
 assert.match(html, /実APIでは指示がクラウドへ届きます/);
@@ -112,6 +110,10 @@ assert.equal($("api-model").value, "gpt-live-1");
 assert.equal($("api-voice").value, "harema");
 assert.equal($("api-backend").value, "responses");
 assert.equal($("api-backend-model").value, "gpt-6-luna");
+assert.equal(vm.runInNewContext(`customerFieldLabel("確認待ち: 架空", {origin:"ai", quote_alignment:"unverified"})`, context), "AI候補・未確認: 架空");
+assert.equal(vm.runInNewContext(`customerFieldLabel("確認済み: 架空", {origin:"ai"})`, context), "相手が確認済み: 架空");
+assert.equal(vm.runInNewContext(`customerFieldLabel("辞退", {})`, context), "辞退");
+assert.equal(vm.runInNewContext(`customerFieldLabel("未取得", {})`, context), "未取得");
 
 const setup = Socket.instances.find(socket => socket.url.endsWith("/setup"));
 assert(setup);
@@ -735,7 +737,7 @@ $("api-private-proxy").checked = true; // A later selection does not enable this
 control.receive(unavailableCall);
 assert.equal($("private-proxy").hidden, true, "unselected private controls must stay hidden");
 assert.equal($("private-proxy-input").disabled, true);
-assert.match($("journey-next").textContent, /非公開の文字指示を選択していません/);
+assert.match($("journey-next").textContent, /相手役が用件を話せます/);
 assert.doesNotMatch($("journey-next").textContent, /AIに指示できます/);
 
 // Only the call-bound control channel gets the fixture text. Stage, cancel and
@@ -747,14 +749,14 @@ $("api-private-proxy").checked = false; // An enabled call remains enabled after
 control.receive(callStatus);
 assert.equal($("private-proxy").hidden, false);
 assert.equal($("private-proxy-input").disabled, false);
-assert.match($("journey-next").textContent, /非公開の文字でAIに指示できます/);
+assert.match($("journey-next").textContent, /必要に応じてAIに指示できます/);
 $("private-proxy-input").value = "fixture A"; $("private-proxy-input").oninput();
 $("private-proxy-stage").click();
 assert.equal(control.sent.at(-1).action, "proxy-stage");
 assert.equal(control.sent.at(-1).revision, 0);
 assert.equal(control.sent.at(-1).text, "fixture A");
 assert.equal($("private-proxy-input").disabled, true);
-assert.match($("journey-next").textContent, /非公開指示の操作状況/);
+assert.match($("journey-next").textContent, /AIへの指示は指示欄で状態を確認/);
 assert.doesNotMatch($("journey-next").textContent, /AIに指示できます/);
 control.receive({type:"result",ok:true});
 control.receive({...callStatus,private_proxy:{selected:true,available:true,revision:1,state:"pending",uncertain:false}});
@@ -929,17 +931,18 @@ control.receive({...coverageCall,state:"ended",history_save:"saved",transcript_s
   delegation_observation:processingObservation,
   summary:{channel_observation:{ended:true},end_reason:"fixture",old_ai_gated:true,ai_finalization:"closed",
     fields:idleStatus.fields,identifiers:{call_record_id:"fixture-coverage-call"}}});
-assert.match($("reception-note").textContent, /保留 2件、拒否 1件、適用 0件/);
-assert.match($("reception-note").textContent, /根拠が複数に一致/);
-assert.match($("reception-note").textContent, /現在の各項目の状態や保存成功とは別/);
-assert.doesNotMatch($("reception-note").textContent, /fixture-do-not-display/);
+assert.match($("reception-diagnostic").textContent, /保留 2件、拒否 1件、適用 0件/);
+assert.match($("reception-diagnostic").textContent, /根拠が複数に一致/);
+assert.match($("reception-diagnostic").textContent, /現在の各項目の状態や保存成功とは別/);
+assert.doesNotMatch($("reception-diagnostic").textContent, /fixture-do-not-display/);
+assert.doesNotMatch($("reception-note").textContent, /保留 2件|拒否 1件/);
 assert.match($("beginner-save").textContent, /未取得または確認待ち.*直接訂正することはできません/);
 control.receive({...coverageCall,binding:null,state:"ended",history_save:"saved",transcript_save:"saved",
   delegation_observation:processingObservation,
   summary:{channel_observation:{ended:true},end_reason:"fixture",old_ai_gated:true,ai_finalization:"closed",
     fields:idleStatus.fields,identifiers:{call_record_id:"fixture-coverage-call"}}});
-assert.match($("reception-note").textContent, /処理理由は記録されていないか、この画面では未確認/);
-assert.doesNotMatch($("reception-note").textContent, /保留 2件/);
+assert.match($("reception-diagnostic").textContent, /処理理由は記録されていないか、この画面では未確認/);
+assert.doesNotMatch($("reception-diagnostic").textContent, /保留 2件/);
 vm.runInNewContext("pendingProxySelection = true", context);
 control.close();
 assert.equal(vm.runInNewContext("pendingProxySelection", context), false);
@@ -997,10 +1000,10 @@ let normalCapture;
   setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle",key_state:"saved",budget:normal,browser_user_budget:normal,
     rearmed_binding:{call_record_id:"old-call",connection_generation:6}});
   assert.equal(el("beginner-start").hidden, true, "a stale rearm must not release the current result");
-  assert.doesNotMatch(el("journey-state").textContent, /次の受付を待っています/);
+  assert.doesNotMatch(el("journey-state").textContent, /次の会話を始められます/);
   setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle",key_state:"saved",budget:normal,browser_user_budget:normal,
     rearmed_binding:{call_record_id:"fixture-private-call",connection_generation:7}});
-  assert.match(el("journey-state").textContent, /次の受付を待っています/);
+  assert.match(el("journey-state").textContent, /次の会話を始められます/);
   assert.equal(el("beginner-start").hidden, false);
   assert.equal(el("beginner-start").disabled, false);
   assert.equal(el("beginner-results").hidden, false);
@@ -1014,7 +1017,7 @@ let normalCapture;
   controlPage.receive({...callStatus,state:"fault",history_save:"saved",transcript_save:"saved",
     summary:{channel_observation:{ended:true},end_reason:"media-fault",
       identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
-  assert.match(el("journey-state").textContent, /次の受付を待っています/);
+  assert.match(el("journey-state").textContent, /次の会話を始められます/);
   assert.match(el("journey-next").textContent, /媒体障害.*保存と回収は確認済み/);
   assert.equal(el("beginner-start").hidden, false);
   assert.equal(el("beginner-results").hidden, false);
@@ -1266,9 +1269,8 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     assert.match(await text("#journey-next"), /期限.*開始できません/);
     assert.match(await text("#beginner-expiry"), /期限.*切れ/);
     assert.match(await text("#beginner-expiry"), /2026年11月16日23時59分59秒.*日本時間/);
-    assert.equal(await text("#beginner-start"), "AI受付を始める前の確認へ");
-    assert.match(await text("#beginner-start-explanation"), /「AI受付を始める前の確認へ」では確認画面を開くだけ.*接続や音声送信は始まりません/);
-    assert.equal(await evaluate("getComputedStyle(document.querySelector('#beginner-start-explanation')).fontSize === getComputedStyle(document.body).fontSize"), true);
+    assert.equal(await text("#beginner-start"), "このPCで会話する");
+    assert.match(await text("#beginner-start-explanation"), /開始前に利用条件と費用を確認/);
     assert.match(await text("#beginner-key"), /保存済み/);
     assert.equal(await evaluate("document.body.dataset.view"), "reception");
     assert.equal(await evaluate("document.querySelector('#nav-reception').getAttribute('aria-current')"), "page");
@@ -1474,9 +1476,14 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#beginner-terms"); await click("#beginner-confirm-start");
     assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length"), 0, "missing cost confirmation started preparation");
     await click("#beginner-back");
-    assert.equal(await evaluate("document.querySelector('#start').getClientRects().length > 0"), true);
+    assert.equal(await evaluate("document.querySelector('#start').getClientRects().length"), 0);
     assert.equal(await evaluate("document.querySelector('#start').disabled"), false);
+    assert.equal(await evaluate("document.querySelector('#try-reason').getClientRects().length"), 0);
+    await click("#nav-settings");
+    await evaluate("document.querySelector('#technical-info').open=true;true");
+    assert.equal(await evaluate("document.querySelector('#start').getClientRects().length > 0"), true);
     assert.equal(await evaluate("document.querySelector('#try-reason').getClientRects().length > 0"), true);
+    await click("#nav-reception");
     // The existing nonbilling mock console stays at setup phase idle after
     // hangup. Its retained result must not strand the beginner journey.
     await evaluate(`fixture.emit({state:"ended",
@@ -1585,23 +1592,22 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
         fragments:[{speaker:"assistant",ai_segment_id:"a",arrival_sequence:1,start_ms:1000,end_ms:2000,text:"ご用件を伺います。"},
                    {speaker:"caller",ai_segment_id:"b",arrival_sequence:2,start_ms:3000,end_ms:4000,text:"架空の用件です。"}]},
       fields:{name:"確認済み: 架空",purpose:"確認待ち: 用件",callback:"未取得"}});true`);
-    assert.match(await text("#journey-state"), /会話中/);
+    assert.match(await text("#journey-state"), /応対中/);
     assert.equal(await evaluate("document.body.dataset.view"), "reception");
     assert.equal(await evaluate("document.querySelector('#private-proxy').closest('#journey') !== null"), true);
     assert.equal(await evaluate("document.querySelector('#private-proxy').hidden"), true);
     assert.equal(await evaluate("document.querySelector('#private-proxy-input').disabled"), true);
     assert.equal(await evaluate("document.querySelector('#call-panel').getClientRects().length > 0"), true);
-    assert.equal(await evaluate("document.querySelector('#mode-notice').getClientRects().length > 0"), true);
+    assert.equal(await evaluate("document.querySelector('#mode-notice').getClientRects().length"), 0);
     assert.equal(await evaluate("document.querySelector('#hangup').disabled"), false);
     assert.equal(await evaluate("document.querySelector('#stop').disabled"), false);
-    assert.match(await text("#journey-next"), /非公開の文字指示を選択していません/);
+    assert.match(await text("#journey-next"), /相手役が用件を話せます/);
     assert.doesNotMatch(await text("#journey-next"), /AIに指示できます/);
-    assert.match(await text("#journey-next"), /「会話を終える」/);
     assert.match(await text("#beginner-stop"), /会話を終える/);
     assert.equal(await evaluate("document.querySelector('#beginner-start').hidden"), true);
     assert.equal(await evaluate("document.querySelector('#beginner-start-explanation').getClientRects().length"), 0);
     await assertHeaderState("conversation");
-    assert.match(await text("#mode-tag"), /ローカル試験.*非課金/);
+    assert.equal(await text("#mode-tag"), await text("#journey-state"));
     await evaluate(`fixture.control.onmessage({data:JSON.stringify({...fixture.status,
       binding:{call_record_id:"fixture-old-call",connection_generation:1,owner:"ai"},
       fields:{name:"古い通話",purpose:"古い用件",callback:"未取得"}})});
@@ -1617,7 +1623,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     const actionsBeforeNav = await evaluate("fixture.actions.filter(x=>x.message.action!=='status').length");
     await click("#nav-settings");
     assert.equal(await evaluate("document.querySelector('#beginner-stop').getClientRects().length > 0"), true);
-    assert.match(await text("#activity-state"), /会話中/);
+    assert.match(await text("#activity-state"), /応対中/);
     await click("#nav-history");
     assert.equal(await evaluate("document.querySelector('#beginner-stop').getClientRects().length > 0"), true);
     assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action!=='status').length"), actionsBeforeNav);
@@ -1654,6 +1660,8 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#beginner-results");
     assert.equal(await evaluate("document.querySelector('#beginner-result').getClientRects().length > 0"), true);
     assert.match(await text("#beginner-save"), /まだ保存されていません/);
+    assert.match(await text("#beginner-transcript-brief"), /未完了/);
+    await click("#beginner-result details summary");
     assert.match(await text("#beginner-transcript"), /未完了/);
     assert.match(await text("#beginner-purpose"), /確認待ち/);
     assert.equal(await evaluate("document.querySelector('#private-proxy').hidden"), true);
@@ -1662,6 +1670,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await capture("ended-unsaved-desktop.png");
     await evaluate(`fixture.emit({history_save:"failed",transcript_save:"failed"});true`);
     assert.match(await text("#beginner-save"), /失敗/);
+    assert.match(await text("#beginner-transcript-brief"), /失敗/);
     assert.match(await text("#beginner-transcript"), /失敗/);
     assert.equal(await evaluate("document.querySelector('#beginner-reset').disabled"), true);
     assert.equal(await evaluate("document.querySelector('#api-reset').disabled"), true);
@@ -1703,8 +1712,8 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await evaluate(`fixture.emit({fields:{name:"確認済み: 架空",purpose:"確認待ち: 架空の搬入相談",callback:"辞退"},
       candidate_provenance:{purpose:{origin:"ai",quote_alignment:"unverified",revision:1,
         connection_generation:1,ai_segment_id:"fixture"}}});true`);
-    assert.match(await text("#beginner-purpose"), /AI候補・発信者未確認.*原文対応未確認/);
-    assert.match(await text("#beginner-name"), /発信者確認済み/);
+    assert.match(await text("#beginner-purpose"), /AI候補・未確認/);
+    assert.match(await text("#beginner-name"), /確認済み/);
     await capture("saved-desktop.png");
     await click("#beginner-reset");
     await evaluate("fixture.holdMic=true;true");
