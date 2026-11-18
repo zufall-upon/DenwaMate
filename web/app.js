@@ -750,6 +750,14 @@ function renderJourney(s = lastStatus) {
   $("beginner-mic").disabled = $("caller-microphone").disabled;
   document.body.dataset.precall = String(browserCallerSelected && !s?.external_caller?.ready &&
     !targetStoppable && $("hangup").disabled && !["ended", "fault", "human", "handoff-failed"].includes(s?.state));
+  // Only hide the empty pre-call card when the status positively establishes
+  // that it contains no reception or conversation to preserve.
+  const noFields = !!s?.fields && ["name", "purpose", "callback"].every(name => s.fields[name] === "未取得");
+  const noTranscript = !s?.transcript || (Array.isArray(s.transcript.fragments) &&
+    s.transcript.fragments.length === 0 && s.transcript.received_count === 0 && s.transcript.late_count === 0);
+  document.body.dataset.emptyPrecall = String(document.body.dataset.precall === "true" &&
+    noFields && noTranscript && !s?.summary && $("private-proxy").hidden &&
+    !$("private-proxy-input").value.trim() && !stagedProxy);
   $("beginner-results").hidden = !terminal || !$("beginner-result").hidden;
   $("journey-history").hidden = stoppable || !$("beginner-confirm").hidden || !$("beginner-result").hidden;
   $("beginner-results").setAttribute("aria-expanded", String(!$("beginner-result").hidden));

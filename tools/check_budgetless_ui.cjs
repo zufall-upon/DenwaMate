@@ -410,6 +410,19 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
   callPage.receive({...live,state:"ending"});
   assert.equal(el("hangup").disabled, true);
   assert.equal(el("stop").disabled, false);
+  assert.equal(f.document.body.dataset.showEmergency, "true");
+  const endingSocketCount = Socket.instances.length;
+  el("stop").click();
+  assert.equal(Socket.instances.length, endingSocketCount + 1);
+  const endingStop = Socket.instances.at(-1);
+  endingStop.onopen();
+  assert.deepEqual(endingStop.sent[0], {action:"stop",...live.binding});
+  endingStop.receive({type:"result",ok:true});
+  callPage.receive({...live,state:"ending",target_attached:false});
+  assert.equal(f.document.body.dataset.showEmergency, "false");
+  assert.equal(el("stop").disabled, true);
+  el("stop").click();
+  assert.equal(Socket.instances.length, endingSocketCount + 1);
   const sent = callPage.sent.length;
   el("hangup").click();
   assert.equal(callPage.sent.length, sent);
@@ -1278,6 +1291,24 @@ let normalCapture;
   normalCapture = {prepare, start};
   setupPage.receive({type:"setup",action:"start",ok:true,phase:"running",run_nonce:"normal-nonce",budget:normal});
   assert.match(el("beginner-call-conditions").textContent, /通常利用では会話時間・応答回数の上限を設けません/);
+  const preparing = {...callStatus,state:"starting",target_attached:false,fields:idleStatus.fields,
+    private_proxy:{selected:false,available:false,revision:null,state:"unavailable",uncertain:false},
+    external_caller:{available:true,ready:false,counts:{}},transcript:null,summary:null};
+  controlPage.receive(preparing);
+  assert.equal(fixture.document.body.dataset.precall, "true");
+  assert.equal(fixture.document.body.dataset.emptyPrecall, "true");
+  assert.equal(el("beginner-mic").hidden, false);
+  assert.match(css, /body\[data-view="reception"\]\[data-empty-precall="true"\] #call-panel\s*\{\s*display:none/);
+  controlPage.receive({...preparing,fields:{...preparing.fields,purpose:"確認待ち: 架空の用件"}});
+  assert.equal(fixture.document.body.dataset.emptyPrecall, "false", "received reception remains visible");
+  const transcript = {call_record_id:preparing.binding.call_record_id,connection_generation:preparing.binding.connection_generation,
+    revision:1,fragments:[{speaker:"caller",ai_segment_id:"fictional",arrival_sequence:1,text:"架空の会話"}]};
+  controlPage.receive({...preparing,transcript});
+  assert.equal(fixture.document.body.dataset.emptyPrecall, "false", "received transcript remains visible");
+  controlPage.receive({...preparing,transcript:{...transcript,revision:2,fragments:[],received_count:1,late_count:0}});
+  assert.equal(fixture.document.body.dataset.emptyPrecall, "false", "previously received content is not treated as an empty transcript");
+  controlPage.receive({...preparing,fields:{...preparing.fields,name:undefined}});
+  assert.equal(fixture.document.body.dataset.emptyPrecall, "false", "unknown reception is not treated as empty");
   // Continue the actual beginner start through a fault with both owned child
   // processes exited. A separate control socket must send the same binding.
   const deadTarget = {...callStatus,state:"handoff-failed",handoff:"受付凍結未確認・AI停止を維持",

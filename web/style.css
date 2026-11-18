@@ -103,8 +103,8 @@ body[data-view="reception"] #beginner-start-explanation,
 body[data-view="reception"]:not([data-rearmed="true"]) #beginner-start { display:none; }
 body[data-view="reception"][data-precall="true"] .call-actions > div:has(#handoff),
 body[data-view="reception"][data-precall="true"] .call-actions > div:has(#hangup),
-body[data-view="reception"][data-precall="true"] .conversation-and-intake,
 body[data-view="reception"][data-precall="true"] #human-audio { display:none; }
+body[data-view="reception"][data-empty-precall="true"] #call-panel { display:none; }
 body[data-view="reception"][data-call-active="false"] .call-actions,
 body[data-view="reception"][data-detached-incoming="true"] .call-actions { display:none; }
 body[data-view="reception"][data-show-human-audio="false"] #human-audio { display:none; }
