@@ -855,11 +855,11 @@ function renderJourney(s = lastStatus) {
     tone = "warning";
     next = incoming && !targetStoppable ?
       "交代は実行しておらず、AIは停止していません。操作対象を確認できないため接続先で状態を確認してください。" :
-      `交代は実行しておらず、AIは停止していません。通話の状態を確認し、「${$("handoff").textContent}」を再度選ぶか終話してください。`;
+      `交代は実行しておらず、AIは停止していません。通話の状態を確認し、「${$("handoff").textContent}」を再度選ぶか${incoming ? "「会話を終える」" : "「終話」"}を選んでください。`;
   } else if (preparationFailed) {
     state = "交代の準備に失敗しました";
     tone = "error";
-    next = `交代は実行せず、元のAI応対を維持します。通話の状態を確認し、「${$("handoff").textContent}」を再度選ぶか終話してください。`;
+    next = `交代は実行せず、元のAI応対を維持します。通話の状態を確認し、「${$("handoff").textContent}」を再度選ぶか${incoming ? "「会話を終える」" : "「終話」"}を選んでください。`;
   } else if (humanDisconnected) {
     state = "音声が切断しています";
     next = incoming ? (targetStoppable ?

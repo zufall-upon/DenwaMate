@@ -166,6 +166,7 @@ body[data-view="history"] #reception-history > summary { display:none; }
 body[data-view="reception"] #activity-banner { justify-content:flex-end; }
 body[data-view="reception"][data-standard-end="true"] #activity-banner { display:none; }
 body[data-view="reception"] #activity-banner:has(#beginner-stop[hidden]) { display:none; }
+body[data-view="reception"] #activity-banner:not(:has(#beginner-stop)) { display:none; }
 #call-end-slot:empty { display:none; }
 body[data-view="history"] #history-intro { margin-bottom:0; border-bottom:0; border-radius:12px 12px 0 0; }
 body[data-view="history"] #reception-history { border-top:0; border-radius:0 0 12px 12px; }

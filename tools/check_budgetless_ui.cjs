@@ -908,7 +908,7 @@ setup.receive({type:"setup",action:"status",ok:true,phase:"idle",
 control.receive({...idleStatus, state:"mock-ai", handoff:"準備未確認・交代は実行していません"});
 assert.match($("journey-state").textContent, /交代準備.*未確認/);
 assert.match($("journey-next").textContent, /交代は実行しておらず.*AIは停止していません/);
-assert.match($("activity-detail").textContent, /人相当へ模擬交代.*再度選ぶか終話/);
+assert.match($("activity-detail").textContent, /人相当へ模擬交代.*再度選ぶか「終話」/);
 assert.equal($("handoff").disabled, false);
 control.receive({...idleStatus, state:"mock-ai", handoff:"準備失敗・元応対を維持"});
 assert.match($("journey-next").textContent, /元のAI応対を維持/);
