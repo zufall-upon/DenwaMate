@@ -1,0 +1,51 @@
+{
+  "format": "independent-synthetic-reception-v1",
+  "assistant_padding": {"count": 452, "text": "・", "start_ms": 300, "duration_ms": 10},
+  "fragments": [
+    {"arrival_sequence": 1, "speaker": "assistant", "text": "仮の受付を始めます。", "start_ms": 0, "end_ms": 10},
+    {"arrival_sequence": 2, "speaker": "caller", "text": "仮のお名前", "start_ms": 10, "end_ms": 20},
+    {"arrival_sequence": 3, "speaker": "caller", "text": "は", "start_ms": 20, "end_ms": 30},
+    {"arrival_sequence": 4, "speaker": "assistant", "text": "、", "start_ms": 30, "end_ms": 40},
+    {"arrival_sequence": 5, "speaker": "caller", "text": "野辺", "start_ms": 40, "end_ms": 50},
+    {"arrival_sequence": 6, "speaker": "caller", "text": "です。", "start_ms": 50, "end_ms": 60},
+    {"arrival_sequence": 7, "speaker": "assistant", "text": "仮のご用件をどうぞ。", "start_ms": 60, "end_ms": 70},
+    {"arrival_sequence": 8, "speaker": "caller", "text": "地域の展示会で", "start_ms": 70, "end_ms": 80},
+    {"arrival_sequence": 9, "speaker": "caller", "text": "木箱を展示する件です。", "start_ms": 80, "end_ms": 90},
+    {"arrival_sequence": 10, "speaker": "assistant", "text": "仮の連絡先をどうぞ。", "start_ms": 90, "end_ms": 100},
+    {"arrival_sequence": 11, "speaker": "caller", "text": "連絡用は", "start_ms": 100, "end_ms": 110},
+    {"arrival_sequence": 12, "speaker": "caller", "text": "05000001234です。", "start_ms": 110, "end_ms": 120},
+    {"arrival_sequence": 13, "speaker": "assistant", "text": "お名前をもう一度お願いします。", "start_ms": 120, "end_ms": 130},
+    {"arrival_sequence": 14, "speaker": "caller", "text": "野辺といいます。", "start_ms": 130, "end_ms": 140},
+    {"arrival_sequence": 15, "speaker": "assistant", "text": "番号をもう一度お願いします。", "start_ms": 140, "end_ms": 150},
+    {"arrival_sequence": 16, "speaker": "caller", "text": "05000001234にお願いします。", "start_ms": 150, "end_ms": 160},
+    {"arrival_sequence": 17, "speaker": "assistant", "text": "展示の内容を伺います。", "start_ms": 160, "end_ms": 170},
+    {"arrival_sequence": 18, "speaker": "caller", "text": "木箱の展示です。", "start_ms": 170, "end_ms": 180},
+    {"arrival_sequence": 19, "speaker": "assistant", "text": "ほかにありますか。", "start_ms": 180, "end_ms": 190},
+    {"arrival_sequence": 20, "speaker": "caller", "text": "棚も借りたいです。", "start_ms": 190, "end_ms": 200},
+    {"arrival_sequence": 21, "speaker": "assistant", "text": "日程について伺います。", "start_ms": 200, "end_ms": 210},
+    {"arrival_sequence": 22, "speaker": "caller", "text": "追加で土曜の午後を希望します。", "start_ms": 210, "end_ms": 220},
+    {"arrival_sequence": 23, "speaker": "assistant", "text": "野辺様、ご連絡先05000001234でよろしいでしょうか。", "start_ms": 220, "end_ms": 230},
+    {"arrival_sequence": 24, "speaker": "caller", "text": "ええ、", "start_ms": 230, "end_ms": 240},
+    {"arrival_sequence": 25, "speaker": "assistant", "text": "。", "start_ms": 240, "end_ms": 250},
+    {"arrival_sequence": 26, "speaker": "caller", "text": "そのとおりでお願いします。", "start_ms": 250, "end_ms": 260},
+    {"arrival_sequence": 27, "speaker": "assistant", "text": "展示の内容を改めて伺います。", "start_ms": 260, "end_ms": 270},
+    {"arrival_sequence": 28, "speaker": "caller", "text": "用件は段ボールの模型展示に変更し、日曜の夕方にします。", "start_ms": 270, "end_ms": 280},
+    {"arrival_sequence": 29, "speaker": "assistant", "text": "追加はありますか？", "start_ms": 280, "end_ms": 290},
+    {"arrival_sequence": 30, "speaker": "caller", "text": "今はありません。", "start_ms": 290, "end_ms": 300}
+  ],
+  "runner": {
+    "reception_diagnostics": [
+      {"id": "name-initial", "transcript_received_count": 6, "field": "name", "operation": "set", "value": {"value": "野辺"}, "proposal_revision": 0, "evidence_spans": [{"sequence": 2, "start": 0, "end": 5}, {"sequence": 3, "start": 0, "end": 1}, {"sequence": 5, "start": 0, "end": 2}, {"sequence": 6, "start": 0, "end": 3}], "expected_revision": 1, "expected_field": "確認待ち: 野辺"},
+      {"id": "purpose-initial", "transcript_received_count": 9, "field": "purpose", "operation": "set", "value": {"value": "地域の展示会で木箱を展示"}, "proposal_revision": 0, "evidence_spans": [{"sequence": 8, "start": 0, "end": 7}, {"sequence": 9, "start": 0, "end": 11}], "expected_revision": 1, "expected_field": "確認待ち: 地域の展示会で木箱を展示"},
+      {"id": "callback-initial", "transcript_received_count": 12, "field": "callback", "operation": "set", "value": {"value": "05000001234"}, "proposal_revision": 0, "evidence_spans": [{"sequence": 11, "start": 0, "end": 4}, {"sequence": 12, "start": 0, "end": 14}], "expected_revision": 1, "expected_field": "確認待ち: 05000001234"},
+      {"id": "name-repeat", "transcript_received_count": 14, "field": "name", "operation": "set", "value": {"value": "野辺"}, "proposal_revision": 1, "evidence_spans": [{"sequence": 14, "start": 0, "end": 8}], "expected_revision": 1, "expected_field": "確認待ち: 野辺"},
+      {"id": "callback-repeat", "transcript_received_count": 16, "field": "callback", "operation": "set", "value": {"value": "05000001234"}, "proposal_revision": 1, "evidence_spans": [{"sequence": 16, "start": 0, "end": 19}], "expected_revision": 1, "expected_field": "確認待ち: 05000001234"},
+      {"id": "purpose-repeat", "transcript_received_count": 18, "field": "purpose", "operation": "set", "value": {"value": "地域の展示会で木箱を展示"}, "proposal_revision": 1, "evidence_spans": [{"sequence": 18, "start": 0, "end": 8}], "expected_revision": 1, "expected_field": "確認待ち: 地域の展示会で木箱を展示"},
+      {"id": "purpose-add-shelf", "transcript_received_count": 20, "field": "purpose", "operation": "append", "value": {"value": "棚を借りたい"}, "proposal_revision": 1, "evidence_spans": [{"sequence": 20, "start": 0, "end": 9}], "expected_revision": 2, "expected_field": "確認待ち: 地域の展示会で木箱を展示、棚を借りたい"},
+      {"id": "purpose-add-time", "transcript_received_count": 22, "field": "purpose", "operation": "append", "value": {"value": "土曜の午後を希望"}, "proposal_revision": 2, "evidence_spans": [{"sequence": 22, "start": 0, "end": 15}], "expected_revision": 3, "expected_field": "確認待ち: 地域の展示会で木箱を展示、棚を借りたい、土曜の午後を希望"},
+      {"id": "name-confirm", "transcript_received_count": 26, "field": "name", "operation": "confirm", "value": {"value": ""}, "proposal_revision": 1, "evidence_spans": [{"sequence": 24, "start": 0, "end": 3}, {"sequence": 26, "start": 0, "end": 13}], "expected_revision": 1, "expected_field": "確認済み: 野辺"},
+      {"id": "callback-confirm", "transcript_received_count": 26, "field": "callback", "operation": "confirm", "value": {"value": ""}, "proposal_revision": 1, "evidence_spans": [{"sequence": 24, "start": 0, "end": 3}, {"sequence": 26, "start": 0, "end": 13}], "expected_revision": 1, "expected_field": "確認済み: 05000001234"},
+      {"id": "purpose-revised", "transcript_received_count": 28, "field": "purpose", "operation": "set", "value": {"value": "段ボールの模型展示、日曜の夕方"}, "proposal_revision": 3, "evidence_spans": [{"sequence": 28, "start": 0, "end": 27}], "expected_revision": 4, "expected_field": "確認待ち: 段ボールの模型展示、日曜の夕方"}
+    ]
+  }
+}

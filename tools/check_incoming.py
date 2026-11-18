@@ -5,6 +5,7 @@ sys.dont_write_bytecode = True
 import base64
 from collections import deque
 from contextlib import redirect_stdout, redirect_stderr
+import errno
 import io
 import json
 import os
@@ -24,6 +25,53 @@ import unittest
 from unittest.mock import Mock, patch
 import uuid
 import wave
+
+SYNTHETIC_RECEPTION_FIXTURE = (
+    Path(__file__).resolve().parents[1] / "fixtures" / "incoming_reception_synthetic.json"
+)
+
+
+def require_synthetic_test_root(root):
+    """Do not let imported or explicitly configured tests use the real private root."""
+    root = Path(root).resolve()
+    application_roots = {Path("/home/user/_temp/DenwaMate").resolve(),
+                         (Path.home() / "_temp" / "DenwaMate").resolve()}
+    if any(root == application_root or application_root in root.parents
+           for application_root in application_roots):
+        raise ValueError("the application private root is not a test workspace")
+
+
+def load_synthetic_reception_fixture(path):
+    """Open only the checked-in fictional fixture; never search for an alternative."""
+    if path is None or Path(path) != SYNTHETIC_RECEPTION_FIXTURE:
+        raise ValueError("an explicit synthetic reception fixture is required")
+    # Directory-relative open plus NOFOLLOW prevents either fixture component
+    # from silently redirecting this test into another tree.
+    directory_fd = os.open(SYNTHETIC_RECEPTION_FIXTURE.parent,
+                           os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fixture_fd = os.open(SYNTHETIC_RECEPTION_FIXTURE.name, os.O_RDONLY | os.O_NOFOLLOW,
+                             dir_fd=directory_fd)
+    finally:
+        os.close(directory_fd)
+    with os.fdopen(fixture_fd, encoding="utf-8") as source:
+        fixture = json.load(source)
+    if not isinstance(fixture, dict) or fixture.get("format") != "independent-synthetic-reception-v1":
+        raise ValueError("synthetic reception fixture rejected")
+    fragments = fixture.get("fragments")
+    runner = fixture.get("runner")
+    rows = runner.get("reception_diagnostics") if isinstance(runner, dict) else None
+    if not isinstance(fragments, list) or not fragments or not isinstance(rows, list) or not rows:
+        raise ValueError("synthetic reception fixture is incomplete")
+    if any(not isinstance(part, dict) or part.get("arrival_sequence") != index or
+           part.get("speaker") not in {"caller", "assistant"} or
+           not isinstance(part.get("text"), str) or not part["text"] or
+           type(part.get("start_ms")) is not int or type(part.get("end_ms")) is not int or
+           part["start_ms"] > part["end_ms"]
+           for index, part in enumerate(fragments, 1)):
+        raise ValueError("synthetic reception fragments rejected")
+    return fixture
+
 
 # A direct invocation must not place fixture workspaces, keys or budget data
 # under the application's private root. Keep the already installed runtime
@@ -241,6 +289,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
         # Every synthetic incoming test owns its history; never touch a user's
         # application-private receipts, even when running an old regression.
         from reception_history import ReceptionHistory
+        require_synthetic_test_root(lab.PRIVATE)
         temporary = tempfile.TemporaryDirectory(prefix="reception-test-", dir=lab.PRIVATE / "runs")
         self.addCleanup(temporary.cleanup)
         self.history_directory = Path(temporary.name) / "application-private"
@@ -6963,26 +7012,93 @@ class IncomingAcceptanceTests(unittest.TestCase):
             if manager:
                 manager.close()
 
-    def _check_reception_trial32_contract_over_websocket(self):
-        """Retained trial32 order and reconstructable proposals; no paid API.
+    def test_synthetic_reception_fixture_fail_closed(self):
+        """Exercise the real helper's failure path without starting a call."""
+        real_open = os.open
+        with tempfile.TemporaryDirectory(prefix='fixture-failure-', dir=lab.PRIVATE / 'runs') as directory:
+            directory = Path(directory)
+            denied = directory / 'denied.json'
+            denied.write_text('{}', encoding='utf-8')
+            denied.chmod(0)
+            rejected = directory / 'rejected.json'
+            rejected.write_text('{"format": "not-a-synthetic-fixture"}', encoding='utf-8')
+            target = directory / 'not-read.json'
+            target.write_text('{}', encoding='utf-8')
+            link = directory / 'link.json'
+            link.symlink_to(target)
+            private_alias = directory / 'private-alias'
+            private_alias.symlink_to(Path.home() / '_temp' / 'DenwaMate', target_is_directory=True)
+            try:
+                cases = (
+                    ('unspecified', None, None, ValueError),
+                    ('outside-fixture', Path.home() / '_temp' / 'DenwaMate', None, ValueError),
+                    ('missing', SYNTHETIC_RECEPTION_FIXTURE, directory / 'missing.json', FileNotFoundError),
+                    ('denied', SYNTHETIC_RECEPTION_FIXTURE, denied, PermissionError),
+                    ('rejected', SYNTHETIC_RECEPTION_FIXTURE, rejected, ValueError),
+                    ('symlink', SYNTHETIC_RECEPTION_FIXTURE, link, OSError),
+                )
+                for label, selected, replacement, error in cases:
+                    with self.subTest(fixture_failure=label):
+                        opened = []
+                        def guarded_open(path, flags, mode=0o777, *, dir_fd=None):
+                            opened.append((path, dir_fd))
+                            if path == SYNTHETIC_RECEPTION_FIXTURE.name:
+                                self.assertIsNotNone(dir_fd)
+                                return real_open(replacement, flags)
+                            self.assertEqual(path, SYNTHETIC_RECEPTION_FIXTURE.parent)
+                            self.assertIsNone(dir_fd)
+                            return real_open(path, flags, mode)
 
-        The original audit omitted unmatched arguments/backend input. Replay
-        only reconstructable rows; contextual question text and app-context
-        round trips below are explicit regression inputs, not historical claims.
-        """
-        import hashlib
+                        with patch.object(os, 'open', side_effect=guarded_open), \
+                                patch('builtins.open', side_effect=AssertionError('unexpected file open')), \
+                                patch.object(Path, 'open', side_effect=AssertionError('unexpected path open')), \
+                                patch.object(Path, 'read_bytes', side_effect=AssertionError('unexpected path read')), \
+                                patch.object(Path, 'read_text', side_effect=AssertionError('unexpected path read')), \
+                                patch(__name__ + '.AudioCaller') as caller, \
+                                patch.object(self, 'execute') as execute:
+                            with self.assertRaises(error) as failure:
+                                self._check_synthetic_reception_contract_over_websocket(selected)
+                            caller.assert_not_called()
+                            execute.assert_not_called()
+                        if label == 'symlink':
+                            self.assertEqual(failure.exception.errno, errno.ELOOP)
+                        self.assertEqual([item[0] for item in opened],
+                                         [] if replacement is None else
+                                         [SYNTHETIC_RECEPTION_FIXTURE.parent, SYNTHETIC_RECEPTION_FIXTURE.name])
+                # An imported test or explicit setting cannot select the real
+                # private root, a descendant, or an alias to either.
+                private = Path.home() / '_temp' / 'DenwaMate'
+                for selected in (private, private / 'application-private', private_alias):
+                    with self.subTest(test_root=selected), patch.object(lab, 'PRIVATE', selected), \
+                            patch.object(tempfile, 'TemporaryDirectory') as temporary:
+                        with self.assertRaises(ValueError):
+                            IncomingAcceptanceTests().setUp()
+                        temporary.assert_not_called()
+            finally:
+                denied.chmod(0o600)
+
+    def _check_synthetic_reception_contract_over_websocket(self, fixture_path=SYNTHETIC_RECEPTION_FIXTURE):
+        """Independent invented deltas and proposals; not a historical replay."""
         from reception_history import ReceptionHistory
-        root = Path('/home/user/_temp/DenwaMate/runs/dots-live-trial32-reception-20261114')
-        paths = [root / 'transcript-reread.json', root / 'result.json']
-        if not all(path.is_file() for path in paths):
-            self.skipTest('retained trial32 originals unavailable; not a passing reproduction')
-        original = [path.read_bytes() for path in paths]
-        fragments = json.loads(original[0])['fragments']
-        rows = json.loads(original[1])['runner']['reception_diagnostics']
+        require_synthetic_test_root(lab.PRIVATE)
+        fixture = load_synthetic_reception_fixture(fixture_path)
+        fragments = list(fixture['fragments'])
+        padding = fixture['assistant_padding']
+        self.assertEqual(padding, {'count': 452, 'text': '・', 'start_ms': 300, 'duration_ms': 10})
+        # Independently generated output deltas exercise the bounded display
+        # window without importing or reconstructing any historical text.
+        for index in range(padding['count']):
+            start = padding['start_ms'] + index * padding['duration_ms']
+            fragments.append({'arrival_sequence': len(fragments) + 1, 'speaker': 'assistant',
+                              'text': padding['text'], 'start_ms': start,
+                              'end_ms': start + padding['duration_ms']})
+        rows = fixture['runner']['reception_diagnostics']
         by_seq = {part['arrival_sequence']: part for part in fragments}
         self.assertEqual(len(fragments), 482)
-        self.assertEqual([(by_seq[n]['speaker'], by_seq[n]['text']) for n in (169, 170)],
-                         [('caller', 'はい'), ('assistant', '。')])
+        self.assertEqual([row['id'] for row in rows], [
+            'name-initial', 'purpose-initial', 'callback-initial', 'name-repeat',
+            'callback-repeat', 'purpose-repeat', 'purpose-add-shelf', 'purpose-add-time',
+            'name-confirm', 'callback-confirm', 'purpose-revised'])
         caller, manager, exercised, stopped = AudioCaller(), None, False, threading.Event()
         commands, receipts = [], {}
         def observe(stage, console):
@@ -6998,118 +7114,152 @@ class IncomingAcceptanceTests(unittest.TestCase):
             peer.ai.reception_complete_hook = None
             engine, send = peer.server.engine, peer.server.engine.send
             def capture(message):
-                commands.append(json.loads(message)); send(message)
+                commands.append(json.loads(message))
+                send(message)
             engine.send = capture
             def response(event):
-                engine.emit({'type': 'response.event', 'delegation_id': 'retained32', 'event': event})
+                engine.emit({'type': 'response.event', 'delegation_id': 'fictional-fixture', 'event': event})
             def propose(tool, args):
                 response({'type': 'response.output_item.done', 'item': {'type': 'function_call', 'call_id': tool,
                     'name': 'record_reception_update', 'arguments': json.dumps(args, ensure_ascii=False)}})
                 outputs = lambda: [json.loads(c['item']['output']) for c in commands if c.get('item', {}).get('call_id') == tool]
-                lab.wait_for(lambda: len(outputs()) == 1, 4, 'trial32 receipt missing: ' + tool)
+                lab.wait_for(lambda: len(outputs()) == 1, 4, 'fictional fixture receipt missing: ' + tool)
                 receipts[tool] = outputs()[0]
                 return outputs()[0]
-            engine.emit({'type': 'session.delegation.created', 'delegation': {'id': 'retained32', 'target': 'responses'}})
-            response({'type': 'response.created', 'response': {'id': 'retained32-response'}})
-            cursor = 0
-            # Keep all 482 original deltas/time/order. Excluded proposal rows
-            # have missing arguments or redundant post-confirmation retries.
-            for index in (0, 3, 4, 5, 19, 22, 23, 24, 25, 27, 28):
-                row = rows[index]
-                for part in fragments[cursor:row['transcript_received_count']]:
+            def emit_parts(parts):
+                for part in parts:
                     engine.emit({'type': 'session.input_transcript.delta' if part['speaker'] == 'caller'
                                  else 'session.output_transcript.delta', 'delta': part['text'],
                                  'start_ms': part['start_ms'], 'end_ms': part['end_ms']})
                     if part['arrival_sequence'] % 16 == 0:
                         lab.wait_for(lambda: peer.ai.transcript_count == part['arrival_sequence'], 4,
-                                     'trial32 bounded fixture batch not drained')
-                cursor = row['transcript_received_count']
-                lab.wait_for(lambda: peer.ai.transcript_count == cursor, 4, 'trial32 deltas not retained')
-                evidence = ''.join(by_seq[s['sequence']]['text'][s['start']:s['end']] for s in row['evidence_spans'])
+                                     'fictional fixture batch not drained')
+            def evidence_for(spans):
+                for span in spans:
+                    part = by_seq[span['sequence']]
+                    self.assertEqual(part['speaker'], 'caller')
+                    self.assertLessEqual(0, span['start'])
+                    self.assertLess(span['start'], span['end'])
+                    self.assertLessEqual(span['end'], len(part['text']))
+                evidence = ''.join(by_seq[s['sequence']]['text'][s['start']:s['end']] for s in spans)
                 self.assertTrue(evidence)
+                return evidence
+            engine.emit({'type': 'session.delegation.created', 'delegation': {'id': 'fictional-fixture', 'target': 'responses'}})
+            response({'type': 'response.created', 'response': {'id': 'fictional-response'}})
+            cursor = 0
+            for row in rows:
+                self.assertLessEqual(cursor, row['transcript_received_count'])
+                self.assertLessEqual(row['transcript_received_count'], len(fragments))
+                emit_parts(fragments[cursor:row['transcript_received_count']])
+                cursor = row['transcript_received_count']
+                lab.wait_for(lambda: peer.ai.transcript_count == cursor, 4, 'fictional fixture deltas not retained')
+                evidence = evidence_for(row['evidence_spans'])
                 args = dict(field=row['field'], operation=row['operation'], value=row['value']['value'],
                             revision=row['proposal_revision'], evidence=evidence,
-                            question='直前のお名前と番号への確認質問' if row['operation'] == 'confirm' else '',
+                            question='直前の名前と連絡先の確認' if row['operation'] == 'confirm' else '',
                             context_version=None)
-                if index == 0:
+                if row['id'] == 'name-initial':
                     peek = propose('missing-candidate-context', {**args, 'field': 'callback',
                         'operation': 'review', 'value': ''})
+                    self.assertEqual(peek['result'], 'error:context')
                     missing = propose('missing-candidate', {**args, 'field': 'callback', 'operation': 'confirm',
-                        'value': '', 'question': '候補のない項目への確認反例',
+                        'value': '', 'question': '候補のない項目の確認',
                         'context_version': peek['context']['version']})
                     self.assertEqual(missing['result'], 'error:not-pending')
+                    self.assertEqual(missing['fields']['callback'], '未取得')
+                    self.assertEqual(console.history_store.read(), [])
+                if row['id'] == 'purpose-initial':
+                    ambiguous = propose('repeated-quote', {**args, 'evidence': '展示'})
+                    self.assertEqual((ambiguous['status'], ambiguous['reason']),
+                                     ('rejected', 'caller evidence ambiguous'))
+                    self.assertEqual((ambiguous['revision'], ambiguous['fields']['purpose']), (0, '未取得'))
+                    self.assertEqual(len(ambiguous['candidates']), 2)
                 if row['operation'] in {'confirm', 'review'}:
-                    peek = propose(f'row-{index}-context', {**args, 'operation': 'review', 'value': '', 'question': ''})
+                    peek = propose(row['id'] + '-context', {**args, 'operation': 'review', 'value': '', 'question': ''})
                     self.assertEqual(peek['result'], 'error:context', peek)
                     args['context_version'] = peek['context']['version']
                     self.assertEqual(peek['context']['backend_input_visibility'], 'unknown')
-                if index == 25:
+                if row['id'] == 'name-confirm':
                     self.assertEqual(args['value'], '')
                     wrong = propose('explicit-conflict', {**args, 'value': '別の候補'})
                     self.assertEqual(wrong['result'], 'error:value')
                     old = propose('stale-revision', {**args, 'revision': 0})
                     self.assertEqual(old['result'], 'error:revision')
-                result = propose(f'row-{index}', args)
-                self.assertEqual(result['status'], 'applied', (index, result))
+                result = propose(row['id'], args)
+                self.assertEqual(result['status'], 'applied', (row['id'], result))
+                self.assertEqual((result['revision'], result['fields'][row['field']]),
+                                 (row['expected_revision'], row['expected_field']))
                 self.assertFalse(result['reception_complete'])
-            # Row25 used to reject empty confirm as revision; now it confirms
-            # the stored candidate without changing its spelling or revision.
-            self.assertEqual(receipts['row-25']['fields']['name'], '確認済み: 佐藤（本人の表現では架空）')
-            self.assertEqual(receipts['row-25']['revision'], 1)
-            self.assertEqual(receipts['row-28']['fields']['purpose'],
-                '確認待ち: 架空の相談として、請求書の宛先変更について相談。実際の手続きは不要。急ぎではなく、再来週以降でよい。')
-            for part in fragments[cursor:]:
-                engine.emit({'type': 'session.input_transcript.delta' if part['speaker'] == 'caller'
-                             else 'session.output_transcript.delta', 'delta': part['text'],
-                             'start_ms': part['start_ms'], 'end_ms': part['end_ms']})
-                if part['arrival_sequence'] % 16 == 0:
-                    lab.wait_for(lambda: peer.ai.transcript_count == part['arrival_sequence'], 4,
-                                 'trial32 final fixture batch not drained')
-            lab.wait_for(lambda: peer.ai.transcript_count == 482, 4, 'trial32 final deltas missing')
+                if row['id'] == 'purpose-initial':
+                    self.assertEqual(result['candidate_provenance']['quote_alignment'], 'matched')
+            old_context = receipts['purpose-revised']['context']['version']
+            emit_parts(fragments[cursor:])
+            lab.wait_for(lambda: peer.ai.transcript_count == len(fragments), 4, 'fictional final deltas missing')
+            self.assertEqual(len(peer.ai.transcript_snapshot()), 100)
+            self.assertFalse(any(part['arrival_sequence'] == 30 for part in peer.ai.transcript_snapshot()))
             self.assertFalse(console.reception_ready(console.call['control_port']))
-            # The original name/number assent cannot confirm a later purpose
-            # revision, even with a current app version and empty confirm.
-            ctx = receipts['row-28']['context']['version']
-            old_answer = ''.join(by_seq[n]['text'] for n in range(169, 177) if by_seq[n]['speaker'] == 'caller')
-            stale = propose('old-purpose-assent', dict(field='purpose', operation='confirm', value='', revision=2,
-                evidence=old_answer, question='名前と番号への古い返答', context_version=ctx))
-            self.assertNotEqual(stale['status'], 'applied')
-            # Native provenance/identity supplements the public WS replay.
+            final_row = rows[-1]
+            final_revision = final_row['expected_revision']
+            current_args = dict(field='purpose', operation='review', value='', revision=final_revision,
+                                evidence=by_seq[30]['text'], question='', context_version=None)
+            current = propose('new-context', current_args)
+            self.assertEqual(current['result'], 'error:context')
+            self.assertTrue(any(part['arrival_sequence'] == 30 and part['speaker'] == 'caller'
+                                for part in current['context']['transcript']))
+            ctx = current['context']['version']
+            self.assertGreater(ctx, old_context)
+            old_answer = evidence_for(rows[-3]['evidence_spans'])
+            stale = propose('stale-context', {**current_args, 'operation': 'confirm',
+                            'evidence': old_answer, 'question': '古い名前と連絡先への返答',
+                            'context_version': old_context})
+            self.assertEqual(stale['result'], 'error:context')
+            stale_answer = propose('old-purpose-assent', {**current_args, 'operation': 'confirm',
+                                   'evidence': old_answer, 'question': '古い名前と連絡先への返答',
+                                   'context_version': ctx})
+            self.assertNotEqual(stale_answer['status'], 'applied')
+            self.assertEqual(stale_answer['fields']['purpose'], final_row['expected_field'])
+            # Check the native caller-only evidence and identity guards too.
             hx = lambda s: s.encode().hex() or '-'
             identity, port = console.reception_identity, console.call['control_port']
-            for number, span in enumerate(('417:0:1', '9999:0:1')):
-                command = f'RAPPLYL {identity} {hx("probe")} {hx(str(number))} purpose confirm 2 {span} {hx("承")} - {ctx}'
+            for number, (span, quote) in enumerate((('29:0:1', '追'), ('9999:0:1', '追'), ('30:0:999', '今'))):
+                command = (f'RAPPLYL {identity} {hx("probe")} {hx(str(number))} purpose confirm '
+                           f'{final_revision} {span} {hx(quote)} - {ctx}')
                 self.assertEqual(lab.send_control(port, command), 'error:evidence')
             wrong_identity = str(uuid.uuid4()) + ' ' + ' '.join(identity.split()[1:])
             self.assertEqual(lab.send_control(port, 'RCONTEXT ' + wrong_identity), 'error:identity')
             self.assertEqual(lab.send_control(port, 'RFREEZE ' + identity), 'reception:frozen')
-            frozen = propose('frozen-update', dict(field='purpose', operation='set', value='変更', revision=2,
-                evidence='変更', question='', context_version=None))
+            frozen = propose('frozen-update', dict(field='purpose', operation='set', value='変更',
+                revision=final_revision, evidence='変更', question='', context_version=None))
             self.assertEqual(frozen['result'], 'error:frozen')
-            response({'type': 'response.completed', 'response': {'id': 'retained32-response', 'output': []}})
+            response({'type': 'response.completed', 'response': {'id': 'fictional-response', 'output': []}})
             stopped.set()
         try:
             code, result = self.execute(['--accept', '--wait-seconds', '5', '--max-elapsed', '15'], observe, stopped)
             self.assertTrue(exercised)
             self.assertEqual(code, 0, result)
-            record = ReceptionHistory(self.history_directory).read()[0]
+            records = ReceptionHistory(self.history_directory).read()
+            self.assertEqual(len(records), 1)
+            record = records[0]
             self.assertEqual(record['fields']['name']['state'], 'confirmed')
             self.assertEqual(record['fields']['callback']['state'], 'confirmed')
             self.assertEqual(record['fields']['purpose']['state'], 'pending')
+            self.assertEqual(record['fields']['purpose']['value'], rows[-1]['value']['value'])
             self.assertNotIn('purpose', record.get('confirmations', {}))
-            for path, data in zip(paths, original):
-                self.assertEqual(hashlib.sha256(path.read_bytes()).digest(), hashlib.sha256(data).digest())
         finally:
             caller.close()
             if manager: manager.close()
 
+    def test_synthetic_reception_fixture_contract_over_websocket(self):
+        self._check_synthetic_reception_contract_over_websocket()
+
     def test_reception_pending_scope_and_speaker_boundaries_over_websocket(self):
         # The semantic regression completes a separate call. Its receipt must
-        # not become the leading record in the original single-call fixture.
+        # not become the leading record in the separate fictional fixture.
         from reception_history import ReceptionHistory
         previous = self.history_directory
+        self.test_synthetic_reception_fixture_fail_closed()
         for label, check in (('semantic', self._check_luna_semantic_reception_over_websocket),
-                             ('retained32', self._check_reception_trial32_contract_over_websocket)):
+                             ('synthetic-fixture', self._check_synthetic_reception_contract_over_websocket)):
             with self.subTest(regression=label):
                 with tempfile.TemporaryDirectory(prefix=label + '-regression-', dir=lab.PRIVATE / 'runs') as root:
                     self.history_directory = Path(root) / 'application-private'
