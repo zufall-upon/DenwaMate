@@ -6907,10 +6907,22 @@ class IncomingAcceptanceTests(unittest.TestCase):
             name = propose('invented-name', 'name', 'set', '森川', 0, evidence)
             self.assertEqual(name['status'], 'applied', name)
             self.assertEqual(name['revision'], 1)
-            say('展示棚の寸法を相談したいです。')
-            purpose = propose('invented-purpose', 'purpose', 'set', '展示棚の寸法の相談', 0,
-                              '展示棚の寸法を相談したいです。')
+            purpose_evidence = '展示棚の寸法と展示棚の高さを相談したいです。'
+            say(purpose_evidence)
+            repeated = propose('invented-repeated', 'purpose', 'set', '展示棚の寸法と高さの相談', 0,
+                               '展示棚')
+            self.assertEqual((repeated['status'], repeated.get('reason')),
+                             ('rejected', 'caller evidence ambiguous'), repeated)
+            self.assertEqual(repeated['fields']['purpose'], '未取得')
+            self.assertEqual(repeated['revision'], 0)
+            self.assertEqual(len(repeated['candidates']), 2)
+            # The same candidate and revision must not be rejected merely
+            # because a shorter substring occurs twice: the full quote is unique.
+            purpose = propose('invented-purpose', 'purpose', 'set', '展示棚の寸法と高さの相談', 0,
+                              purpose_evidence)
             self.assertEqual(purpose['status'], 'applied', purpose)
+            self.assertEqual(purpose['revision'], 1)
+            self.assertEqual(purpose['candidate_provenance']['quote_alignment'], 'matched')
             say('森川様でよろしいですか。', 'assistant')
             say('ええ、そのとおりです。')
             version = current('name', 1, 'ええ、そのとおりです。', 'invented-context')
