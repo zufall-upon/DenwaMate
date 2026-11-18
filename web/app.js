@@ -134,10 +134,8 @@ function renderReceptionHistory(records, browserUnavailable = false) {
   const ids = new Set(serverReceptionRecords.map(r => r.call_record_id));
   const stored = serverReceptionRecords.slice().reverse().map(record => {
     const li = document.createElement("li"), time = document.createElement("strong"), text = document.createElement("p");
-    const source = {mock: "模擬backend", "injected-test": "Live入口・ローカル試験connector", "authorized-live-request": "実API接続要求"}[record.source] || "由来未確認";
     const end = record.end_reason === "reception-active" && record.end_status === "unconfirmed" ?
       "受付時点・終話未確認" : ({ended: "終話を観測", fault: "異常終了", unconfirmed: "終話未確認"}[record.end_status] || "終話未確認");
-    const snapshot = {terminal: "Rust終端", frozen: "Rust凍結", "last-observed": "最終観測・凍結未確認", unavailable: "受付状態未取得"}[record.snapshot] || "受付状態未確認";
     const label = (item, field) => !item ? "未確認" : item.state === "missing" ? "未取得" : item.state === "refused" ? "辞退" :
       receptionFieldLabel(`${item.state === "confirmed" ? "確認済み" : "確認待ち"}: ${item.value}`, record.candidate_provenance?.[field]);
     const entry = document.createElement("details"), heading = document.createElement("summary");
@@ -146,8 +144,8 @@ function renderReceptionHistory(records, browserUnavailable = false) {
       customerFieldLabel(`${item.state === "confirmed" ? "確認済み" : "確認待ち"}: ${item.value}`, record.candidate_provenance?.[field]);
     heading.textContent = `${coverageObservationTime(record.observed_at)} / ${compact(record.fields?.name, "name")} / ${compact(record.fields?.purpose, "purpose")} / ${handlingNames[handling.status]}`;
     entry.open = openEntries.has(record.call_record_id);
-    time.textContent = `サーバー保存: ${record.observed_at} / ${source} / ${end} (${record.end_reason}) / ${snapshot}`;
-    text.textContent = `通話ID: ${record.call_record_id} / 氏名: ${label(record.fields?.name, "name")} / 用件: ${label(record.fields?.purpose, "purpose")} / 折り返し先: ${label(record.fields?.callback, "callback")}`;
+    time.textContent = end;
+    text.textContent = `氏名: ${label(record.fields?.name, "name")} / 用件: ${label(record.fields?.purpose, "purpose")} / 折り返し先: ${label(record.fields?.callback, "callback")}`;
     const guidance = document.createElement("p");
     guidance.className = "history-reception-guidance";
     guidance.textContent = receptionReviewGuidance(record.fields, record.candidate_provenance || {});
@@ -179,7 +177,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
         if (data.call_record_id !== record.call_record_id || !Array.isArray(data.fragments)) throw new Error("identity");
         if (data.status === "unavailable") { transcript.textContent = "この通話の全文記録はありません（旧履歴を含む）。"; return; }
         const note = document.createElement("p"), pre = document.createElement("pre"), turns = [];
-        note.textContent = `${data.status === "saved" ? "AI区間で受信した会話文字は保存済み" : "AI区間の会話文字は保存未完了・欠落の可能性あり"}。${transcriptCoverageText(data.coverage)} 発信者はSTT、AIは生成文字です。実際の発声や受聴を証明しません。 ${receptionProcessingText(data.reception_observation)}`;
+        note.textContent = `${data.status === "saved" ? "AI区間で受信した会話文字は保存済み" : "AI区間の会話文字は保存未完了・欠落の可能性あり"}。${transcriptCoverageText(data.coverage)} 発信者はSTT、AIは生成文字です。実際の発声や受聴を証明しません。`;
         for (const part of data.fragments) {
           if (!part || !["caller", "assistant"].includes(part.speaker) || typeof part.text !== "string") throw new Error("fragment");
           let turn = turns[turns.length - 1];
@@ -488,7 +486,7 @@ function render(s) {
   $("step-ai").textContent = live ? "AI応対" : "模擬AI応対";
   const humanLabel = live ? (["speech", "synthetic"].includes(s.human.mode) ? "人側応対（模擬音声）" : "人側応対") : "模擬人間応対";
   $("step-human").textContent = humanLabel;
-  $("audio-note").textContent = live ? "合成音声ならマイク許可なしで試せます。任意のマイクは明示操作と許可が必要です。交代後の入力はこの着信の相手へ流れます。" : "合成音声ならマイク許可なしで試せます。マイクは任意で、ヘッドホンを使ってください。入力はローカル模擬通話にだけ流れます。";
+  $("audio-note").textContent = live ? "有人交代には別のマイクとブラウザの許可が必要です。交代後の声は相手へ送られます。" : "合成音声ならマイク許可なしで試せます。マイクは任意で、ヘッドホンを使ってください。入力はローカル模擬通話にだけ流れます。";
   $("phone-kind").textContent = incoming ? (s.incoming_technology === "Local" ? "ローカル模擬着信" : `${s.incoming_technology} 着信`) : "模擬SIP";
   $("reception-kind").textContent = incoming && live && !injected ? "" : "（架空データ）";
   $("reception-note").textContent = incoming && live && !injected ? "確認待ちの項目は、内容を確かめて対応してください。" : "これは架空データです。";
@@ -745,7 +743,7 @@ function renderJourney(s = lastStatus) {
   $("beginner-acknowledge").disabled = stoppable || !connected || !setupToken || setupPhase !== "idle";
   $("mode-tag").textContent = state;
   $("try-reason").textContent = canTry ? "合成音と架空データの模擬体験です。" : "試験中は二重に開始できません。";
-  $("journey-link").href = "#call-panel"; $("journey-link").textContent = "通話と停止操作へ";
+  $("journey-link").href = "#call-panel"; $("journey-link").textContent = "受付へ戻る";
   $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? "相手役と同じマイクは同時に使えません。交代には別の音声準備が必要です。" : "下の「自分で話す準備」から音声を準備してください。") : "こちらの音声は準備済みです。交代するとAIへの送信を止めます。";
   $("hangup-reason").textContent = !active ? "通話が始まると使えます。" : pending ? "操作の完了を待つか、試験停止を選んでください。" : "この通話を通常の手順で終了します。";
   if (mockPreparationOverlap) {
@@ -1159,7 +1157,7 @@ function setupRender(status, ok = true) {
   $("beginner-call-conditions").textContent =
     "gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。" +
     (oldTrial ? "この単回試験は接続後の会話300秒・usage420秒で停止を要求します。" :
-      setupBudget?.mode === "browser-user-operation" ? "通常利用では試験用の時間・応答回数上限を設けません。" :
+      setupBudget?.mode === "browser-user-operation" ? "通常利用では会話時間・応答回数の上限を設けません。" :
       "時間条件は設定を確認してください。") +
     "接続は今回の明示操作ごとに1回で、自動再接続しません。";
   $("beginner-cost-text").textContent = oldTrial ?
@@ -1213,6 +1211,11 @@ function setupRender(status, ok = true) {
   $("api-use-saved").disabled = !editable || setupKeyState !== "saved";
   if (setupKeyState !== "saved") $("api-use-saved").checked = false;
   $("api-key-state").textContent = {saved: "キーは保存済み（再表示しません）。", not_saved: "キーは保存されていません。", unavailable: "保存先を安全に確認できません。"}[setupKeyState] || "保存状態は不明です。";
+
+  if (["save-key", "delete-key"].includes(status.action)) {
+    const action = status.action === "save-key" ? "保存" : "削除";
+    $("customer-key-feedback").textContent = ok ? "キーの" + action + "を受け付けました。" : "キーの" + action + "を確認できませんでした。保存状態を確認してください。";
+  }
   const dotsReady = !setupManaged || (dotsAudio?.phase === "routed" && dotsAudio?.manual_confirmed);
   const browserPriceBlocked = setupBudget?.mode === "external-self-confirmation" && beginnerPriceState() !== "valid";
   $("api-start").disabled = !setupToken || setupPhase !== "prepared" || !setupOwnsPreparation || setupBusy || setupTestBackend || setupBudget?.allowed !== true || !dotsReady ||
@@ -1306,12 +1309,18 @@ for (const id of [...setupInputs, "api-use-saved"]) $(id).addEventListener("inpu
 });
 $("api-save-key").onclick = () => {
   const settings = {key: $("api-key").value}; $("api-key").value = "";
-  try { if (!setupSend("save-key", settings)) $("api-status").textContent = "設定接続がありません。キーは消去しました。"; }
-  catch (_) { $("api-status").textContent = "保存要求を送信できませんでした。キーは消去しました。"; }
+  $("customer-key-feedback").textContent = "保存を確認中です。";
+  try { if (!setupSend("save-key", settings)) $("customer-key-feedback").textContent = "設定に接続できず、保存できませんでした。入力欄は消去しました。"; }
+  catch (_) { setupBusy = false; $("customer-key-feedback").textContent = "保存要求を送信できませんでした。入力欄は消去しました。"; }
   finally { settings.key = null; }
   setupRender({phase: setupPhase});
 };
-$("api-delete-key").onclick = () => { $("api-key").value = ""; setupSend("delete-key"); setupRender({phase: setupPhase}); };
+$("api-delete-key").onclick = () => {
+  $("api-key").value = "";
+  try { $("customer-key-feedback").textContent = setupSend("delete-key") ? "削除を確認中です。" : "設定に接続できず、削除できませんでした。"; }
+  catch (_) { setupBusy = false; $("customer-key-feedback").textContent = "削除要求を送信できませんでした。"; }
+  setupRender({phase: setupPhase});
+};
 $("api-check").onclick = () => {
   browserCallerSelected = $("api-source").value === "browser-pcm";
   const settings = {key: $("api-key").value, model: $("api-model").value.trim(), voice: $("api-voice").value.trim(),
@@ -1477,7 +1486,7 @@ setupSocket.onmessage = ({data}) => {
   renderJourney();
   if (lastStatus) renderConversation(lastStatus);
 };
-setupSocket.onclose = () => { personalBrowserAuthorized = false; personalBrowserCapability = null; setupToken = null; setupPreparationNonce = null; setupOwnsPreparation = false; pendingProxySelection = false; setupBusy = false; beginnerAutoStart = false; beginnerCancelRequested = false; $("api-key").value = ""; $("sip-password").value = ""; $("api-external-cost-confirmed").checked = $("api-private-proxy").checked = false; releaseCaller(); setupRender({phase: setupPhase}); $("api-status").textContent = "設定接続が切断されました。準備中のキーは破棄されます。実行中なら再読込して終了を確認してください。"; };
+setupSocket.onclose = () => { $("customer-key-feedback").textContent = "設定との接続が切れました。保存状態を確認できません。"; personalBrowserAuthorized = false; personalBrowserCapability = null; setupToken = null; setupPreparationNonce = null; setupOwnsPreparation = false; pendingProxySelection = false; setupBusy = false; beginnerAutoStart = false; beginnerCancelRequested = false; $("api-key").value = ""; $("sip-password").value = ""; $("api-external-cost-confirmed").checked = $("api-private-proxy").checked = false; releaseCaller(); setupRender({phase: setupPhase}); $("api-status").textContent = "設定接続が切断されました。準備中のキーは破棄されます。実行中なら再読込して終了を確認してください。"; };
 setInterval(() => { if (!setupBusy) setupSend("status"); }, 1000);
 control = new WebSocket(`ws://${location.host}/control`);
 control.onopen = () => { connected = true; $("connection").textContent = "Python console 接続済み"; };

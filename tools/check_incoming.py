@@ -233,6 +233,76 @@ class IncomingAcceptanceTests(unittest.TestCase):
         replacement.start()
         self.addCleanup(replacement.stop)
 
+
+    def test_history_fixture_isolation_fail_closed(self):
+        from contextlib import nullcontext
+        from urllib.error import HTTPError
+        from urllib.request import urlopen
+        import check_foolproof_ui as browser_fixture
+        from reception_history import ReceptionHistory
+
+        root = self.history_directory.parent
+        sentinel = ReceptionHistory(root / "fictional-default")
+        private_record = {"call_record_id": str(uuid.uuid4()), "observed_at": "fictional-default",
+                          "source": "mock", "end_reason": "local-end", "end_status": "ended",
+                          "snapshot": "unavailable", "fields": None}
+        sentinel.save(private_record)
+        sentinel_path = sentinel.directory / sentinel.DATA
+        original = sentinel_path.read_bytes()
+        with patch.object(ReceptionHistory, "DEFAULT_DIRECTORY", sentinel.directory):
+            history = browser_fixture.fixture_history(root / "fictional-public")
+            self.assertEqual(history.read(), [])
+            public_record = {**private_record, "call_record_id": str(uuid.uuid4()), "observed_at": "fictional-public"}
+            history.save(public_record)
+            port = lab.reserve_port(socket.SOCK_STREAM)
+            with app._serve_console(SimpleNamespace(status=lambda: {}), port, history_store=history) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as response:
+                        self.assertEqual(json.load(response)["records"], [public_record])
+                    with patch.object(history, "read", side_effect=OSError("fictional read failure")):
+                        with self.assertRaises(HTTPError) as failed:
+                            urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3)
+                        self.assertEqual(failed.exception.code, 503)
+                        self.assertEqual(json.load(failed.exception), {"error": "history-unavailable"})
+                        failed.exception.close()
+                finally:
+                    server.shutdown()
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
+            for failure in (OSError("fictional initialization failure"), None, sentinel):
+                options = {"side_effect": failure} if isinstance(failure, Exception) else {"return_value": failure}
+                with self.subTest(initialization=type(failure).__name__):
+                    with patch.object(browser_fixture, "ReceptionHistory", **options), patch.object(trial, "main") as entry:
+                        with self.assertRaises((OSError, RuntimeError)):
+                            self.execute([], lambda *_: None)
+                        entry.assert_not_called()
+                    run = root / ("browser-failure-" + uuid.uuid4().hex)
+                    run.mkdir(mode=0o700)
+                    with patch.object(browser_fixture, "require_firefox_fixture"), patch.object(browser_fixture, "fixture_directory", return_value=nullcontext((run, {"retain": False}))):
+                        with patch.object(browser_fixture, "ReceptionHistory", **options), patch.object(app, "run_server") as host:
+                            with self.assertRaises((OSError, RuntimeError)):
+                                with browser_fixture.fixture():
+                                    self.fail("a failed fixture must not start")
+                            host.assert_not_called()
+            with patch.object(ReceptionHistory, "read", side_effect=PermissionError("fictional read failure")), patch.object(trial, "main") as entry:
+                with self.assertRaises(PermissionError):
+                    self.execute([], lambda *_: None)
+                entry.assert_not_called()
+            with patch.object(trial, "main") as entry:
+                with self.assertRaises(ValueError):
+                    self.execute([], lambda *_: None, history_store=None)
+                entry.assert_not_called()
+            uninitialized = IncomingAcceptanceTests("runTest")
+            with patch.object(tempfile, "TemporaryDirectory", side_effect=OSError("fictional temporary failure")):
+                with self.assertRaises(OSError):
+                    uninitialized.setUp()
+            uninitialized.doCleanups()
+            self.assertEqual(sentinel_path.read_bytes(), original)
+            self.assertEqual(sentinel.read(), [private_record])
+
     def test_synthetic_dialogue_zero_silence(self):
         """Only complete PCM silence may stop extending the quiet wait."""
         import hashlib
@@ -4000,9 +4070,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
     def test_normal_browser_public_finish_rearm(self):
         """The normal Firefox entry reaches the real runner, with loopback peers only."""
         from check_browser import Driver
-        from check_foolproof_ui import save_capture_exclusive
+        from check_foolproof_ui import fixture_history, save_capture_exclusive
         from private_store import PrivateKeyStore
-        from reception_history import ReceptionHistory
         from urllib.request import urlopen
         from websockets.sync.client import connect
         import api_budget
@@ -4068,7 +4137,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
             for name in ("profiles", "tmp", "cache", "config", "data", "workspace"):
                 (root / name).mkdir(mode=0o700)
             store = PrivateKeyStore(root / "keys")
-            history = ReceptionHistory(root / "history")
+            history = fixture_history(root / "history")
             store.save("synthetic-key")
             driver = Driver(lab.reserve_port(socket.SOCK_STREAM))
             env = {**os.environ, "MOZ_HEADLESS": "1", "TMPDIR": str(root / "tmp"),
@@ -4153,7 +4222,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                       problem:document.querySelector('#beginner-problem').hidden};""")
                             raise AssertionError(f"{error}: {detail}; phase={server.setup.snapshot()['phase']}") from None
                         driver.click("#beginner-start")
-                        self.assertIn("通常利用では試験用の時間・応答回数上限を設けません", driver.text("#beginner-call-conditions"))
+                        self.assertIn("通常利用では会話時間・応答回数の上限を設けません", driver.text("#beginner-call-conditions"))
                         self.assertNotIn("300秒", driver.text("#beginner-call-conditions"))
                         driver.click("#beginner-terms")
                         driver.click("#beginner-cost")
@@ -5855,7 +5924,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     driver.js("showWorkspace('history');return true")
                                     self.assertIn("春野", driver.text("#history-list"))
                                     self.assertIn("辞退", driver.text("#history-list"))
-                                    self.assertIn("ローカル試験connector", driver.text("#history-list"))
+                                    self.assertNotIn("ローカル試験connector", driver.text("#history-list"))
                                     first_binding = {key: frozen["transcript"][key] for key in ("call_record_id", "connection_generation")}
                                     next_server = app.LoopbackLiveServer("prompt")
                                     next_attempts = []
@@ -10246,6 +10315,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
             server.close()
 
     def execute(self, argv, observer, stop=None, **hooks):
+        from check_foolproof_ui import fixture_history
+        if 'history_store' not in hooks:
+            hooks['history_store'] = fixture_history(self.history_directory)
+        elif hooks['history_store'] is None:
+            raise ValueError('fictional history is required')
         consoles = []
         def observe(stage, console):
             if not consoles: consoles.append(console)
@@ -10846,7 +10920,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     sink = Mock()
                     view = SimpleNamespace(summary={'end_reason': 'media-fault', 'channel_observation': {'ended': False}},
                         live_mode=live, connector_kind=kind, reception_snapshot_kind='last-observed',
-                        reception_snapshot=console.reception_snapshot, reception_confirmations=console.reception_confirmations, history_store=sink)
+                        reception_snapshot=console.reception_snapshot, reception_confirmations=console.reception_confirmations,
+                        candidate_provenance=console.candidate_provenance, history_store=sink)
                     trial.IncomingConsole.after_finish(view, {'call_record_id': console.call_record_id})
                     projected = sink.save.call_args.args[0]
                     self.assertEqual((projected['source'], projected['end_status'], projected['snapshot']),
@@ -10888,7 +10963,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertIsNone(driver.js("return localStorage.getItem('denwamate.reception-history.v1')"))
                 driver.js("showWorkspace('history');return true")
                 text = driver.text('#history-list')
-                for item in ('サーバー保存', '確認済み', '確認待ち', '辞退', '予算は小さめ', 'ローカル試験connector', console.call_record_id):
+                for item in ('確認済み', '確認待ち', '辞退', '予算は小さめ'):
                     self.assertIn(item, text)
                 self.assertIn('漢字は確認されていません', driver.text('#history-name-note'))
                 driver.js("document.querySelector('#history-list details').open=true;return true")
@@ -10908,7 +10983,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 with self.subTest(browser_history='malformed-existing-record'):
                     driver.js("localStorage.setItem('denwamate.reception-history.v1','{broken-local-fixture');return true")
                     driver.call('/refresh', {})
-                    lab.wait_for(lambda: console.call_record_id in driver.js("return document.querySelector('#history-list').textContent") and
+                    lab.wait_for(lambda: console.call_record_id in driver.js("return Array.from(document.querySelectorAll('#history-list li[data-call-id]'), e=>e.dataset.callId)") and
                                  'ブラウザ内履歴は保存・読出し未確認' in driver.text('#history-status'),
                                  8, 'legacy corruption hid valid server history')
                     self.assertIn('サーバー: 1件', driver.text('#history-status'))
@@ -10920,7 +10995,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         unsaved_id = str(uuid.uuid4())
                         try:
                             driver.js("updateReceptionHistory({identifiers:{call_record_id:" + json.dumps(unsaved_id) + "}},'unsaved fixture summary');return true")
-                            self.assertIn(console.call_record_id, driver.js("return document.querySelector('#history-list').textContent"))
+                            self.assertIn(console.call_record_id, driver.js("return Array.from(document.querySelectorAll('#history-list li[data-call-id]'), e=>e.dataset.callId)"))
                             self.assertIn('サーバー: 1件', driver.text('#history-status'))
                             self.assertIn('ブラウザ内履歴は保存・読出し未確認', driver.text('#history-status'))
                             self.assertNotIn('unsaved fixture summary', driver.js("return document.querySelector('#history-list').textContent"))
@@ -11205,7 +11280,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(saved[1]['handling'], {'status': 'in_progress', 'revision': 1})
                     driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
                     lab.wait_for(lambda: '終話未確認' in driver.text('#history-list') and
-                                 second.call_record_id in driver.text('#history-list'), 8, 'unconfirmed record not displayed')
+                                 second.call_record_id in driver.js("return Array.from(document.querySelectorAll('#history-list li[data-call-id]'), e=>e.dataset.callId)"), 8, 'unconfirmed record not displayed')
                     reset(port)
                 finally:
                     next_server.close()

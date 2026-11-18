@@ -118,3 +118,17 @@ body[data-result-open="true"] #recent-reception { display:none; }
 .recent-reception p { margin:5px 0 10px; }
 body[data-view="reception"] .call-actions > div:has(#stop) { display:none; }
 @media(max-width:700px) { .journey { padding:20px; } .call-actions { grid-template-columns:repeat(2,minmax(0,1fr)); } .beginner-result .fields { grid-template-columns:1fr; } }
+
+/* Customer settings keep key management; internal controls and the CLI remain. */
+body[data-view=settings] .workspace-content > :not(summary):not(#settings-intro):not(#goal-nav):not(#api-panel),
+body[data-view=settings] #goal-phone,
+body[data-view=settings] #goal-try,
+body[data-view=settings] #goal-reception,
+body[data-view=settings] label[for=api-mode],
+body[data-view=settings] #api-mode,
+body[data-view=settings] #api-fields,
+body[data-view=settings] #api-status { display:none; }
+body[data-view=settings] #goal-nav { grid-template-columns:minmax(0,1fr); }
+#customer-key-feedback:empty { display:none; }
+
+body[data-view=reception] #synthetic { display:none; }

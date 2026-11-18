@@ -69,10 +69,21 @@ def fixture_directory(prefix="foolproof-ui-"):
             shutil.rmtree(run)
 
 
+def fixture_history(directory):
+    directory = Path(directory)
+    history = ReceptionHistory(directory)
+    if history is None or history.directory != directory:
+        raise RuntimeError()
+    # Read before opening any server, so failures cannot fall back to private history.
+    history.read()
+    return history
+
+
 @contextmanager
 def fixture(setup_connector=None):
     require_firefox_fixture()
     with fixture_directory() as (run, state):
+        history = fixture_history(run / "history")
         for name in ("profiles", "tmp", "cache", "config", "data"):
             (run / name).mkdir()
         env = {**os.environ, "MOZ_HEADLESS": "1", "TMPDIR": str(run / "tmp"),
@@ -106,7 +117,7 @@ def fixture(setup_connector=None):
                 port = lab.reserve_port(socket.SOCK_STREAM)
                 with app.run_server(console, port, setup_connector=setup_connector,
                                     setup_key_store=PrivateKeyStore(run / "keys"),
-                                    setup_history_store=ReceptionHistory(run / "history")) as server:
+                                    setup_history_store=history) as server:
                     server.setup.budget_ledger = BudgetLedger(run / "budget")
                     thread = threading.Thread(target=server.serve_forever, daemon=True)
                     thread.start()

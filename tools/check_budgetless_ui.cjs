@@ -119,6 +119,20 @@ const setup = Socket.instances.find(socket => socket.url.endsWith("/setup"));
 assert(setup);
 setup.receive({type: "ready", token: "fixture", phase: "idle", key_state: "not_saved",
   test_backend: false, budget: {mode: "external-self-confirmation", allowed: true, reason: "external_confirmation"}});
+
+$("api-key").value = "fictional-key";
+$("api-key").dispatch("input"); $("api-save-key").click();
+assert.equal(setup.sent.at(-1).action, "save-key");
+assert.equal($("api-key").value, "");
+setup.receive({type:"setup",action:"save-key",ok:false,phase:"idle",key_state:"not_saved"});
+assert.match($("customer-key-feedback").textContent, /保存を確認できません/);
+setup.receive({type:"setup",action:"save-key",ok:true,phase:"idle",key_state:"saved"});
+assert.match($("customer-key-feedback").textContent, /保存を受け付けました/);
+$("api-delete-key").click();
+assert.equal(setup.sent.at(-1).action, "delete-key");
+setup.receive({type:"setup",action:"delete-key",ok:false,phase:"idle",key_state:"saved"});
+assert.match($("customer-key-feedback").textContent, /削除を確認できません/);
+setup.receive({type:"setup",action:"delete-key",ok:true,phase:"idle",key_state:"not_saved"});
 assert.match($("beginner-call-conditions").textContent, /会話300秒・usage420秒/);
 assert.doesNotMatch($("beginner-call-conditions").textContent, /上限を設けません/);
 assert.match($("beginner-cost-text").textContent, /他チャット分を含む.*不明分を0とせず累積30 USD以内/);
@@ -964,7 +978,7 @@ let normalCapture;
   setupPage.receive({type:"ready",token:"normal-fixture",phase:"idle",key_state:"saved",test_backend:false,
     budget:{mode:"external-self-confirmation",allowed:false,reason:"price_expired"},browser_user_budget:normal});
   controlPage.onopen(); controlPage.receive(idleStatus);
-  assert.match(el("beginner-call-conditions").textContent, /通常利用では試験用の時間・応答回数上限を設けません/);
+  assert.match(el("beginner-call-conditions").textContent, /通常利用では会話時間・応答回数の上限を設けません/);
   assert.doesNotMatch(el("beginner-call-conditions").textContent, /300秒|420秒/);
   assert.match(el("beginner-expiry").textContent, /有料.*アプリ外.*金額上限を保証しません/);
   assert.doesNotMatch(el("beginner-expiry").textContent, /期限|2026/);
@@ -992,7 +1006,7 @@ let normalCapture;
   assert.equal(microphoneRequests, 0);
   normalCapture = {prepare, start};
   setupPage.receive({type:"setup",action:"start",ok:true,phase:"running",run_nonce:"normal-nonce",budget:normal});
-  assert.match(el("beginner-call-conditions").textContent, /通常利用では試験用の時間・応答回数上限を設けません/);
+  assert.match(el("beginner-call-conditions").textContent, /通常利用では会話時間・応答回数の上限を設けません/);
   controlPage.receive({...callStatus,state:"ended",history_save:"saved",transcript_save:"saved",
     summary:{channel_observation:{ended:true},end_reason:"reception-complete",
       identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
@@ -1073,15 +1087,17 @@ const historyCoverageCheck = (async () => {
   assert.match(guidance.textContent, /未取得または確認待ち.*会話文字.*直接訂正できません/);
   await show.listeners.click();
   let note = transcript.children[0].textContent;
-  assert.match(note, /処理理由は記録されていないか、この画面では未確認/);
+  assert.match(vm.runInNewContext("receptionProcessingText(undefined)", page), /処理理由は記録されていないか、この画面では未確認/);
   data.reception_observation = processingObservation;
+  page.fixtureObservation = data.reception_observation;
   await show.listeners.click();
   note = transcript.children[0].textContent;
-  assert.match(note, /保留 2件、拒否 1件、適用 0件.*現在の各項目の状態や保存成功とは別/);
-  assert.match(note, /発信者の根拠文字を照合できず待機 2件.*根拠が複数に一致/);
+  assert.doesNotMatch(note, /保留 2件|拒否 1件|受付候補の処理理由/);
+  assert.match(vm.runInNewContext("receptionProcessingText(fixtureObservation)", page), /保留 2件、拒否 1件、適用 0件.*現在の各項目の状態や保存成功とは別/);
+  assert.match(vm.runInNewContext("receptionProcessingText(fixtureObservation)", page), /発信者の根拠文字を照合できず待機 2件.*根拠が複数に一致/);
   delete data.reception_observation.pending_reasons;
   await show.listeners.click();
-  assert.match(transcript.children[0].textContent, /保留の理由は記録されていないか未確認/);
+  assert.match(vm.runInNewContext("receptionProcessingText(fixtureObservation)", page), /保留の理由は記録されていないか未確認/);
   assert.doesNotMatch(note, /fixture-do-not-display/);
   delete data.reception_observation;
   assert.match(note, /AI区間で受信した会話文字は保存済み.*通話全体の会話文字は不完全.*有人区間の会話文字は未取得/);
@@ -1103,6 +1119,8 @@ const historyCoverageCheck = (async () => {
     connection_generation:1,ai_segment_id:"fixture-segment"}};
   vm.runInNewContext("serverReceptionRecords = [fixtureRecord]; renderReceptionHistory([])",page);
   const candidateEntry = list.children[0].children[0];
+  assert.equal(candidateEntry.children[1].textContent, "終話を観測");
+  assert.doesNotMatch(candidateEntry.children[2].textContent, /fixture-history|通話ID|Rust|試験connector/);
   assert.match(candidateEntry.children[2].textContent, /発信者確認済み.*AI候補・発信者未確認.*原文対応未確認/);
   assert.match(candidateEntry.children.find(el => el.className === "history-reception-guidance").textContent,
     /AI候補は発信者未確認.*会話文字.*対応状況の変更は受付項目の訂正ではありません/);
@@ -1211,13 +1229,15 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
   const port = server.address().port;
   const proc = spawn(edge, ["--headless=new", "--disable-gpu", "--disable-background-networking",
     "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
-    {stdio: "ignore", windowsHide: true});
+    {stdio: ["ignore", "ignore", "pipe"], windowsHide: true});
+  let browserError = "";
+  proc.stderr.on("data", chunk => { browserError = (browserError + chunk.toString()).slice(-4000); });
   let ws, completed = false;
   try {
     const activePort = path.join(profile, "DevToolsActivePort");
     let debugPort;
     for (let i = 0; i < 100; i++) {
-      if (proc.exitCode !== null) throw new Error(`isolated Edge exited: ${proc.exitCode}`);
+      if (proc.exitCode !== null) throw new Error("isolated Edge exited: " + proc.exitCode + " " + browserError);
       if (fs.existsSync(activePort)) { debugPort = Number(fs.readFileSync(activePort, "utf8").split(/\r?\n/)[0]); break; }
       await delay(100);
     }
@@ -1254,11 +1274,16 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       const state = await text("#journey-state"), header = await text("#mode-tag");
       assert(header.startsWith(state), `${label}: header "${header}" does not reflect "${state}"`);
     };
+
+    const captureNames = [];
     const capture = async (name, width = 1360, selector = null) => {
-      await cdp("Emulation.setDeviceMetricsOverride", {width, height: 1000, deviceScaleFactor: 1, mobile: false});
-      await evaluate(selector ? `document.querySelector(${JSON.stringify(selector)}).scrollIntoView();true` : "scrollTo(0,0);true");
-      const image = await cdp("Page.captureScreenshot", {format: "png", captureBeyondViewport: false});
-      fs.writeFileSync(path.join(run, name), Buffer.from(image.data, "base64"), {flag: "wx"});
+      await cdp("Emulation.setDeviceMetricsOverride", {width, height:1000, deviceScaleFactor:1, mobile:false});
+      await evaluate("scrollTo(0,0);true");
+      const height = await evaluate("Math.ceil(Math.max(document.documentElement.scrollHeight, document.body.scrollHeight))");
+      const image = await cdp("Page.captureScreenshot", {format:"png", captureBeyondViewport:true,
+        clip:{x:0,y:0,width,height,scale:1}});
+      fs.writeFileSync(path.join(run, name), Buffer.from(image.data, "base64"), {flag:"wx"});
+      captureNames.push(name);
     };
     await cdp("Page.enable");
     await cdp("Runtime.enable");
@@ -1445,6 +1470,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       unmodifiedText:"\r", windowsVirtualKeyCode:13, nativeVirtualKeyCode:13});
     await cdp("Input.dispatchKeyEvent", {type:"keyUp", key:"Enter", code:"Enter", windowsVirtualKeyCode:13});
     assert.equal(await evaluate("document.body.dataset.view"), "history");
+    await capture("history-empty-desktop.png");
     assert.equal(await evaluate("document.activeElement.id"), "nav-history");
     await click("#nav-reception");
     // Missing key is visible in the reception and opens setup without sending
@@ -1454,7 +1480,14 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#beginner-key-settings");
     assert.equal(await evaluate("document.body.dataset.view"), "settings");
     assert.equal(await evaluate("document.querySelector('#api-panel').open"), true);
+
+    for (const selector of ["#goal-phone", "#goal-try", "#goal-reception", "#dots-try", "#technical-info", "#api-mode", "#api-fields"]) {
+      assert.equal(await evaluate("document.querySelector(" + JSON.stringify(selector) + " ).getClientRects().length"), 0, selector);
+    }
+    assert.match(await text("#customer-model-voice"), /gpt-live-1.*harema.*gpt-6-luna.*1024/);
+    assert.doesNotMatch(await text("#other-features"), /試験|診断|模擬|財務/);
     await capture("settings-desktop.png", 1360, "#settings-intro");
+    await capture("settings-narrow.png", 390);
     await evaluate(`fixture.reply("status",true,{key_state:"saved"});true`);
     await click("#nav-reception");
     assert.match(await text("#beginner-key"), /保存済み/);
@@ -1481,8 +1514,8 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     assert.equal(await evaluate("document.querySelector('#try-reason').getClientRects().length"), 0);
     await click("#nav-settings");
     await evaluate("document.querySelector('#technical-info').open=true;true");
-    assert.equal(await evaluate("document.querySelector('#start').getClientRects().length > 0"), true);
-    assert.equal(await evaluate("document.querySelector('#try-reason').getClientRects().length > 0"), true);
+    assert.equal(await evaluate("document.querySelector('#start').getClientRects().length > 0"), false);
+    assert.equal(await evaluate("document.querySelector('#try-reason').getClientRects().length > 0"), false);
     await click("#nav-reception");
     // The existing nonbilling mock console stays at setup phase idle after
     // hangup. Its retained result must not strand the beginner journey.
@@ -1510,7 +1543,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#beginner-results");
     for (const id of ["name", "purpose", "callback"]) assert.equal(await text("#beginner-" + id), "未取得");
     await click("#nav-settings");
-    assert.match(await text("#result-summary"), /前の架空用件/, "previous mock detail was discarded");
+    assert.match(await evaluate("document.querySelector('#result-summary').textContent"), /前の架空用件/, "previous mock detail was discarded");
     await click("#nav-reception");
     assert.equal(await evaluate("fixture.status.summary.identifiers.call_record_id"), "fixture-prior-mock");
     await capture("unavailable-after-mock-desktop.png");
@@ -1584,6 +1617,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       state:"starting",binding:{call_record_id:"fixture-call",connection_generation:1,owner:"ai"},
       external_caller:{available:true,ready:false,counts:{}},history_save:"not-attempted",transcript_save:"open"});true`);
     await waitFor("!document.querySelector('#beginner-mic').hidden", "microphone action unavailable");
+    await capture("microphone-ready-desktop.png");
     await click("#beginner-mic");
     await waitFor("fixture.microphoneRequests===1 && document.querySelector('#caller-status').textContent.includes('接続中')", "fake microphone not connected");
     await evaluate(`fixture.emit({state:"mock-ai",external_caller:{available:false,ready:true,counts:{}},
@@ -1641,6 +1675,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='hangup').length"), 1);
     assert.match(await text("#journey-state"), /処理/);
     await assertHeaderState("ending");
+    await capture("ending-desktop.png");
     await evaluate(`fixture.emit({state:"fault",summary:{channel_observation:{ended:false},sip_bye_confirmed:true,end_reason:"end-unconfirmed",old_ai_gated:true,
       ai_finalization:"closed",fields:fixture.status.fields,identifiers:{call_record_id:"fixture-call"}},
       history_save:"not-attempted",transcript_save:"incomplete",external_caller:{available:false,ready:false,counts:{}}});
@@ -1753,9 +1788,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     assert.match(await text("#beginner-expiry"), /有料.*アプリ外.*金額上限を保証しません/);
     assert.doesNotMatch(await text("#beginner-expiry"), /期限|2026/);
     const oldStarts = await evaluate("fixture.actions.filter(x=>x.message.action==='start').length");
+    await capture("normal-idle-desktop.png");
     const oldPrepares = await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length");
     const oldMics = await evaluate("fixture.microphoneRequests");
     await click("#beginner-start");
+    await capture("normal-consent-desktop.png");
     await click("#beginner-terms");
     assert.equal(await evaluate("document.querySelector('#beginner-confirm-start').disabled"), true);
     assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length"), oldPrepares);
@@ -1865,7 +1902,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     // Keep diagnostic profiles on failure or if the browser may still be
     // running. Successful captures do not need the disposable profile.
     if (completed && (proc.exitCode !== null || proc.signalCode !== null))
-      fs.rmSync(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 100});
+      console.log("Fixture profile retained: " + profile);
     else if (completed)
       console.warn(`Browser exit unconfirmed; fixture profile retained: ${profile}`);
     await new Promise(resolve => server.close(resolve));
