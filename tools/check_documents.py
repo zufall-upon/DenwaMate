@@ -208,6 +208,7 @@ for number in range(1, 11):
 # 文書検査の構造条件を維持しつつ、現在のローカルPoC成果物を明示する。
 allowed = EXPECTED | {
     "fixtures/greeting.wav", "src/main.rs",
+    "fixtures/incoming_reception_synthetic.json",
     "tools/check_documents.py", "tools/check_poc.py", "tools/setup_poc.sh",
     "tools/voice_ai.py", "tools/private_audio.py", "tools/live_transport.py", "tools/trial_media.py", "tools/poc_server.py", "tools/check_voice_contract.py",
     "tools/check_console.py", "tools/check_browser.py", "tools/check_trial_media.py", "tools/check_budgetless_ui.cjs",

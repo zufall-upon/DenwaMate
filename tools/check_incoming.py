@@ -7012,6 +7012,26 @@ class IncomingAcceptanceTests(unittest.TestCase):
             if manager:
                 manager.close()
 
+    def test_synthetic_reception_fixture_in_windows_bundle(self):
+        """The existing source handoff must carry the required fictional input."""
+        import make_windows_bundle
+        import zipfile
+        expected = load_synthetic_reception_fixture(SYNTHETIC_RECEPTION_FIXTURE)
+        with tempfile.TemporaryDirectory(prefix='reception-bundle-', dir=lab.PRIVATE / 'runs') as directory:
+            directory = Path(directory)
+            archive = directory / 'source.zip'
+            with patch.object(sys, 'argv', ['make_windows_bundle.py', str(archive)]), \
+                    redirect_stdout(io.StringIO()):
+                make_windows_bundle.main()
+            bundled_fixture = directory / 'DenwaMate' / 'fixtures' / SYNTHETIC_RECEPTION_FIXTURE.name
+            with zipfile.ZipFile(archive) as bundle:
+                self.assertIn('DenwaMate/tools/check_incoming.py', bundle.namelist())
+                data = bundle.read('DenwaMate/fixtures/' + SYNTHETIC_RECEPTION_FIXTURE.name)
+            bundled_fixture.parent.mkdir(parents=True)
+            bundled_fixture.write_bytes(data)
+            with patch(__name__ + '.SYNTHETIC_RECEPTION_FIXTURE', bundled_fixture):
+                self.assertEqual(load_synthetic_reception_fixture(bundled_fixture), expected)
+
     def test_synthetic_reception_fixture_fail_closed(self):
         """Exercise the real helper's failure path without starting a call."""
         real_open = os.open
@@ -7257,6 +7277,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
         # not become the leading record in the separate fictional fixture.
         from reception_history import ReceptionHistory
         previous = self.history_directory
+        self.test_synthetic_reception_fixture_in_windows_bundle()
         self.test_synthetic_reception_fixture_fail_closed()
         for label, check in (('semantic', self._check_luna_semantic_reception_over_websocket),
                              ('synthetic-fixture', self._check_synthetic_reception_contract_over_websocket)):

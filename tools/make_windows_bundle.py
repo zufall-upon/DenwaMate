@@ -11,6 +11,7 @@ FILES = (
     'web/app.js', 'web/audio-worklet.js', 'web/index.html', 'web/style.css',
     'fixtures/greeting.wav', 'fixtures/speech/caller.wav', 'fixtures/speech/manifest.json',
     'fixtures/speech/operator.wav', 'fixtures/speech/prompt.wav',
+    'fixtures/incoming_reception_synthetic.json',
     'tools/api_budget.py', 'tools/api_setup.py', 'tools/asterisk_ami.py', 'tools/budget_transfer.py',
     'tools/check_api_setup.py', 'tools/check_browser.py', 'tools/check_console.py',
     'tools/check_foolproof_ui.py', 'tools/check_incoming.py', 'tools/check_mobile_boundary.py',
