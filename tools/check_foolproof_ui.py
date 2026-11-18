@@ -520,7 +520,12 @@ def exercise(output):
         lab.check(driver.js("return document.querySelector('#handoff-status').checkVisibility()"), "handoff failure is hidden in technical details")
         lab.check("準備失敗" in driver.js("return document.querySelector('#call-panel').innerText"), "handoff failure not visible beside call controls")
         lab.check(driver.text("#call-state") == "模擬AI応対", "rejected preparation stopped AI")
-        lab.check("自分で話す準備" in driver.text("#handoff-reason"), "handoff remedy absent")
+        remedy = driver.text("#journey-next")
+        lab.check("元のAI応対を維持" in remedy and "人相当へ模擬交代" in remedy and "「終話」" in remedy,
+                  "handoff failure recovery guidance absent")
+        lab.check(driver.js("return document.querySelector('#journey-next').checkVisibility() && document.querySelector('#human-audio > summary').checkVisibility() && !document.querySelector('#handoff').disabled && !document.querySelector('#hangup').disabled"),
+                  "handoff recovery controls unavailable")
+        lab.check("自分で対応する音声を準備" in driver.text("#human-audio > summary"), "handoff audio preparation entry absent")
         for width, name in ((1360, "desktop"), (390, "narrow")):
             driver.viewport(width, 1000)
             driver.js("document.querySelector('#call-panel').scrollIntoView();return true")
@@ -531,7 +536,10 @@ def exercise(output):
         driver.click("#correction")
         lab.wait_for(lambda: "確認待ち" in driver.text("#field-name"), 4, "correction state missing")
         driver.js("document.querySelector('#volume').value=0;document.querySelector('#volume').dispatchEvent(new Event('input'));return true")
-        driver.js("document.querySelector('#human-audio').open=true;return true")
+        if not driver.js("return document.querySelector('#human-audio').open"):
+            driver.click("#human-audio > summary")
+        lab.check(not console.human.ready and console.call["ai"].active,
+                  "opening handoff audio preparation changed the active route")
         driver.click("#synthetic")
         lab.wait_for(lambda: "準備済み" in driver.text("#audio-status"), 10, "synthetic handoff media not ready")
         driver.click("#handoff")
