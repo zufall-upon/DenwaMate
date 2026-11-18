@@ -1250,7 +1250,8 @@ assert.match($("reception-diagnostic").textContent, /根拠が複数に一致/);
 assert.match($("reception-diagnostic").textContent, /現在の各項目の状態や保存成功とは別/);
 assert.doesNotMatch($("reception-diagnostic").textContent, /fixture-do-not-display/);
 assert.doesNotMatch($("reception-note").textContent, /保留 2件|拒否 1件/);
-assert.match($("beginner-save").textContent, /未取得または確認待ち.*直接訂正することはできません/);
+assert.match($("beginner-field-guidance").textContent, /未取得または確認待ち.*直接訂正することはできません/);
+assert.doesNotMatch($("beginner-save").textContent, /未取得または確認待ち/);
 control.receive({...coverageCall,binding:null,state:"ended",target_attached:false,history_save:"saved",transcript_save:"saved",
   delegation_observation:processingObservation,
   summary:{channel_observation:{ended:true},end_reason:"fixture",old_ai_gated:true,ai_finalization:"closed",
@@ -1576,11 +1577,14 @@ const historyCoverageCheck = (async () => {
   vm.runInNewContext(script,page,{filename:"app-history-coverage-fixture.js",timeout:5000});
   await vm.runInNewContext("refreshReceptionHistory()",page);
   const historyStatus = fixture.elements.get("history-status");
+  const historyIntro = fixture.elements.get("history-intro-description");
   assert.equal(historyStatus.textContent, "受付履歴はまだありません。");
+  assert.match(historyIntro.textContent, /会話が終わり保存されると/);
   assert.equal(list.children.length, 0);
   legacyRecords = [{id:"old-fictional",observedAt:"fixture-time",summary:"架空の以前の記録"}];
   vm.runInNewContext("updateReceptionHistory()",page);
   assert.equal(historyStatus.textContent, "現在の受付履歴は0件です。 以前の記録（このブラウザのみ）: 1件。");
+  assert.match(historyIntro.textContent, /用件を選んで/);
   assert.equal(list.children.length, 1);
   historyResponse = {records:[record],last_write_status:"saved"};
   legacyRecords.push({id:"fixture-history",observedAt:"fixture-time",summary:"重複"});
@@ -1608,12 +1612,14 @@ const historyCoverageCheck = (async () => {
   historyReadFails = true;
   await vm.runInNewContext("refreshReceptionHistory()",page);
   assert.match(historyStatus.textContent, /読み込めません.*前回読み込んだ受付履歴は表示されていません/);
+  assert.doesNotMatch(historyIntro.textContent, /会話が終わり保存されると/);
   historyReadFails = false;
   historyResponse = {records:[record],last_write_status:"saved"};
   await vm.runInNewContext("refreshReceptionHistory()",page);
   storageFails = true;
   vm.runInNewContext("updateReceptionHistory()",page);
   assert.match(historyStatus.textContent, /受付履歴: 1件.*ブラウザ内の記録は読み取れないか/);
+  assert.doesNotMatch(historyIntro.textContent, /会話が終わり保存されると/);
   assert.equal(list.children.length, 1);
   storageFails = false; legacyRecords = [];
   historyResponse = {records:[],last_write_status:"failed"};

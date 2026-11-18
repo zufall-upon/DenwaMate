@@ -60,6 +60,7 @@
         <p id="beginner-result-state"></p>
         <p id="beginner-save"></p><p id="beginner-transcript-brief"></p>
         <dl class="fields"><div><dt>氏名</dt><dd id="beginner-name">未取得</dd></div><div><dt>用件</dt><dd id="beginner-purpose">未取得</dd></div><div><dt>折り返し先</dt><dd id="beginner-callback">未取得</dd></div></dl>
+        <p id="beginner-field-guidance" class="small"></p>
         <details><summary>会話文字の保存について</summary><p id="beginner-transcript"></p></details>
         <label id="result-unsaved-review" class="setup-check" hidden><input id="result-unsaved-ack" type="checkbox"> 受付内容や会話文字の未保存分は、必要な内容を控えたか、控えずに破棄することを理解しました</label>
         <div class="buttons"><button id="beginner-reset" class="primary" type="button" hidden>開始画面へ戻る</button><button id="result-copy" type="button">表示中の受付内容をコピー</button><button id="beginner-history">受付履歴を開く</button></div>
@@ -69,7 +70,6 @@
     <details id="other-features" class="workspace-content" open><summary>画面の内容</summary>
       <div id="settings-intro" class="panel">
         <p class="eyebrow">準備と確認</p><h1>設定</h1>
-        <p>AI利用キーを保存・変更できます。</p>
         <a id="journey-link" class="text-link" href="#call-panel">受付へ戻る</a>
       </div>
       <section id="settings-pc-check" class="panel" aria-labelledby="settings-pc-check-title">
@@ -226,7 +226,7 @@
     <section id="result" class="panel timeline-panel" hidden><h2>この試験の終了結果</h2><p id="result-summary"></p><p class="small">次の試験開始までメモリ内で保持。音声認識・意味理解・人の聴取品質を証明する結果ではありません。</p></section>
     <div id="history-intro" class="panel">
       <p class="eyebrow">保存した受付</p><h1>受付履歴</h1>
-      <p>用件を選んで内容を確認し、対応状況を管理できます。</p>
+      <p id="history-intro-description">用件を選んで内容を確認し、対応状況を管理できます。</p>
     </div>
     <details id="reception-history" class="panel setup-panel" open><summary><strong>受付履歴</strong></summary>
       <p class="small">受付内容とAI応対中の会話文字はこのPCに保存します。有人交代後の会話は記録されません。</p>

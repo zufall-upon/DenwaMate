@@ -286,6 +286,11 @@ function renderReceptionHistory(records, browserUnavailable = false) {
   $("history-status").textContent = historyState +
     (legacy.length ? ` 以前の記録（このブラウザのみ）: ${legacy.length}件。` : "") +
     (browserUnavailable ? " 以前のブラウザ内の記録は読み取れないか、保存を確認できません。終了結果を控えてください。" : "");
+  const confirmedEmpty = !historyNeedsRefresh && !browserUnavailable && !stored.length && !legacy.length &&
+    serverHistoryState.startsWith("受付履歴はまだありません。");
+  $("history-intro-description").textContent = confirmedEmpty ?
+    "会話が終わり保存されると、ここで用件と対応状況を確認できます。" :
+    "用件を選んで内容を確認し、対応状況を管理できます。";
   $("history-action-status").textContent = historyNotice;
   $("history-refresh").disabled = historyBusy;
   $("history-refresh").textContent = historyNeedsRefresh ? "再読み込み" : "更新";
@@ -834,7 +839,7 @@ function renderJourney(s = lastStatus) {
     usedExternalSlot ? "ブラウザ相手役の単回枠は使用済みです。キーを再入力しても解除されません。" :
     blockedExternalSlot ? $("api-start-reason").textContent :
     !hasKey ? "先にキーの設定が必要です。" : !ready ? "画面と現在の試験状態を確認してください。" :
-    "両方を確認してから開始できます。開始後にブラウザのマイク許可が必要です。";
+    "両方を確認してから開始できます。";
   let state = "会話はまだ始まっていません", next = "未対応の用件は受付履歴で確認できます。PCでの確認は設定から始められます。", tone = "neutral";
   if (!connected || !setupToken) {
     state = "画面との接続を確認できません";
@@ -1011,17 +1016,18 @@ function renderJourney(s = lastStatus) {
     callView?.state === "fault" && endedObserved ? "会話を正常に終了できませんでした。" :
     !endedObserved || endUnconfirmed ? "会話の終了は未確認です。" : "会話は終了しました。";
   $("beginner-save").textContent = !incoming ? "この受付の保存状態は確認できません。" :
-    s.history_save === "saved" ? (s.summary ? "受付結果は保存されました。項目ごとの確認状態もご覧ください。" : "会話中の内容は保存済みですが、終了後の結果はまだ確認できません。") :
+    s.history_save === "saved" ? (s.summary ? "受付結果は保存されました。" : "会話中の内容は保存済みですが、終了後の結果はまだ確認できません。") :
     s.history_save === "saving" ? "受付結果を保存中です。まだ保存完了ではありません。" :
     s.history_save === "failed" ? "受付結果の保存に失敗しました。画面の内容を控えてください。" :
     s.history_save === "incomplete" ? "受付結果の保存は未完了です。画面の内容を控えてください。" :
     s.history_save === "not-attempted" ? "受付結果の保存は開始されていません。" : "受付結果の保存状態は確認できません。";
+  $("beginner-field-guidance").textContent = "";
   if (incoming && terminal) {
     const labels = ["name", "purpose", "callback"].map(name => callView?.fields?.[name] ?? callView?.summary?.fields?.[name]);
     if (labels.some(label => typeof label !== "string"))
-      $("beginner-save").textContent += " 受付項目の状態は未確認です。内容を確認してください。";
+      $("beginner-field-guidance").textContent = "受付項目の状態は未確認です。内容を確認してください。";
     else if (labels.some(label => label === "未取得" || label.startsWith("確認待ち")))
-      $("beginner-save").textContent += " 未取得または確認待ちの項目があります。内容を確認し、人が対応してください。この画面で受付項目を直接訂正することはできません。";
+      $("beginner-field-guidance").textContent = "未取得または確認待ちの項目があります。内容を確認し、人が対応してください。この画面で受付項目を直接訂正することはできません。";
   }
   const transcriptSave = ({saved: "AI区間で受信した会話文字は保存済みです。",
     open: "AI区間の会話文字を記録中です。保存はまだ完了していません。", incomplete: "AI区間の会話文字の保存は未完了で、欠落の可能性があります。",

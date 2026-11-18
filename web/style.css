@@ -227,6 +227,7 @@ body[data-journey-tone="success"] #mode-tag { background:#e9f4ee; border-color:#
 #history-intro p:last-child { margin-bottom:0; }
 #reception-history { padding-top:12px; }
 #history-action-status:empty { display:none; }
+#beginner-field-guidance:empty { display:none; }
 @media(max-width:700px) {
   .call-actions { grid-template-columns:repeat(2,minmax(0,1fr)); }
   .call-actions button { height:48px; }
