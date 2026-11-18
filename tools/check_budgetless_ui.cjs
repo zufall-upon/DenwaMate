@@ -93,8 +93,9 @@ assert.match(html, /終了後は結果を履歴で見られます/);
 assert.match(html, /開始前に利用条件と費用を確認/);
 assert.match(html, /マイク音声をOpenAIのLiveに送り.*会話をResponsesにも送ります/);
 assert.match(html, /有人交代後の会話は記録されません/);
-assert(html.indexOf('id="private-proxy"') < html.indexOf('id="other-features"'),
-  "private controls must be reachable without opening detailed settings");
+assert(html.indexOf('id="call-panel"') < html.indexOf('id="private-proxy"') &&
+  html.indexOf('id="private-proxy"') < html.indexOf('id="conversation-and-intake"'.replace('id=', 'class=')),
+  "private controls must remain beside call controls, not in settings");
 const privatePanel = html.match(/<section id="private-proxy"[\s\S]*?<\/section>/)[0];
 assert.match(privatePanel, /外部に送信.*追加料金/);
 assert.match(privatePanel, /私的事情を話さないことは未検証/);
@@ -371,6 +372,94 @@ for (const transition of ["source", "mode"]) {
   assert.equal(requests(), 0);
 }
 console.log("PASS: technical choice scope, timing ownership and captured preparation remain separate.");
+
+// Existing setup/control fixture: key failures are not call failures, while
+// another rejected setup operation remains visible and cannot be cleared by a key reply.
+{
+  const f = createFixtureDocument(), start = Socket.instances.length;
+  const page = {...context, document:f.document, window:{addEventListener() {}}};
+  vm.runInNewContext(script, page, {filename:"app-state-recovery-regression.js", timeout:5000});
+  const setupPage = Socket.instances.slice(start).find(s => s.url.endsWith("/setup"));
+  const callPage = Socket.instances.slice(start).find(s => s.url.endsWith("/control"));
+  const el = id => f.elements.get(id);
+  setupPage.receive({type:"ready", token:"state-fixture", phase:"idle", key_state:"not_saved", test_backend:false,
+    budget:{mode:"browser-user-operation",allowed:true,reason:"user_confirmation"}});
+  callPage.onopen(); callPage.receive(idleStatus);
+  setupPage.receive({type:"setup",action:"save-key",ok:false,phase:"idle",key_state:"not_saved"});
+  assert.match(el("customer-key-feedback").textContent, /保存を確認できません/);
+  assert.doesNotMatch(el("journey-state").textContent, /会話または操作を完了できません/);
+  setupPage.receive({type:"setup",action:"audio-prepare",ok:false,phase:"idle",key_state:"not_saved"});
+  assert.match(el("journey-state").textContent, /会話または操作を完了できません/);
+  setupPage.receive({type:"setup",action:"save-key",ok:true,phase:"idle",key_state:"saved"});
+  assert.match(el("journey-state").textContent, /会話または操作を完了できません/);
+  setupPage.receive({type:"setup",action:"prepare",ok:true,phase:"running",browser_audio_selected:true});
+  const live = {...idleStatus,entrypoint:"incoming",incoming_mode:"live",state:"mock-ai",
+    binding:{call_record_id:"recovery-fixture",connection_generation:5,owner:"ai"},
+    external_caller:{available:false,ready:true,counts:{}}};
+  vm.runInNewContext('callerBinding={call_record_id:"recovery-fixture",connection_generation:5}; callerStream={getTracks:()=>[{readyState:"ended",stop(){}}]}', page);
+  callPage.receive(live);
+  assert.match(el("call-state").textContent, /マイクの接続を確認できません/);
+  callPage.receive({...live,state:"ending"});
+  assert.equal(el("hangup").disabled, true);
+  const sent = callPage.sent.length;
+  el("hangup").click();
+  assert.equal(callPage.sent.length, sent);
+  setupPage.receive({type:"setup",action:"status",ok:true,phase:"finished"});
+  callPage.receive({...live,state:"fault",history_save:"not-attempted",transcript_save:"incomplete",
+    summary:{channel_observation:{ended:false},end_reason:"end-unconfirmed",fields:idleStatus.fields,
+      identifiers:{call_record_id:"recovery-fixture"}}});
+  assert.equal(el("end-recheck").hidden, false);
+  assert.match(el("beginner-result-state").textContent, /終了は未確認/);
+  assert.match(el("beginner-save").textContent, /保存は開始されていません/);
+  assert.match(el("beginner-transcript-brief").textContent, /保存未完了/);
+  el("beginner-results").click();
+  assert.equal(el("beginner-results").hidden, true);
+  setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle"});
+  callPage.receive(idleStatus);
+  assert.equal(el("beginner-result").hidden, true);
+}
+console.log("PASS: key failure isolation, disconnected microphone, ending and independent terminal states.");
+
+const recoveryCheck = (async () => {
+  const f = createFixtureDocument(), start = Socket.instances.length;
+  const binding = {call_record_id:"recheck-fixture",connection_generation:9,owner:"ai"};
+  const terminal = {...idleStatus,entrypoint:"incoming",incoming_mode:"live",state:"fault",binding,
+    history_save:"not-attempted",transcript_save:"incomplete",
+    summary:{channel_observation:{ended:false},end_reason:"end-unconfirmed",fields:idleStatus.fields,
+      identifiers:{call_record_id:binding.call_record_id}}};
+  let response = {...terminal,binding:{...binding,call_record_id:"other-fixture"}};
+  const page = {...context,document:f.document,window:{addEventListener() {}},fetch:async url => ({
+    ok:true,json:async () => url === "/status" ? response : {records:[],last_write_status:"none"}})};
+  vm.runInNewContext(script,page,{filename:"app-end-recheck-regression.js",timeout:5000});
+  const sockets = Socket.instances.slice(start);
+  const setupPage = sockets.find(s => s.url.endsWith("/setup")), callPage = sockets.find(s => s.url.endsWith("/control"));
+  const el = id => f.elements.get(id);
+  setupPage.receive({type:"ready",token:"fixture-owner",phase:"running",run_nonce:"owned-nonce",browser_audio_selected:true,
+    budget:{mode:"browser-user-operation",allowed:true}});
+  callPage.onopen(); callPage.receive(terminal);
+  const setupBefore = setupPage.sent.length, controlBefore = callPage.sent.length;
+  await el("end-recheck").onclick();
+  assert.match(el("end-recheck-feedback").textContent, /再確認できません.*終了したとは限りません/);
+  assert.equal(vm.runInNewContext("lastStatus.binding.call_record_id",page), binding.call_record_id);
+  response = {...terminal,binding:{...binding,owner:"human"}};
+  await el("end-recheck").onclick();
+  assert.match(el("end-recheck-feedback").textContent, /再確認できません/);
+  response = terminal;
+  await el("end-recheck").onclick();
+  assert.match(el("end-recheck-feedback").textContent, /未確認のまま.*終話を証明できません/);
+  assert.match(el("beginner-save").textContent, /保存は開始されていません/);
+  assert.match(el("beginner-transcript-brief").textContent, /保存未完了/);
+  assert.equal(setupPage.sent.length, setupBefore);
+  assert.equal(callPage.sent.length, controlBefore);
+  // The retained live setup stop is still a separate owner/nonce-bound request.
+  assert.equal(el("beginner-stop").hidden, false);
+  el("beginner-stop").click();
+  assert.equal(setupPage.sent.at(-1).action, "cancel");
+  assert.equal(setupPage.sent.at(-1).token, "fixture-owner");
+  assert.equal(setupPage.sent.at(-1).nonce, "owned-nonce");
+  assert.equal(callPage.sent.length, controlBefore);
+  console.log("PASS: same-target terminal recheck and separately nonce-bound safe stop.");
+})();
 
 // The isolated personal URL claims only its own setup socket. All media and
 // network objects below are fakes; selecting and preparing never acquires a mic.
@@ -1058,7 +1147,8 @@ let normalCapture;
   assert.match(el("journey-state").textContent, /次の会話を始められます/);
   assert.match(el("journey-next").textContent, /媒体障害.*保存と回収は確認済み/);
   assert.equal(el("beginner-start").hidden, false);
-  assert.equal(el("beginner-results").hidden, false);
+  assert.equal(el("beginner-result").hidden, false);
+  assert.equal(el("beginner-results").hidden, true);
   assert.equal(setupPage.sent.length, sentBeforeRearm);
   assert.equal(microphoneRequests, 0);
   if (process.env.DENWAMATE_UI_NORMAL_PROJECTIONS) {
@@ -1150,21 +1240,22 @@ const historyCoverageCheck = (async () => {
   await vm.runInNewContext("refreshReceptionHistory()",page);
   const entry = list.children[0].children[0];
   const show = entry.children.find(el => el.textContent === "この通話のAI区間の会話文字を表示");
-  const transcript = entry.children.at(-1);
+  const transcript = entry.children.find(el => el.className === "history-transcript-container");
+  const openTranscript = async () => { if (!transcript.hidden) await show.listeners.click(); await show.listeners.click(); };
   const guidance = entry.children.find(el => el.className === "history-reception-guidance");
   assert.match(guidance.textContent, /未取得または確認待ち.*会話文字.*受付内容を訂正できません/);
-  await show.listeners.click();
+  await openTranscript();
   let note = transcript.children[0].textContent;
   assert.match(vm.runInNewContext("receptionProcessingText(undefined)", page), /処理理由は記録されていないか、この画面では未確認/);
   data.reception_observation = processingObservation;
   page.fixtureObservation = data.reception_observation;
-  await show.listeners.click();
+  await openTranscript();
   note = transcript.children[0].textContent;
   assert.doesNotMatch(note, /保留 2件|拒否 1件|受付候補の処理理由/);
   assert.match(vm.runInNewContext("receptionProcessingText(fixtureObservation)", page), /保留 2件、拒否 1件、適用 0件.*現在の各項目の状態や保存成功とは別/);
   assert.match(vm.runInNewContext("receptionProcessingText(fixtureObservation)", page), /発信者の根拠文字を照合できず待機 2件.*根拠が複数に一致/);
   delete data.reception_observation.pending_reasons;
-  await show.listeners.click();
+  await openTranscript();
   assert.match(vm.runInNewContext("receptionProcessingText(fixtureObservation)", page), /保留の理由は記録されていないか未確認/);
   assert.doesNotMatch(note, /fixture-do-not-display/);
   delete data.reception_observation;
@@ -1174,13 +1265,13 @@ const historyCoverageCheck = (async () => {
   assert.match(note, /実際の発声や受聴を証明しません/);
   data.status = "incomplete";
   data.coverage = {completeness:"unknown",human_gap:{...coverageGap,route:"unconfirmed",started_at:"not-a-time",ended_at:"2026-02-30T00:00:00+00:00"}};
-  await show.listeners.click();
+  await openTranscript();
   note = transcript.children[0].textContent;
   assert.match(note, /保存未完了.*完全かは未確認.*切替の成立は未確認/);
   assert.match(note, /切替要求の観測 確認できません \/ 終話処理の観測 確認できません/);
   assert.doesNotMatch(note, /保存済み|not-a-time|2026-02-30/);
   data.coverage = undefined;
-  await show.listeners.click();
+  await openTranscript();
   assert.match(transcript.children[0].textContent, /完全かは未確認.*有人交代した場合/);
   record.fields.name = {state:"confirmed",value:"架空"};
   record.candidate_provenance = {purpose:{origin:"ai",quote_alignment:"unverified",revision:1,
@@ -1188,6 +1279,19 @@ const historyCoverageCheck = (async () => {
   vm.runInNewContext("serverReceptionRecords = [fixtureRecord]; renderReceptionHistory([])",page);
   const candidateEntry = list.children[0].children[0];
   assert.equal(candidateEntry.children[1].textContent, "通話の終了を記録");
+  const columns = candidateEntry.children[0].children;
+  assert.deepEqual(columns.map(column => column.children[0].textContent), ["日時", "氏名", "用件", "対応状況"]);
+  assert.equal(columns[2].children[1].textContent, "架空");
+  assert.match(columns[2].children[2].textContent, /AI候補・相手未確認.*一致は未確認/);
+  const evidence = candidateEntry.children.at(-1).children[1];
+  assert.equal(evidence.textContent, "保存された確認根拠はありません。");
+  record.confirmations = {name:{output_state:"llm-semantic",question_spans:[],answer:"架空の返答"}};
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  assert.doesNotMatch(list.children[0].children[0].children.at(-1).children[1].textContent, /確認対象|undefined/);
+  assert.equal(transcript.hidden, false);
+  await show.listeners.click();
+  assert.equal(transcript.hidden, true);
+  assert.match(show.textContent, /表示/);
   assert.doesNotMatch(candidateEntry.children[2].textContent, /fixture-history|通話ID|Rust|試験connector/);
   assert.match(candidateEntry.children[2].textContent, /相手が確認済み.*AI候補・相手未確認.*会話文字との一致は未確認/);
   assert.equal(vm.runInNewContext(`receptionFieldLabel("確認済み: 架空", {origin:"ai",quote_alignment:"matched"})`, page),
@@ -1528,7 +1632,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       document.querySelector('#api-mode').value="mock";
       document.querySelector('#api-mode').dispatchEvent(new Event("change"));true`);
     // The ordinary key area does not require selecting a live test mode.
-    await click("#nav-settings"); await click("#goal-ai");
+    await click("#nav-settings");
     assert.equal(await evaluate("document.querySelector('#api-mode').value"), "mock");
     await evaluate(`document.querySelector('#api-key').value='synthetic-key-only';
       document.querySelector('#api-key').dispatchEvent(new Event('input'));true`);
@@ -1766,7 +1870,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await assertHeaderState("ended");
     await click("#beginner-results");
     assert.equal(await evaluate("document.querySelector('#beginner-result').getClientRects().length > 0"), true);
-    assert.match(await text("#beginner-save"), /まだ保存されていません/);
+    assert.match(await text("#beginner-save"), /保存は開始されていません/);
     assert.match(await text("#beginner-transcript-brief"), /未完了/);
     await click("#beginner-result details summary");
     assert.match(await text("#beginner-transcript"), /未完了/);
@@ -1985,11 +2089,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
 if (process.argv[2] === "--browser" || (!process.argv[2] && process.platform === "win32")) {
   const captureRoot = process.argv[2] === "--browser" ? process.argv[3] : path.join(require("node:os").tmpdir(),
     "opencode", "denwamate-windows-v5-a0744961", "ui-beginner-20261115");
-  Promise.all([historyCoverageCheck, beginnerBrowserRegression(captureRoot)])
+  Promise.all([historyCoverageCheck, recoveryCheck, beginnerBrowserRegression(captureRoot)])
     .then(() => console.log(`ELAPSED: ${(Number(process.hrtime.bigint() - startedAt) / 1e9).toFixed(3)}s`))
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else {
-  historyCoverageCheck.then(() => {
+  Promise.all([historyCoverageCheck, recoveryCheck]).then(() => {
     if (process.argv[2] !== "--unit-only") console.log("SKIP: real-browser UI regression requires --browser and an installed browser on this platform.");
     console.log(`ELAPSED: ${(Number(process.hrtime.bigint() - startedAt) / 1e9).toFixed(3)}s`);
   }).catch(error => { console.error(error); process.exitCode = 1; });

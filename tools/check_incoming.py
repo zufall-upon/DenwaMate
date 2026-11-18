@@ -25,6 +25,21 @@ from unittest.mock import Mock, patch
 import uuid
 import wave
 
+# A direct invocation must not place fixture workspaces, keys or budget data
+# under the application's private root. Keep the already installed runtime
+# read-only and use a separate, persistent parent for disposable test runs.
+# Explicit fixture roots/runtimes supplied by a caller remain authoritative.
+if __name__ == "__main__" and "DENWAMATE_PRIVATE" not in os.environ:
+    application_root = Path.home() / "_temp" / "DenwaMate"
+    fixture_root = Path.home() / "_temp" / Path(__file__).resolve().parents[1].name / ".sortie-env" / "incoming-tests"
+    os.environ.setdefault("DENWAMATE_RUNTIME", str(application_root / ".sortie-env" / "runtime"))
+    os.environ["DENWAMATE_PRIVATE"] = str(fixture_root)
+    previous_umask = os.umask(0o077)
+    try:
+        (fixture_root / "runs").mkdir(mode=0o700, parents=True, exist_ok=True)
+    finally:
+        os.umask(previous_umask)
+
 import check_poc as lab
 import poc_server as app
 from asterisk_ami import AMI
@@ -5717,7 +5732,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.js("scrollTo(0,0);return true")
                     (lab.ROOT / "docs/images/poc-incoming-live-local.png").write_bytes(base64.b64decode(driver.call("/screenshot")))
                 record_lifecycle("hangup-request", console)
-                driver.click("#hangup")
+                driver.click("#beginner-stop")
                 lab.wait_for(lambda: driver.text("#call-state") == "終話", 8, "incoming hangup failed")
                 if live and not via_ui: self.assertEqual(manager.variable(unrelated, "UNIQUEID"), unrelated)
                 self.assertIn("春野", driver.text("#result-summary"))

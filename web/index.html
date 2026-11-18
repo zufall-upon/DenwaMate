@@ -16,7 +16,7 @@
   </nav>
   <div id="activity-banner" class="activity-banner" role="status" hidden>
     <div><strong id="activity-state">接続状態を確認中</strong><span id="activity-detail">現在の状態を確認してください。</span></div>
-    <div class="buttons"><button id="activity-return" type="button">受付に戻る</button><button id="beginner-stop" class="danger" type="button" hidden>接続を中止する</button></div>
+    <div id="activity-actions" class="buttons"><button id="activity-return" type="button">受付に戻る</button><button id="beginner-stop" class="danger" type="button" hidden>接続を中止する</button></div>
   </div>
   <main>
     <section id="journey" class="panel journey" aria-labelledby="journey-title">
@@ -33,7 +33,9 @@
         <button id="beginner-start" class="primary" aria-describedby="beginner-start-explanation" disabled>このPCで会話する</button>
         <button id="beginner-mic" hidden>相手役のマイクを接続する</button>
         <button id="beginner-results" hidden>受付結果を見る</button>
+        <button id="end-recheck" type="button" hidden>終了状況を再確認</button>
       </div>
+      <p id="end-recheck-feedback" class="small" role="status" aria-live="polite"></p>
       <p id="beginner-start-explanation" class="small">開始前に利用条件と費用を確認します。</p>
       <section id="recent-reception" class="recent-reception" hidden aria-label="未対応の受付">
         <strong>未対応の受付</strong><p id="recent-reception-text"></p><button id="recent-history" type="button">履歴を見る</button>
@@ -51,15 +53,6 @@
         <p class="small">料金はアプリ外で管理してください。金額の超過検出は行いません。</p>
         <div class="buttons"><button id="beginner-confirm-start" class="primary" disabled>同意して会話を始める</button><button id="beginner-back">戻る</button></div>
         <p id="beginner-confirm-reason" class="small"></p>
-      </section>
-      <section id="private-proxy" class="private-proxy" hidden aria-labelledby="private-proxy-title">
-        <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開指示</h3><span class="pill">会話文字とは別</span></div>
-        <p class="small">AIへの指示は外部に送信され、追加料金が生じる場合があります。取消後の復帰や相手の聴取、AIが私的事情を話さないことは未検証です。</p>
-        <label for="private-proxy-input">AIに伝えること</label>
-        <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
-        <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
-        <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
-        <p class="small">保留・取消は未送出の待機音声を止めます。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
       </section>
       <section id="beginner-result" class="beginner-result" aria-labelledby="beginner-result-title" hidden>
         <h2 id="beginner-result-title">受付結果</h2>
@@ -181,7 +174,16 @@
     <div class="columns">
       <section id="call-panel" class="panel call-panel"><div class="panel-heading"><h2>会話と受付内容</h2><span id="connection" class="pill">画面接続中…</span></div>
         <div class="call-state"><span id="state-dot" class="dot"></span><div><span class="label">現在の状態</span><h3 id="call-state">待機</h3></div></div>
-        <div class="buttons call-actions"><div><button id="handoff" disabled aria-describedby="handoff-reason">人相当へ模擬交代</button><small id="handoff-reason">試験中に使えます。</small></div><div><button id="hangup" disabled aria-describedby="hangup-reason">終話</button><small id="hangup-reason">通話を終了します。</small></div><div><button id="stop" class="danger" disabled aria-describedby="stop-reason">試験停止</button><small id="stop-reason">準備中も中断できます。</small></div></div>
+        <div class="buttons call-actions"><div><button id="handoff" disabled aria-describedby="handoff-reason">人相当へ模擬交代</button><small id="handoff-reason">試験中に使えます。</small></div><div id="call-end-slot"></div><div><button id="hangup" disabled aria-describedby="hangup-reason">終話</button><small id="hangup-reason">通話を終了します。</small></div><div><button id="stop" class="danger" disabled aria-describedby="stop-reason">試験停止</button><small id="stop-reason">準備中も中断できます。</small></div></div>
+      <section id="private-proxy" class="private-proxy" hidden aria-labelledby="private-proxy-title">
+        <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開指示</h3><span class="pill">会話文字とは別</span></div>
+        <p class="small">AIへの指示は外部に送信され、追加料金が生じる場合があります。取消後の復帰や相手の聴取、AIが私的事情を話さないことは未検証です。</p>
+        <label for="private-proxy-input">AIに伝えること</label>
+        <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
+        <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
+        <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
+        <p class="small">保留・取消は未送出の待機音声を止めます。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
+      </section>
         <div class="handoff-feedback" role="status" aria-live="polite"><strong id="handoff-status">未要求</strong><small id="handoff-detail">操作の受理と媒体観測を分離</small></div>
         <p id="action-message" role="status" aria-live="polite"></p>
         <div class="conversation-and-intake">
@@ -213,9 +215,9 @@
       <p class="eyebrow">保存した受付</p><h1>受付履歴</h1>
       <p>用件を選んで内容を確認し、対応状況を管理できます。</p>
     </div>
-    <details id="reception-history" class="panel setup-panel" open><summary><strong>保存した用件</strong></summary>
+    <details id="reception-history" class="panel setup-panel" open><summary><strong>受付履歴</strong></summary>
       <p class="small">受付内容とAI応対中の会話文字はこのPCに保存します。有人交代後の会話は記録されません。</p>
-      <button id="history-refresh" type="button">最新の履歴を読み込む</button>
+      <button id="history-refresh" type="button">更新</button>
       <p id="history-name-note" class="small">氏名は音声認識の表記です。漢字の指定がない場合、漢字は確認されていません。</p><p id="history-status" class="small" role="status">保存状態を確認中です。</p><p id="history-action-status" class="small" role="status"></p><ol id="history-list"></ol>
     </details>
     <details id="technical-info" class="panel setup-panel"><summary><strong>技術情報・診断</strong><span class="small">接続の内訳と試験記録</span></summary>

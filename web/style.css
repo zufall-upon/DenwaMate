@@ -132,3 +132,30 @@ body[data-view=settings] #goal-nav { grid-template-columns:minmax(0,1fr); }
 #customer-key-feedback:empty { display:none; }
 
 body[data-view=reception] #synthetic { display:none; }
+
+/* One customer state and one ordinary end action; the independent stop path
+   remains available in the shared activity banner during pending operations. */
+body[data-view="reception"] #activity-banner > div:first-child,
+body[data-view="reception"] #activity-return,
+body[data-view="reception"] #call-panel .call-state,
+body[data-view="reception"][data-standard-end="true"] .call-actions > div:has(#hangup),
+body[data-view="reception"][data-can-handoff="false"] .call-actions > div:has(#handoff),
+body[data-view="reception"][data-end-in-progress="true"] .call-actions > div:has(#hangup),
+body[data-view="settings"] #goal-nav,
+body[data-view="history"] #reception-history > summary { display:none; }
+body[data-view="reception"] #activity-banner { justify-content:flex-end; }
+body[data-view="reception"][data-standard-end="true"] #activity-banner { display:none; }
+#call-end-slot:empty { display:none; }
+body[data-view="history"] #history-intro { margin-bottom:0; border-bottom:0; border-radius:12px 12px 0 0; }
+body[data-view="history"] #reception-history { border-top:0; border-radius:0 0 12px 12px; }
+#history-list { list-style:none; padding:0; }
+#history-list .history-summary { display:grid; grid-template-columns:1.2fr 1fr 1.5fr .7fr auto; gap:12px; }
+#history-list .history-summary::after { content:"詳細を開く ▾"; align-self:center; color:var(--teal); font-size:12px; }
+#history-list details[open] > .history-summary::after { content:"詳細を閉じる ▴"; }
+#history-list .history-summary small, #history-list .history-summary strong { display:block; }
+#history-list .history-summary small { color:var(--muted); font-size:11px; font-weight:400; }
+#history-list .history-summary strong { color:var(--ink); font-size:13px; overflow-wrap:anywhere; }
+#history-list .history-summary .history-field-state { color:var(--muted); font-size:11px; }
+.history-transcript-container[hidden] { display:none; }
+#end-recheck-feedback:empty { display:none; }
+@media(max-width:700px) { #history-list .history-summary { grid-template-columns:repeat(2,minmax(0,1fr)); } #history-list .history-summary::after { grid-column:1/-1; } }
