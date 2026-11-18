@@ -6839,6 +6839,118 @@ class IncomingAcceptanceTests(unittest.TestCase):
             caller.close()
             if manager: manager.close()
 
+    def test_synthetic_reception_proposals_over_websocket(self):
+        """Exercise the public proposal path with independent invented input."""
+        caller, manager, exercised, stopped = AudioCaller(), None, False, threading.Event()
+        commands = []
+
+        def observe(stage, console):
+            nonlocal manager, exercised
+            if console.ready.is_set() and manager is None:
+                manager = AMI(console.manager_port, 'local-fixture', console.fixture_secret)
+                manager.action('Originate', Channel='Local/s@denwamate-local-in/n', Application='AudioSocket',
+                               Data=f'{caller.uuid},127.0.0.1:{caller.port}', Async='true', Codecs='slin')
+            if not console.call or exercised or console.call['ai'].input_sent <= 3:
+                return
+            exercised = True
+            peer = console.call['ai']
+            peer.ai.reception_complete_hook = None
+            engine, send = peer.server.engine, peer.server.engine.send
+
+            def capture(message):
+                commands.append(json.loads(message))
+                send(message)
+
+            engine.send = capture
+
+            def say(text, speaker='caller'):
+                engine.emit({'type': 'session.input_transcript.delta' if speaker == 'caller'
+                             else 'session.output_transcript.delta', 'delta': text,
+                             'start_ms': 1, 'end_ms': 2})
+                lab.wait_for(lambda: peer.ai.transcript_snapshot() and
+                             peer.ai.transcript_snapshot()[-1]['text'] == text, 4,
+                             'synthetic transcript not retained')
+
+            def response(event):
+                engine.emit({'type': 'response.event', 'delegation_id': 'invented', 'event': event})
+
+            def propose(tool, field, operation, value, revision, evidence, question='', version=None):
+                response({'type': 'response.output_item.done', 'item': {
+                    'type': 'function_call', 'call_id': tool, 'name': 'record_reception_update',
+                    'arguments': json.dumps(dict(field=field, operation=operation, value=value,
+                                                 revision=revision, evidence=evidence,
+                                                 question=question, context_version=version),
+                                            ensure_ascii=False)}})
+                outputs = lambda: [json.loads(c['item']['output']) for c in commands
+                                   if c.get('item', {}).get('call_id') == tool]
+                lab.wait_for(lambda: len(outputs()) == 1, 4, 'synthetic proposal receipt missing')
+                return outputs()[0]
+
+            def current(field, revision, evidence, tool):
+                result = propose(tool, field, 'review', '', revision, evidence)
+                self.assertEqual(result['result'], 'error:context', result)
+                self.assertEqual(result['context']['backend_input_visibility'], 'unknown')
+                return result['context']['version']
+
+            engine.emit({'type': 'session.delegation.created', 'delegation': {
+                'id': 'invented', 'target': 'responses'}})
+            response({'type': 'response.created', 'response': {'id': 'invented-response'}})
+            say('受付いたします。', 'assistant')
+            # Assistant punctuation interrupts split caller evidence; none of
+            # these events is sourced from a recorded call.
+            chunks = ['仮', 'の', '名', '前', 'は', '森', '川', 'です', '。']
+            for i, chunk in enumerate(chunks):
+                say(chunk)
+                if i == 3:
+                    say('、', 'assistant')
+            evidence = ''.join(chunks)
+            name = propose('invented-name', 'name', 'set', '森川', 0, evidence)
+            self.assertEqual(name['status'], 'applied', name)
+            self.assertEqual(name['revision'], 1)
+            say('展示棚の寸法を相談したいです。')
+            purpose = propose('invented-purpose', 'purpose', 'set', '展示棚の寸法の相談', 0,
+                              '展示棚の寸法を相談したいです。')
+            self.assertEqual(purpose['status'], 'applied', purpose)
+            say('森川様でよろしいですか。', 'assistant')
+            say('ええ、そのとおりです。')
+            version = current('name', 1, 'ええ、そのとおりです。', 'invented-context')
+            stale = propose('invented-stale', 'name', 'confirm', '', 0,
+                            'ええ、そのとおりです。', '名前の確認', version)
+            self.assertEqual(stale['result'], 'error:revision', stale)
+            confirmed = propose('invented-confirm', 'name', 'confirm', '', 1,
+                                'ええ、そのとおりです。', '名前の確認', version)
+            self.assertEqual(confirmed['status'], 'applied', confirmed)
+            self.assertTrue(confirmed['fields']['name'].startswith('確認済み:'))
+            self.assertFalse(confirmed['reception_complete'])
+            say('用件はこちらでよろしいですか。', 'assistant')
+            say('はい。')
+            say('資料も必要ですか。', 'assistant')
+            say('はい。')
+            ambiguous_version = current('purpose', 1, 'はい。', 'invented-ambiguous-context')
+            ambiguous = propose('invented-ambiguous', 'purpose', 'confirm', '', 1, 'はい。',
+                                '用件の確認', ambiguous_version)
+            self.assertEqual((ambiguous['status'], ambiguous.get('reason')),
+                             ('rejected', 'caller evidence ambiguous'), ambiguous)
+            self.assertTrue(ambiguous['fields']['purpose'].startswith('確認待ち:'))
+            say('追加の内容はありますか。', 'assistant')
+            say('配送は不要です。')
+            stale_review = propose('invented-stale-context', 'purpose', 'review', '', 1,
+                                   '配送は不要です。', version=version)
+            self.assertEqual(stale_review['result'], 'error:context', stale_review)
+            self.assertFalse(console.reception_ready(console.call['control_port']))
+            self.assertEqual(console.history_store.read(), [])
+            response({'type': 'response.completed', 'response': {'id': 'invented-response', 'output': []}})
+            stopped.set()
+
+        try:
+            code, result = self.execute(['--accept', '--wait-seconds', '5', '--max-elapsed', '15'], observe, stopped)
+            self.assertTrue(exercised)
+            self.assertEqual(code, 0, result)
+        finally:
+            caller.close()
+            if manager:
+                manager.close()
+
     def _check_reception_trial32_contract_over_websocket(self):
         """Retained trial32 order and reconstructable proposals; no paid API.
 
