@@ -672,6 +672,8 @@ function beginnerStartupOutcome(result) {
 }
 function renderJourney(s = lastStatus) {
   const incoming = s?.entrypoint === "incoming";
+  const live = incoming && s?.incoming_mode === "live";
+  const injected = live && s?.connector_kind === "injected-test";
   const active = !!s && (!["idle", "ended", "fault"].includes(s.state) || (incoming && incomingTargetStoppable(s)));
   const mockPreparationOverlap = !incoming && active && setupPhase === "prepared";
   // Setup falls back to the retained mock console until an incoming console
@@ -770,6 +772,8 @@ function renderJourney(s = lastStatus) {
   $("beginner-stop").disabled = beginnerCancelRequested || foreignPreparation || (!setupToken && !connected);
   $("beginner-stop").textContent = incoming && ["greeting", "mock-ai", "human", "handoff-failed", "fault"].includes(s?.state) ?
     "会話を終える" : !incoming && active && setupPhase === "prepared" ? "模擬体験を停止する" : "接続を中止する";
+  $("beginner-stop").classList.toggle("primary", document.body.dataset.standardEnd === "true");
+  $("beginner-stop").classList.toggle("danger", document.body.dataset.standardEnd !== "true");
   $("beginner-mic").hidden = !(browserCallerSelected && s?.external_caller?.available && !callerBinding && !beginnerCancelRequested);
   $("beginner-mic").disabled = $("caller-microphone").disabled;
   document.body.dataset.precall = String(browserCallerSelected && !s?.external_caller?.ready &&
@@ -783,7 +787,7 @@ function renderJourney(s = lastStatus) {
     noFields && noTranscript && !s?.summary && $("private-proxy").hidden &&
     !$("private-proxy-input").value.trim() && !stagedProxy);
   $("beginner-results").hidden = !terminal || !$("beginner-result").hidden;
-  $("beginner-results").classList.toggle("primary", reviewBeforeStart);
+  $("beginner-results").classList.toggle("primary", reviewBeforeStart && !active);
   $("journey-history").hidden = stoppable || !$("beginner-confirm").hidden || !$("beginner-result").hidden;
   $("beginner-results").setAttribute("aria-expanded", String(!$("beginner-result").hidden));
   $("beginner-result-collapse").setAttribute("aria-expanded", String(!$("beginner-result").hidden));
@@ -934,7 +938,7 @@ function renderJourney(s = lastStatus) {
         (privateProxyIdentity(s) === proxyIdentity && proxySelectedAuthoritative === false) ?
         "" : privateProxyReady(s) ? "必要に応じてAIに指示できます。" :
         s.private_proxy?.available ? "AIへの指示は指示欄で状態を確認してください。" : "";
-      state = "AIが応対中です"; next = `${browserCallerSelected ? "相手役が用件を話せます。" : "会話の状態を確認できます。"}${privateNote}`;
+      state = "AIが応対中です"; next = `${browserCallerSelected && injected ? "相手役が用件を話せます。" : "会話の状態を確認できます。"}${privateNote}`;
     } else if (callerDisconnected) {
       state = "マイクの接続を確認できません"; next = "音声が途切れた可能性があります。会話を終了し、接続状態を確認してください。";
       tone = "warning";
@@ -988,7 +992,7 @@ function renderJourney(s = lastStatus) {
   $("mode-tag").textContent = state;
   $("try-reason").textContent = canTry ? "合成音と架空データの模擬体験です。" : "試験中は二重に開始できません。";
   $("journey-link").href = "#call-panel"; $("journey-link").textContent = "受付へ戻る";
-  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? "相手役と同じマイクは同時に使えません。交代には別の音声準備が必要です。" : "「自分で対応する音声を準備」から音声を準備してください。") : "こちらの音声は準備済みです。交代するとAIへの送信を止めます。";
+  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? `${live && !injected ? "発信者" : "相手役"}と同じマイクは同時に使えません。交代には別の音声準備が必要です。` : "「自分で対応する音声を準備」から音声を準備してください。") : "こちらの音声は準備済みです。交代するとAIへの送信を止めます。";
   if (preparationUnconfirmed || preparationFailed) $("handoff-reason").textContent = "";
   $("hangup-reason").textContent = incoming && !targetStoppable ? "操作対象を確認できません。接続先で状態を確認してください。" :
     !active ? "通話が始まると使えます。" : pending ? `操作の完了を待つか、${incoming ? "安全停止を要求" : "試験停止"}を選んでください。` : "この通話を通常の手順で終了します。";

@@ -981,6 +981,10 @@ assert.equal($("private-proxy").hidden, true, "unselected private controls must 
 assert.equal($("private-proxy-input").disabled, true);
 assert.match($("journey-next").textContent, /相手役が用件を話せます/);
 assert.doesNotMatch($("journey-next").textContent, /AIに指示できます/);
+control.receive({...unavailableCall,connector_kind:"authorized-live-request"});
+assert.doesNotMatch($("journey-next").textContent + $("handoff-reason").textContent, /相手役/);
+assert.match($("handoff-reason").textContent, /発信者と同じマイク/);
+control.receive(unavailableCall);
 vm.runInNewContext("browserCallerSelected=false; render(lastStatus)", context);
 assert.doesNotMatch($("journey-next").textContent, /相手役/);
 assert.match($("journey-next").textContent, /AIが応対中|会話の状態/);

@@ -214,7 +214,7 @@ body[data-journey-tone="success"] #mode-tag { background:#e9f4ee; border-color:#
 .preparation-actions { margin:10px 0 0; align-items:center; }
 .preparation-actions:has(#beginner-mic[hidden]):has(#preparation-stop-slot:empty) { display:none; }
 .next-state { padding:12px 16px; margin:12px 0; }
-.call-actions { align-items:start; }
+.journey .call-actions { align-items:start; }
 .call-actions > div { min-width:0; }
 .call-actions button { width:100%; min-height:48px; }
 .call-actions small { margin-top:6px; }
