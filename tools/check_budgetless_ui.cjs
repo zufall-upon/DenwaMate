@@ -1882,7 +1882,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       for (const width of [320, 390]) {
         await cdp("Emulation.setDeviceMetricsOverride", {width, height:1000, deviceScaleFactor:1, mobile:false});
         assert.match(await text("#journey-state"), /交代準備.*未確認/);
-        assert.match(await text("#journey-next"), /交代は実行しておらず.*AIは停止していません.*再試行または終話/);
+        const recovery = await text("#journey-next");
+        assert.match(recovery, /交代は実行しておらず.*AIは停止していません/);
+        assert.match(recovery, entrypoint === "incoming" ?
+          /「自分で対応」を再度選ぶか「会話を終える」/ :
+          /「人相当へ模擬交代」を再度選ぶか「終話」/);
         assert.equal(await text("#activity-detail"), await text("#journey-next"));
         assert.equal(await evaluate("document.querySelector('#handoff').disabled"), false);
         assert.equal(await evaluate("document.querySelector('#call-panel').getClientRects().length > 0"), true);
@@ -2210,7 +2214,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       fields:{name:"確認済み: 架空",purpose:"確認待ち: 用件",callback:"未取得"}});true`);
     assert.match(await text("#journey-state"), /応対中/);
     assert.equal(await evaluate("document.body.dataset.view"), "reception");
-    assert.equal(await evaluate("document.querySelector('#private-proxy').closest('#journey') !== null"), true);
+    assert.equal(await evaluate("document.querySelector('#private-proxy').closest('#call-panel') !== null && document.querySelector('#private-proxy').closest('#api-panel') === null"), true);
     assert.equal(await evaluate("document.querySelector('#private-proxy').hidden"), true);
     assert.equal(await evaluate("document.querySelector('#private-proxy-input').disabled"), true);
     assert.equal(await evaluate("document.querySelector('#call-panel').getClientRects().length > 0"), true);
@@ -2309,7 +2313,13 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#nav-history");
     await evaluate("document.querySelector('#history-list li details').open=true;true");
     assert.match(await text("#history-list"), /架空/);
-    assert.match(await text("#history-list"), /相手が確認済み.*AI候補・相手未確認.*会話文字との一致は未確認/s);
+    assert.match(await text("#history-list"), /相手が確認済み.*AI候補・未確認/s);
+    assert.doesNotMatch(await text("#history-list"), /会話文字との一致は未確認/);
+    assert.match(await text("#history-list li > details > details > summary"), /確認の根拠/);
+    await click("#history-list li > details > details > summary");
+    assert.match(await text("#history-list li > details > details > details > summary"), /受付項目の確認状態の詳細/);
+    await click("#history-list li > details > details > details > summary");
+    assert.match(await text("#history-list"), /AI候補・相手未確認.*会話文字との一致は未確認/s);
     await click(".history-transcript-button");
     await waitFor("document.querySelector('.history-transcript')?.innerText.includes('架空の搬入相談')", "synthetic transcript unavailable");
     assert.match(await text("#history-list"), /会話文字は保存済み/);
