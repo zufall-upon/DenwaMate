@@ -4510,11 +4510,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                  8, "failed result not displayed")
                     self.assertNotIn("次の会話を始められます", driver.text("#journey-state"))
                     driver.click("#beginner-results")
-                    self.assertFalse(driver.js("return document.querySelector('#result-unsaved-review').hidden"))
-                    self.assertTrue(driver.js("return document.querySelector('#beginner-reset').disabled"))
-                    driver.click("#result-unsaved-ack")
-                    lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-reset').disabled"),
-                                 8, "failed result review not acknowledged")
+                    self.assertIn("保存に失敗", driver.text("#beginner-save"))
+                    self.assertIn("今回の保存は失敗", driver.text("#beginner-history"))
+                    self.assertFalse(driver.js("return document.querySelector('#beginner-reset').disabled"))
+                    legacy = driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1') || '[]')")
+                    self.assertNotIn(third.call_record_id, [item["id"] for item in legacy])
                     driver.click("#beginner-reset")
                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 8, "failed result reset unavailable")
 
@@ -5943,11 +5943,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                     driver.js("showWorkspace('settings');return true")
                                     if not driver.js("return document.querySelector('#api-panel').open"):
                                         driver.click("#api-panel summary")
-                                    if driver.js("return document.querySelector('#api-reset').disabled"):
-                                        driver.click("#nav-reception")
-                                        driver.click("#beginner-results")
-                                        driver.click("#result-unsaved-ack")
-                                        driver.click("#nav-settings")
+                                    lab.wait_for(lambda: not driver.js("return document.querySelector('#api-reset').disabled"),
+                                                 8, "finished setup reset unavailable")
                                     driver.click("#api-reset")
                                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 5, "setup reset failed")
                                     lab.wait_for(lambda: driver.js("return document.querySelector('#conversation').hidden"), 5, "old conversation visible in next generation")
@@ -11373,7 +11370,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 driver.js('showWorkspace("history");document.querySelector(' + json.dumps(active_selector + ' > details') +
                           ').open=true;document.querySelector(' + json.dumps(active_selector + ' details details') + ').open=true;return true')
                 semantic_text = driver.text(active_selector)
-                self.assertIn('確認対象（AIの解釈）: 直前に整理した氏名', semantic_text)
+                self.assertIn('確認対象の値: ' + active_ui['fields']['name']['value'], semantic_text)
+                self.assertIn('AIの確認内容（AIの解釈）: 直前に整理した氏名', semantic_text)
                 self.assertIn('AIによる意味の判断（音声の送出・相手の聴取は未検証）', semantic_text)
                 self.assertNotIn('AIの確認文（生成文字）: 直前に整理した氏名', semantic_text)
                 self.assertNotIn('送出区間: null', semantic_text)

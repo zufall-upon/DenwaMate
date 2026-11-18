@@ -89,7 +89,7 @@ assert.match(html, /今回の接続に同意します/);
 assert.match(html, /アプリは金額超過を検出せず/);
 assert.doesNotMatch(html, /2026年11月16日23時59分59秒（日本時間）/);
 assert.match(html, /実電話の接続・着信受付はまだ準備中/);
-assert.match(html, /終了後は結果を履歴で見られます/);
+assert.match(html, /保存された結果は履歴で見られます/);
 assert.match(html, /開始前に利用条件と費用を確認/);
 assert.match(html, /マイク音声をOpenAIのLiveに送り.*会話をResponsesにも送ります/);
 assert.match(html, /有人交代後の会話は記録されません/);
@@ -393,7 +393,7 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
   setupPage.receive({type:"setup",action:"save-key",ok:true,phase:"idle",key_state:"saved"});
   assert.match(el("journey-state").textContent, /会話または操作を完了できません/);
   setupPage.receive({type:"setup",action:"prepare",ok:true,phase:"running",browser_audio_selected:true});
-  const live = {...idleStatus,entrypoint:"incoming",incoming_mode:"live",state:"mock-ai",
+  const live = {...idleStatus,entrypoint:"incoming",incoming_mode:"live",state:"mock-ai",asterisk:true,rust:true,
     binding:{call_record_id:"recovery-fixture",connection_generation:5,owner:"ai"},
     external_caller:{available:false,ready:true,counts:{}}};
   vm.runInNewContext('callerBinding={call_record_id:"recovery-fixture",connection_generation:5}; callerStream={getTracks:()=>[{readyState:"ended",stop(){}}]}', page);
@@ -412,7 +412,7 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
   el("hangup").click();
   assert.equal(callPage.sent.length, sent);
   setupPage.receive({type:"setup",action:"status",ok:true,phase:"finished"});
-  callPage.receive({...live,state:"fault",history_save:"not-attempted",transcript_save:"incomplete",
+  callPage.receive({...live,state:"fault",asterisk:false,rust:false,history_save:"not-attempted",transcript_save:"incomplete",
     summary:{channel_observation:{ended:false},end_reason:"end-unconfirmed",fields:idleStatus.fields,
       identifiers:{call_record_id:"recovery-fixture"}}});
   assert.equal(el("end-recheck").hidden, false);
@@ -458,14 +458,14 @@ const recoveryCheck = (async () => {
   assert.match(el("beginner-transcript-brief").textContent, /保存未完了/);
   assert.equal(setupPage.sent.length, setupBefore);
   assert.equal(callPage.sent.length, controlBefore);
-  // The retained live setup stop is still a separate owner/nonce-bound request.
-  assert.equal(el("beginner-stop").hidden, false);
-  el("beginner-stop").click();
-  assert.equal(setupPage.sent.at(-1).action, "cancel");
-  assert.equal(setupPage.sent.at(-1).token, "fixture-owner");
-  assert.equal(setupPage.sent.at(-1).nonce, "owned-nonce");
+  // A retained terminal projection is not an active call, even if setup status lags.
+  assert.equal(el("beginner-stop").hidden, true);
+  assert.equal(el("stop").disabled, true);
+  el("beginner-stop").click(); el("stop").click();
+  assert.equal(setupPage.sent.length, setupBefore);
   assert.equal(callPage.sent.length, controlBefore);
-  console.log("PASS: same-target terminal recheck and separately nonce-bound safe stop.");
+  assert.match(el("end-recheck-feedback").textContent, /切り離し後の通話先は再確認できない/);
+  console.log("PASS: terminal recheck remains read-only and cannot stop a detached target.");
 })();
 
 // The isolated personal URL claims only its own setup socket. All media and
@@ -1182,6 +1182,68 @@ console.log("PASS: external confirmation, beginner sideband isolation and separa
 if (process.argv[2] === "--emit-beginner")
   console.log("BEGINNER_CAPTURE=" + JSON.stringify({prepare: beginnerPrepare, start: beginnerStart}));
 
+
+// Local-only synthetic projection: saving states, explicit clipboard use and
+// detached targets are independent. No real clipboard or service is used.
+const customerResultCheck = (async () => {
+  const f = createFixtureDocument(), start = Socket.instances.length, copies = [];
+  let rejectCopy = false, legacy = "[]", legacyWrites = 0;
+  const clipboard = {writeText:async text => { if (rejectCopy) throw new Error("denied"); copies.push(text); }};
+  const page = {...context,document:f.document,window:{addEventListener() {}},
+    localStorage:{getItem() { return legacy; },setItem(_key,value) { legacy=value; legacyWrites++; }},
+    navigator:{clipboard,mediaDevices:{getUserMedia() { throw new Error("unexpected microphone"); }}},
+    fetch:async () => ({ok:true,json:async () => ({records:[],last_write_status:"none"})})};
+  vm.runInNewContext(script,page,{filename:"app-customer-result-regression.js",timeout:5000});
+  const setupPage = Socket.instances.slice(start).find(s => s.url.endsWith("/setup"));
+  const callPage = Socket.instances.slice(start).find(s => s.url.endsWith("/control"));
+  const el = id => f.elements.get(id);
+  setupPage.receive({type:"ready",token:"copy-fixture",phase:"finished",key_state:"saved",
+    budget:{mode:"browser-user-operation",allowed:true}});
+  callPage.onopen();
+  const fields = {name:"確認済み: 架空の桜",purpose:"確認待ち: 架空の資料相談",callback:"辞退"};
+  const call = {...idleStatus,entrypoint:"incoming",incoming_mode:"live",state:"ended",fields,
+    binding:{call_record_id:"copy-fixture",connection_generation:1,owner:"ai"},
+    summary:{channel_observation:{ended:true},end_reason:"fixture",fields,identifiers:{call_record_id:"copy-fixture"}}};
+  const cases = [
+    ["failed","failed",/保存に失敗/,/今回の保存は失敗/,/保存に失敗/],
+    ["not-attempted","incomplete",/保存は開始されていません/,/今回の保存は未開始/,/保存未完了/],
+    ["incomplete","not-attempted",/保存は未完了/,/今回の保存は未完了/,/保存未開始/],
+    ["unknown","unknown",/保存状態は確認できません/,/今回の保存は未確認/,/保存状態は未確認/],
+    ["saved","saved",/保存されました/,/保存内容を確認/,/保存済み/]
+  ];
+  for (const [history,transcript,receipt,button,conversation] of cases) {
+    callPage.receive({...call,history_save:history,transcript_save:transcript});
+    assert.match(el("beginner-save").textContent, receipt);
+    assert.match(el("beginner-history").textContent, button);
+    assert.match(el("beginner-transcript-brief").textContent, conversation);
+    assert.equal(el("beginner-reset").disabled, false, "result review must not gate a safe reset");
+    assert.equal(copies.length, 0, "rendering must not copy");
+    assert.equal(legacyWrites, 0, "incoming result must not be relabeled as browser-only legacy history");
+  }
+  const active = {...call,state:"mock-ai",asterisk:true,rust:true};
+  page.activeFixture = active;
+  assert.equal(vm.runInNewContext("incomingTargetStoppable(activeFixture)", page), true);
+  assert.equal(vm.runInNewContext("incomingTargetStoppable({...activeFixture,asterisk:false,rust:false})", page), false);
+  assert.equal(vm.runInNewContext("incomingTargetStoppable({...activeFixture,binding:{...activeFixture.binding,owner:'pending'}})", page), false);
+  assert.equal(vm.runInNewContext("incomingTargetStoppable({...activeFixture,binding:{...activeFixture.binding,connection_generation:null}})", page), false);
+  vm.runInNewContext('updateReceptionHistory({identifiers:{call_record_id:"fictional-mock"}}, "架空の模擬結果")', page);
+  assert.equal(legacyWrites, 1, "legacy mock history remains available");
+  assert.doesNotMatch(html.match(/<footer>.*<\/footer>/)[0], /保存されます/);
+  callPage.receive({...call,history_save:"failed",transcript_save:"failed"});
+  await el("result-copy").onclick();
+  assert.equal(copies.length, 1);
+  assert.match(copies[0], /氏名: 相手が確認済み: 架空の桜/);
+  assert.match(copies[0], /用件: 確認待ち: 架空の資料相談/);
+  assert.match(copies[0], /折り返し先: 辞退/);
+  assert.match(el("result-copy-feedback").textContent, /コピーしました/);
+  rejectCopy = true; await el("result-copy").onclick();
+  assert.equal(copies.length, 1);
+  assert.match(el("result-copy-feedback").textContent, /コピーできませんでした.*手書き/);
+  page.navigator.clipboard = undefined; await el("result-copy").onclick();
+  assert.match(el("result-copy-feedback").textContent, /利用できません.*手書き/);
+  console.log("PASS: fictional result save states and explicit local-only copy outcomes.");
+})();
+
 // Exercise the history caller as well as the current-call projection above.
 const historyCoverageCheck = (async () => {
   const fixture = createFixtureDocument();
@@ -1223,12 +1285,16 @@ const historyCoverageCheck = (async () => {
   historyReadFails = true;
   await vm.runInNewContext("refreshReceptionHistory()",page);
   assert.match(historyStatus.textContent, /読み込めません.*前回.*再読み込み/);
+  assert.equal(historyStatus.dataset.stale, "true");
+  assert.equal(fixture.elements.get("history-refresh").textContent, "再読み込み");
   assert.doesNotMatch(historyStatus.textContent, /まだありません/);
   assert.equal(list.children.length, 2);
   assert.equal(list.children[0].children[0].children.find(el => el.tagName === "LABEL").children[0].disabled, true);
   historyReadFails = false;
   await vm.runInNewContext("refreshReceptionHistory()",page);
   assert.match(fixture.elements.get("history-action-status").textContent, /最新の保存内容を読み込みました/);
+  assert.equal(historyStatus.dataset.stale, "false");
+  assert.equal(fixture.elements.get("history-refresh").textContent, "更新");
   assert.equal(list.children[0].children[0].children.find(el => el.tagName === "LABEL").children[0].disabled, false);
   storageFails = true;
   vm.runInNewContext("updateReceptionHistory()",page);
@@ -1246,7 +1312,7 @@ const historyCoverageCheck = (async () => {
   historyResponse = {records:[record],last_write_status:"saved"};
   await vm.runInNewContext("refreshReceptionHistory()",page);
   const entry = list.children[0].children[0];
-  const show = entry.children.find(el => el.textContent === "この通話のAI区間の会話文字を表示");
+  const show = entry.children.find(el => el.textContent === "会話記録を開く");
   const transcript = entry.children.find(el => el.className === "history-transcript-container");
   const openTranscript = async () => { if (!transcript.hidden) await show.listeners.click(); await show.listeners.click(); };
   const guidance = entry.children.find(el => el.className === "history-reception-guidance");
@@ -1298,16 +1364,31 @@ const historyCoverageCheck = (async () => {
   assert.equal(transcript.hidden, false);
   await show.listeners.click();
   assert.equal(transcript.hidden, true);
-  assert.match(show.textContent, /表示/);
+  assert.match(show.textContent, /開く/);
   assert.doesNotMatch(candidateEntry.children[2].textContent, /fixture-history|通話ID|Rust|試験connector/);
-  assert.match(candidateEntry.children[2].textContent, /相手が確認済み.*AI候補・相手未確認.*会話文字との一致は未確認/);
+  assert.equal(candidateEntry.children[2].textContent, "折り返し先: 辞退");
   assert.equal(vm.runInNewContext(`receptionFieldLabel("確認済み: 架空", {origin:"ai",quote_alignment:"matched"})`, page),
     "相手が確認済み（AI候補・会話文字と一致）: 架空");
   assert.equal(vm.runInNewContext(`receptionFieldLabel("確認待ち: 架空", {origin:"ai",quote_alignment:"matched"})`, page),
     "AI候補・相手未確認（会話文字と一致）: 架空");
   assert.match(candidateEntry.children.find(el => el.className === "history-reception-guidance").textContent,
     /AI候補は相手に確認されていません.*会話文字.*受付内容を訂正できません/);
-  console.log("PASS: coverage observation JST, unknown values and saved/incomplete distinction in current and history views.");
+  record.fields.name = {state:"confirmed",value:"架空の桜",revision:7};
+  record.confirmations.name = {revision:7,output_state:"llm-semantic",question_spans:[],question:"直前に整理した氏名",answer:"はい"};
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  const evidenceText = () => list.children[0].children[0].children.at(-1).children[1].textContent;
+  assert.match(evidenceText(), /確認対象の値: 架空の桜/);
+  assert.match(evidenceText(), /AIの確認内容（AIの解釈）/);
+  record.confirmations.name.revision = 8;
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  assert.doesNotMatch(evidenceText(), /確認対象の値|架空の桜/);
+  delete record.confirmations.name.revision;
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  assert.doesNotMatch(evidenceText(), /確認対象の値|架空の桜/);
+  record.fields.name.revision = 7; record.confirmations.name.revision = 7; record.fields.name.state = "pending";
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  assert.doesNotMatch(evidenceText(), /確認対象の値|架空の桜/);
+  console.log("PASS: coverage, history failure recovery and same-field confirmed-revision evidence.");
 })();
 
 // The real document and app.js in an isolated browser. All application
@@ -1730,8 +1811,8 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#nav-reception");
     assert.equal(await evaluate("fixture.status.summary.identifiers.call_record_id"), "fixture-prior-mock");
     await capture("unavailable-after-mock-desktop.png");
-    assert.equal(await evaluate("document.querySelector('#beginner-reset').disabled"), true);
-    await click("#result-unsaved-ack"); await click("#beginner-reset");
+    assert.equal(await evaluate("document.querySelector('#beginner-reset').disabled"), false);
+    await click("#beginner-reset");
     await evaluate("fixture.emit(fixture.priorMock);true");
     assert.equal(await evaluate("document.querySelector('#beginner-start').hidden"), false, "reset returned to an unusable mock result");
     await evaluate("fixture.now=Date.parse('2026-11-16T14:00:00Z');fixture.holdPrepare=true;renderJourney();true");
@@ -1794,7 +1875,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='start').at(-1).message.nonce"), "fixture-nonce");
     assert.equal(await evaluate("fixture.microphoneRequests"), 0, "preparation or start acquired microphone");
     await evaluate(`fixture.setupPhase("running");fixture.emit({entrypoint:"incoming",incoming_mode:"live",connector_kind:"injected-test",
-      state:"starting",binding:{call_record_id:"fixture-old-call",connection_generation:1,owner:"ai"},
+      state:"starting",asterisk:true,rust:true,binding:{call_record_id:"fixture-old-call",connection_generation:1,owner:"ai"},
       external_caller:{available:true,ready:false,counts:{}},history_save:"not-attempted",transcript_save:"open"});
       fixture.emit({entrypoint:"incoming",incoming_mode:"live",connector_kind:"injected-test",
       state:"starting",binding:{call_record_id:"fixture-call",connection_generation:1,owner:"ai"},
@@ -1883,18 +1964,16 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     assert.match(await text("#beginner-transcript"), /未完了/);
     assert.match(await text("#beginner-purpose"), /確認待ち/);
     assert.equal(await evaluate("document.querySelector('#private-proxy').hidden"), true);
-    assert.equal(await evaluate("document.querySelector('#beginner-reset').disabled"), true);
-    assert.match(await text("#beginner-history"), /今回の保存は未確認/);
+    assert.equal(await evaluate("document.querySelector('#beginner-reset').disabled"), false);
+    assert.match(await text("#beginner-history"), /今回の保存は未開始/);
     await capture("ended-unsaved-desktop.png");
     await evaluate(`fixture.emit({history_save:"failed",transcript_save:"failed"});true`);
     assert.match(await text("#beginner-save"), /失敗/);
     assert.match(await text("#beginner-transcript-brief"), /失敗/);
     assert.match(await text("#beginner-transcript"), /失敗/);
-    assert.equal(await evaluate("document.querySelector('#beginner-reset').disabled"), true);
-    assert.equal(await evaluate("document.querySelector('#api-reset').disabled"), true);
-    const resetsBeforeReview = await evaluate("fixture.actions.filter(x=>x.message.action==='reset').length");
-    await click("#api-reset");
-    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='reset').length"), resetsBeforeReview);
+    assert.equal(await evaluate("document.querySelector('#beginner-reset').disabled"), false);
+    assert.equal(await evaluate("document.querySelector('#api-reset').disabled"), false);
+    assert.match(await text("#beginner-history"), /今回の保存は失敗/);
     await capture("save-failed-desktop.png", 1360, "#beginner-result");
     // A failed refresh keeps the last read receipt visible as stale and
     // disables edits until a fresh read has succeeded.
@@ -2096,11 +2175,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
 if (process.argv[2] === "--browser" || (!process.argv[2] && process.platform === "win32")) {
   const captureRoot = process.argv[2] === "--browser" ? process.argv[3] : path.join(require("node:os").tmpdir(),
     "opencode", "denwamate-windows-v5-a0744961", "ui-beginner-20261115");
-  Promise.all([historyCoverageCheck, recoveryCheck, beginnerBrowserRegression(captureRoot)])
+  Promise.all([historyCoverageCheck, recoveryCheck, customerResultCheck, beginnerBrowserRegression(captureRoot)])
     .then(() => console.log(`ELAPSED: ${(Number(process.hrtime.bigint() - startedAt) / 1e9).toFixed(3)}s`))
     .catch(error => { console.error(error); process.exitCode = 1; });
 } else {
-  Promise.all([historyCoverageCheck, recoveryCheck]).then(() => {
+  Promise.all([historyCoverageCheck, recoveryCheck, customerResultCheck]).then(() => {
     if (process.argv[2] !== "--unit-only") console.log("SKIP: real-browser UI regression requires --browser and an installed browser on this platform.");
     console.log(`ELAPSED: ${(Number(process.hrtime.bigint() - startedAt) / 1e9).toFixed(3)}s`);
   }).catch(error => { console.error(error); process.exitCode = 1; });

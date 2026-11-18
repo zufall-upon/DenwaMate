@@ -22,7 +22,7 @@
     <section id="journey" class="panel journey" aria-labelledby="journey-title">
       <p class="eyebrow">RECEPTION</p><h1 id="journey-title">受付</h1>
       <div id="beginner-intro">
-      <p>このPCのマイクで相手役として話し、AIの受付を確認できます。終了後は結果を履歴で見られます。</p>
+      <p>このPCのマイクで相手役として話し、AIの受付を確認できます。保存された結果は履歴で見られます。</p>
       <div id="beginner-expiry" class="notice">音声や受付処理は有料です。料金はアプリ外で管理してください。アプリは金額上限を保証しません。</div>
       <p class="small">実電話の接続・着信受付はまだ準備中です。</p>
       </div>
@@ -60,9 +60,9 @@
         <dl class="fields"><div><dt>氏名</dt><dd id="beginner-name">未取得</dd></div><div><dt>用件</dt><dd id="beginner-purpose">未取得</dd></div><div><dt>折り返し先</dt><dd id="beginner-callback">未取得</dd></div></dl>
         <p id="beginner-save"></p><p id="beginner-transcript-brief"></p>
         <details><summary>会話文字の保存について</summary><p id="beginner-transcript"></p></details>
-        <label id="result-unsaved-review" class="setup-check" hidden><input id="result-unsaved-ack" type="checkbox"> 保存が未完了または未確認の内容を確認し、必要な内容を控えました</label>
-        <button id="beginner-history">受付履歴を開く</button>
-        <button id="beginner-reset" hidden>結果を確認して戻る</button>
+        <div class="buttons"><button id="result-copy" type="button">表示中の受付内容をコピー</button><button id="beginner-history">受付履歴を開く</button>
+        <button id="beginner-reset" type="button" hidden>開始画面へ戻る</button></div>
+        <p id="result-copy-feedback" class="small" role="status" aria-live="polite">コピーできない場合は、表示中の内容を手書きなどで控えてください。</p>
       </section>
     </section>
     <details id="other-features" class="workspace-content" open><summary>画面の内容</summary>
@@ -217,8 +217,9 @@
     </div>
     <details id="reception-history" class="panel setup-panel" open><summary><strong>受付履歴</strong></summary>
       <p class="small">受付内容とAI応対中の会話文字はこのPCに保存します。有人交代後の会話は記録されません。</p>
+      <p id="history-status" class="small history-status" role="status">履歴を読み込み中です。</p>
       <button id="history-refresh" type="button">更新</button>
-      <p id="history-name-note" class="small">氏名は音声認識の表記です。漢字の指定がない場合、漢字は確認されていません。</p><p id="history-status" class="small" role="status">保存状態を確認中です。</p><p id="history-action-status" class="small" role="status"></p><ol id="history-list"></ol>
+      <p id="history-action-status" class="small" role="status"></p><p id="history-name-note" class="small">氏名は音声認識の表記です。漢字の指定がない場合、漢字は確認されていません。</p><ol id="history-list"></ol>
     </details>
     <details id="technical-info" class="panel setup-panel"><summary><strong>技術情報・診断</strong><span class="small">接続の内訳と試験記録</span></summary>
     <button id="start" aria-describedby="try-reason" disabled>非課金の模擬体験</button><p id="try-reason" class="small">接続状況を確認中です。</p>
@@ -231,7 +232,7 @@
     <section class="panel timeline-panel"><div class="panel-heading"><h2>この実験の時系列</h2><span class="small">最大60件 · 生音声は保存しません</span></div><ol id="timeline" class="timeline" aria-live="polite"></ol></section>
     </details>
     </details>
-    <footer>受付記録はこのPCに保存されます。音声は保存しません。</footer>
+    <footer>受付結果の保存状態は結果画面で確認できます。音声は保存しません。</footer>
   </main>
 </body>
 </html>

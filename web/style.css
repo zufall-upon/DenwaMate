@@ -164,3 +164,9 @@ body[data-view="history"] #reception-history { border-top:0; border-radius:0 0 1
 body[data-view="reception"][data-show-emergency="true"] .call-actions > div:has(#stop) { display:block; }
 body[data-view="reception"][data-show-emergency="true"] #stop { display:inline-block; }
 body[data-view="reception"][data-show-emergency="true"] #stop-reason { display:block; }
+
+/* The journey state already identifies the end state; don't repeat it in the result. */
+body[data-result-open="true"] #beginner-key,
+body[data-result-open="true"] #beginner-key-settings,
+body[data-result-open="true"] #beginner-result-state { display:none; }
+.history-status[data-stale="true"] { color:#694b17; background:#fff5df; border:1px solid #d8b772; border-radius:8px; padding:10px 12px; font-weight:600; }
