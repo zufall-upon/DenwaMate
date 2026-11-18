@@ -5741,12 +5741,14 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 if via_ui:
                     driver.js("showWorkspace('history');return true")
                     lab.wait_for(lambda: "春野" in driver.text("#history-list"), 5, "completed reception not saved")
-                    saved = driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1'))")
+                    saved = console.history_store.read()
                     self.assertEqual(len(saved), 1)
-                    self.assertEqual(saved[0]["id"], console.call_record_id)
-                    self.assertIn("ローカル試験connector", saved[0]["summary"])
-                    self.assertIn("用件: 確認待ち: 見積もりの相談", saved[0]["summary"])
+                    self.assertEqual(saved[0]["call_record_id"], console.call_record_id)
+                    self.assertEqual(saved[0]["fields"]["purpose"]["state"], "pending")
+                    self.assertEqual(saved[0]["fields"]["purpose"]["value"], "見積もりの相談")
                     self.assertNotIn("後続", json.dumps(saved, ensure_ascii=False))
+                    legacy = driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1') || '[]')")
+                    self.assertNotIn(console.call_record_id, [item["id"] for item in legacy])
                     from reception_history import TranscriptArchive
                     self.assertNotIn("架空の私的事情", json.dumps(console.history_store.read(), ensure_ascii=False))
                     archived = TranscriptArchive.read(console.history_store.directory, console.call_record_id)
@@ -5989,9 +5991,13 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                         self.assertIsNone(next_console.status()["delegation_observation"]["counts"])
                                         self.assertNotEqual(next_view["call_record_id"], first_binding["call_record_id"])
                                         self.assertEqual(next_view["fragments"], [])
-                                        saved_before_next_end = driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1'))")
-                                        self.assertEqual(len(saved_before_next_end), 1)
-                                        self.assertIn("春野", saved_before_next_end[0]["summary"])
+                                        saved_before_next_end = server.setup.history_store.read()
+                                        first_saved = next(item for item in saved_before_next_end
+                                                           if item["call_record_id"] == first_binding["call_record_id"])
+                                        self.assertIn("春野", first_saved["fields"]["name"]["value"])
+                                        for item in saved_before_next_end:
+                                            if item["call_record_id"] == next_console.call_record_id:
+                                                self.assertNotIn("春野", ((item.get("fields") or {}).get("name") or {}).get("value", ""))
                                         from websockets.sync.client import connect
                                         with connect(f"ws://127.0.0.1:{port}/setup", proxy=None, origin=f"http://127.0.0.1:{port}") as ws:
                                             token = json.loads(ws.recv(timeout=3))["token"]
@@ -6009,12 +6015,12 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                         lab.wait_for(lambda: not driver.js("return document.querySelector('#api-cancel').disabled"), 5, "next cancel unavailable")
                                         driver.click("#api-cancel")
                                         lab.wait_for(lambda: server.setup.snapshot()["phase"] == "finished", 20, "next call did not stop")
-                                        lab.wait_for(lambda: len(driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1'))")) == 2,
+                                        lab.wait_for(lambda: any(item["call_record_id"] == next_console.call_record_id
+                                                                     for item in server.setup.history_store.read()),
                                                      5, "second completed reception not saved")
-                                        saved = driver.js("return JSON.parse(localStorage.getItem('denwamate.reception-history.v1'))")
-                                        self.assertEqual(saved[1]["id"], next_console.call_record_id)
-                                        self.assertIn("春野", saved[0]["summary"])
-                                        self.assertNotIn("春野", saved[1]["summary"])
+                                        saved = {item["call_record_id"]: item for item in server.setup.history_store.read()}
+                                        self.assertIn("春野", saved[first_binding["call_record_id"]]["fields"]["name"]["value"])
+                                        self.assertNotIn("春野", ((saved[next_console.call_record_id].get("fields") or {}).get("name") or {}).get("value", ""))
                                         lab.wait_for(lambda: not server.setup.thread.is_alive(), 4, "next setup thread not reaped")
                                         lab.wait_for(lambda: not driver.js("return document.querySelector('#api-reset').disabled"), 5, "next reset unavailable")
                                         driver.click("#api-reset")
