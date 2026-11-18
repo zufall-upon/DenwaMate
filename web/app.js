@@ -735,7 +735,7 @@ function renderJourney(s = lastStatus) {
   } else if (handoffFailed) {
     state = "交代未成立・AI停止中";
     next = incoming ? (targetStoppable ?
-      "AIへは自動復帰しません。「会話を終える」（終話）または「安全停止を要求」（試験停止）で会話の終了を要求できます。" :
+      "AIへは自動復帰しません。「会話を終える」（終話）または「安全停止を要求」で会話の終了を要求できます。" :
       "AIへは自動復帰しません。操作対象を確認できないため、接続先で状態を確認してください。") :
       "AIへは自動復帰しません。「終話」または「試験停止」で会話を終了してください。";
   } else if (beginnerError) {

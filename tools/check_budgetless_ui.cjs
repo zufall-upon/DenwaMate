@@ -1132,6 +1132,9 @@ let normalCapture;
   const deadTarget = {...callStatus,state:"handoff-failed",handoff:"受付凍結未確認・AI停止を維持",
     asterisk:false,rust:false,target_attached:true};
   controlPage.receive(deadTarget);
+  assert.match(el("journey-next").textContent, /自動復帰しません.*会話を終える.*安全停止を要求.*終了を要求できます/);
+  assert.doesNotMatch(el("journey-next").textContent, /試験停止/);
+  assert.equal(el("activity-detail").textContent, el("journey-next").textContent);
   assert.equal(el("stop").disabled, false);
   assert.equal(fixture.document.body.dataset.showEmergency, "true");
   const beforeStopSockets = Socket.instances.length;
@@ -1145,6 +1148,8 @@ let normalCapture;
   assert.equal(el("stop").disabled, false, "an attached target remains stoppable even in a fault state");
   assert.equal(fixture.document.body.dataset.showEmergency, "true");
   controlPage.receive({...deadTarget,target_attached:false});
+  assert.match(el("journey-next").textContent, /操作対象を確認できない.*接続先で状態を確認/);
+  assert.doesNotMatch(el("journey-next").textContent, /安全停止を要求/);
   assert.equal(el("stop").disabled, true);
   el("stop").click();
   assert.equal(Socket.instances.length, beforeStopSockets + 1);
@@ -1639,7 +1644,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
         for (const width of [320, 390]) {
           await cdp("Emulation.setDeviceMetricsOverride", {width, height:1000, deviceScaleFactor:1, mobile:false});
           assert.match(await text("#journey-state"), /交代未成立・AI停止中/);
-          assert.match(await text("#journey-next"), /自動復帰しません.*終話.*試験停止/);
+          const notice = await text("#journey-next");
+          assert.match(notice, entrypoint === "incoming" ?
+            /自動復帰しません.*終話.*安全停止を要求.*終了を要求できます/ :
+            /自動復帰しません.*終話.*試験停止/);
+          if (entrypoint === "incoming") assert.doesNotMatch(notice, /試験停止/);
           assert.equal(await text("#activity-state"), await text("#journey-state"));
           assert.equal(await text("#activity-detail"), await text("#journey-next"));
           assert.equal(await evaluate("document.querySelector('#hangup').disabled"), false);
@@ -1654,7 +1663,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
       for (const target of ["settings", "history"]) {
         await click("#nav-" + target);
         assert.match(await text("#activity-state"), /交代未成立・AI停止中/);
-        assert.match(await text("#activity-detail"), /自動復帰しません.*終話.*試験停止/);
+        const notice = await text("#activity-detail");
+        assert.match(notice, entrypoint === "incoming" ?
+          /自動復帰しません.*終話.*安全停止を要求.*終了を要求できます/ :
+          /自動復帰しません.*終話.*試験停止/);
+        if (entrypoint === "incoming") assert.doesNotMatch(notice, /試験停止/);
         assert.equal(await evaluate("document.querySelector('#beginner-stop').getClientRects().length > 0"), true);
       }
       await click("#activity-return");
