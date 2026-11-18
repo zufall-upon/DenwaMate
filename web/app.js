@@ -551,7 +551,8 @@ function render(s) {
     knownStagedProxy(s) ? "保留中の指示を送る" : "指示を入力して送る";
   $("private-proxy-stage").disabled = !proxyReady || !$("private-proxy-input").value.trim();
   $("private-proxy-hold").disabled = !proxyReady;
-  $("private-proxy-hold").textContent = proxy?.state === "holding" ? "発話の保留を再要求" : "発話を保留";
+  $("private-proxy-hold").textContent = proxy?.held || ["pending", "holding", "uncertain"].includes(proxy?.state) ?
+    "発話の保留を再要求" : "発話を保留";
   $("private-proxy-cancel").disabled = !proxyReady || proxy.state === "idle";
   $("private-proxy-cancel").textContent = proxy?.state === "uncertain" || proxy?.uncertain ? "取消を再要求" : "指示を取消";
   const proxyStates = {idle: "指示はまだありません。", pending: "未送信の指示を保留中です。送るか取消できます。",
@@ -570,7 +571,7 @@ function render(s) {
   const proxyMessage = proxy?.state === "reviewing" && proxy.media_sent
     ? "確認した音声の一部を送出し、続く音声を確認中です。相手の聴取・了承は未確認です。"
     : (proxyStates[proxy?.state] || proxyStates.unavailable);
-  $("private-proxy-status").textContent = proxyMessage + (proxy?.uncertain ? (proxy.recovery_capable ?
+  $("private-proxy-status").textContent = proxyMessage + (proxy?.uncertain && (proxy?.state !== "uncertain" || proxy.recovery_capable) ? (proxy.recovery_capable ?
     " 以前の音声の送出状況は不明で、送出済み音声は取り消せません。" :
     " 過去の送信の完了が不明なため、このAI区間では自動再開できません。") : "");
   const external = !!s.external_caller;

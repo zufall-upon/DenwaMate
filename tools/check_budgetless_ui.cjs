@@ -1016,6 +1016,7 @@ for (const [state, expected] of [
 }
 control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"pending"}});
 assert.match($("private-proxy-staged").textContent, /本文はこの画面では確認できません/);
+assert.equal($("private-proxy-hold").textContent, "発話の保留を再要求");
 assert.doesNotMatch($("private-proxy-staged").textContent, /fixture A/);
 assert.equal($("private-proxy-send").disabled, true, "unknown pending content cannot be sent blindly");
 control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"reviewing",media_sent:true,
@@ -1023,6 +1024,8 @@ control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:
 assert.match($("private-proxy-status").textContent, /一部を送出.*聴取・了承は未確認.*送出状況は不明.*取り消せません/);
 control.receive({...callStatus,private_proxy:{...callStatus.private_proxy,state:"uncertain",uncertain:true,recovery_capable:false}});
 assert.match($("private-proxy-status").textContent, /取消結果は未確認.*AIから相手への音声は保留中.*通常の音声は自動再開できません/);
+assert.equal(($("private-proxy-status").textContent.match(/自動再開できません/g) || []).length, 1);
+assert.equal($("private-proxy-hold").textContent, "発話の保留を再要求");
 control.receive(callStatus);
 $("private-proxy-input").value = "fixture A"; $("private-proxy-input").oninput();
 $("private-proxy-stage").click();
