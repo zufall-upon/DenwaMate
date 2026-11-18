@@ -1516,8 +1516,14 @@ class Console:
             if browser:
                 with self.lock:
                     self.validate_browser_action(command)
-            self.cancel.clear()
             action = command.get("action")
+            # Cancellation belongs to the admitted call. Only a new explicit
+            # mock start may reset it; a pending handoff must not erase a stop
+            # accepted on the independent control connection.
+            if action == "start" and self.call is None and self.state != "starting":
+                self.cancel.clear()
+            elif self.cancel.is_set():
+                raise InterruptedError("test stop requested")
             if action == "start":
                 self.start_call(command.get("scenario", "tone"))
             elif action == "handoff":

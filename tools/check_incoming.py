@@ -300,6 +300,68 @@ class IncomingAcceptanceTests(unittest.TestCase):
             finally:
                 console.action_lock.release()
             console.cancel.clear()
+            # Stop can arrive after action validation, before dispatch. Do not
+            # let the pending action erase a stop accepted for this same call.
+            validated, stop_accepted = threading.Event(), threading.Event()
+            failures = []
+            original_lock = console.lock
+            handoff_thread = None
+            class ValidationBoundaryLock:
+                def __init__(self):
+                    self.depth = threading.local()
+                def __enter__(self):
+                    original_lock.acquire()
+                    self.depth.value = getattr(self.depth, "value", 0) + 1
+                    return self
+                def __exit__(self, *_):
+                    self.depth.value -= 1
+                    original_lock.release()
+                    if self.depth.value == 0 and threading.current_thread() is handoff_thread:
+                        validated.set()
+                        if not stop_accepted.wait(3):
+                            raise RuntimeError("fixture stop did not reach validated action")
+            def handoff_action():
+                try:
+                    console.action({"action": "handoff", **binding}, browser=True)
+                except BaseException as error:
+                    failures.append(type(error).__name__)
+            with patch.object(console, "lock", ValidationBoundaryLock()), \
+                    patch.object(console, "handover") as handover, \
+                    patch.object(console, "request_finish") as concurrent_finish:
+                handoff_thread = threading.Thread(target=handoff_action)
+                handoff_thread.start()
+                try:
+                    self.assertTrue(validated.wait(3), "handoff validation boundary not reached")
+                    console.action({"action": "stop", **binding}, browser=True)
+                    self.assertTrue(console.cancel.is_set())
+                finally:
+                    stop_accepted.set()
+                    handoff_thread.join(3)
+                self.assertFalse(handoff_thread.is_alive())
+                self.assertEqual(failures, [])
+                self.assertTrue(console.cancel.is_set(), "pending action erased accepted stop")
+                handover.assert_not_called()
+                concurrent_finish.assert_called_once_with("test-stop", "console-cancel")
+            # A new explicit mock start still clears a prior terminal stop.
+            mock = object.__new__(app.Console)
+            mock.lock, mock.action_lock = threading.RLock(), threading.Lock()
+            mock.cancel, mock.call, mock.state = threading.Event(), None, "ended"
+            mock.cancel.set()
+            mock.start_call = Mock()
+            mock.action({"action": "start", "scenario": "tone"})
+            self.assertFalse(mock.cancel.is_set())
+            mock.start_call.assert_called_once_with("tone")
+            # A rejected duplicate start is not a new call and cannot reset
+            # the stop already accepted for the attached mock call.
+            mock.call, mock.state = object(), "mock-ai"
+            mock.cancel.set()
+            mock.start_call.reset_mock()
+            mock.request_finish = Mock()
+            mock.action({"action": "start", "scenario": "tone"})
+            self.assertTrue(mock.cancel.is_set())
+            mock.start_call.assert_not_called()
+            mock.request_finish.assert_called_once_with("test-stop", "console-cancel")
+            console.cancel.clear()
             # Even live processes do not resurrect a detached call.
             pbx.poll.return_value = bridge.poll.return_value = None
             with console.lock:
