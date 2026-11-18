@@ -536,7 +536,8 @@ class IncomingConsole(app.Console):
             raise ValueError("stale transcript binding")
         # Serialize with finish/handoff and pending-proposal callbacks. The
         # latter take _pending_lock before the console lock as well.
-        with self.action_lock:
+        self.action_lock.acquire()
+        try:
             peer = (self.resources or {}).get("ai")
             if peer is None:
                 raise ValueError("no retained transcript")
@@ -571,6 +572,8 @@ class IncomingConsole(app.Console):
                     self.summary["reception_diagnostics"] = []
                     self.summary["transcript_window"]["retained_count"] = 0
                     self.summary["transcript_window"]["discarded_count"] = self.summary["transcript_window"]["received_count"]
+        finally:
+            self._release_action_lock()
 
     @staticmethod
     def read_reception(port):
@@ -1377,7 +1380,7 @@ class IncomingConsole(app.Console):
                     self.request_finish('no-response', 'no-response-worker')
                     return
             finally:
-                self.action_lock.release()
+                self._release_action_lock()
 
     def _finish_reception_worker(self):
         while True:
@@ -1480,7 +1483,7 @@ class IncomingConsole(app.Console):
                                     outcome = "ended" if self.ending == "reception-complete" else "unconfirmed"
                                     break
                             finally:
-                                self.action_lock.release()
+                                self._release_action_lock()
                 time.sleep(0.05)
             with self.lock:
                 if self.reception_finish_request is request:

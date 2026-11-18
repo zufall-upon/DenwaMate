@@ -1266,7 +1266,7 @@ class Console:
                             self.note_media_monitor(call, telephony_reason)
                             self.request_finish(telephony_reason or self.media_failure_reason(call), 'media-monitor')
                     finally:
-                        self.action_lock.release()
+                        self._release_action_lock()
                     return
                 continue
             time_limit = call.get("time_limit", 120)
@@ -1276,7 +1276,7 @@ class Console:
                         if self.call is call:
                             self.request_finish("time-limit", 'time-limit-monitor')
                     finally:
-                        self.action_lock.release()
+                        self._release_action_lock()
                     return
                 continue
             with self.lock:
@@ -1494,6 +1494,21 @@ class Console:
     def private_proxy_action(self, command):
         raise ValueError("private proxy unavailable")
 
+    def _release_action_lock(self):
+        # Stop is accepted under self.lock. Either retain the action lock and
+        # finish its attached target, or release before another stop can be
+        # accepted and delegated to this action. Never finish under self.lock:
+        # finish may need the pending/media locks in their existing order.
+        with self.lock:
+            finish_cancelled_call = self.cancel.is_set() and self.call is not None
+            if not finish_cancelled_call:
+                self.action_lock.release()
+        if finish_cancelled_call:
+            try:
+                self.request_finish("test-stop", 'console-cancel')
+            finally:
+                self.action_lock.release()
+
     def action(self, command, *, browser=False):
         if command.get("action") == "stop":
             with self.lock:
@@ -1540,18 +1555,7 @@ class Console:
             # A requested stop is a terminal control outcome, not a media error.
             # start_call has already released its partially created endpoints.
         finally:
-            # Stop latches cancellation under this same lock. Either this
-            # action retains responsibility for finishing, or it releases the
-            # action lock before a new stop can delegate that responsibility.
-            with self.lock:
-                finish_cancelled_call = self.cancel.is_set() and self.call is not None
-                if not finish_cancelled_call:
-                    self.action_lock.release()
-            if finish_cancelled_call:
-                try:
-                    self.request_finish("test-stop", 'console-cancel')
-                finally:
-                    self.action_lock.release()
+            self._release_action_lock()
 
     def close(self):
         with self.lock:

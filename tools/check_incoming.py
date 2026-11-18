@@ -426,6 +426,173 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 console.endpoint = None
             self.assertFalse(console.status()["target_attached"])
 
+    def _bound_stop_handoff_fixture(self):
+        # Real console and binding, with only fictional media and history.
+        from reception_history import ReceptionHistory
+        human = SimpleNamespace(close=lambda: None)
+        compiler = SimpleNamespace(wait=lambda timeout: 0)
+        with patch.object(app.subprocess, "Popen", return_value=compiler):
+            console = trial.IncomingConsole(self.history_directory.parent,
+                human_factory=lambda: human, history_store=ReceptionHistory(self.history_directory))
+        adapter = SimpleNamespace(_pending_lock=threading.RLock(), _pending_reception={}, delegations={},
+                                  _retry_pending_reception=Mock(), clear_transcripts=Mock(),
+                                  reception_audit=[], reception_diagnostics=[], send=Mock())
+        observation = {"input_speech_epoch": 0, "output_voice_epoch": 0, "output_sequence": 1,
+                       "timeline": [("assistant", 1, "受付を承りました。お電話ありがとうございました。")],
+                       "active": True, "last_input_speech": 0, "last_output_send": time.monotonic() - 2,
+                       "delivery": {"kind": "fixture"}}
+        peer = SimpleNamespace(ai=adapter, lock=threading.RLock(), active=True,
+                               completion_observation=lambda: observation,
+                               text_output_context=lambda *_: {"output_first": 1, "output_last": 1})
+        endpoint = {"owner": "ai", "connection_generation": console.generation,
+                    "ended": False, "media_lost": False}
+        call = {"ai": peer, "endpoint": endpoint, "call_record_id": console.call_record_id, "control_port": 1}
+        console.call, console.endpoint, console.state = call, endpoint, "mock-ai"
+        console.resources = {"ai": peer, "bridge": None}
+        binding = {"call_record_id": console.call_record_id,
+                   "connection_generation": console.generation, "owner": "ai"}
+        return console, call, peer, binding
+
+    def test_stop_during_no_response_handoff(self):
+        console, call, peer, binding = self._bound_stop_handoff_fixture()
+        entered, resume = threading.Event(), threading.Event()
+        errors, targets = [], []
+
+        class PausedPending:
+            def __enter__(self):
+                entered.set()
+                if not resume.wait(3):
+                    raise RuntimeError("fixture stop did not reach worker")
+            def __exit__(self, *_):
+                return False
+
+        peer.ai._pending_lock = PausedPending()
+        def finish(reason, source):
+            with console.lock:
+                targets.append(console.call)
+                console.call = None
+        def worker():
+            try:
+                console._no_response_worker(call)
+            except BaseException as error:
+                errors.append(type(error).__name__)
+        with patch.object(console, "request_finish", side_effect=finish) as requested:
+            thread = threading.Thread(target=worker)
+            thread.start()
+            try:
+                self.assertTrue(entered.wait(3), "worker did not acquire the action lock")
+                for stale in ({**binding, "connection_generation": binding["connection_generation"] + 1},
+                              {**binding, "owner": "human"}):
+                    with self.assertRaises(ValueError):
+                        console.action({"action": "stop", **stale}, browser=True)
+                self.assertFalse(console.cancel.is_set())
+                console.action({"action": "stop", **binding}, browser=True)
+                self.assertTrue(console.cancel.is_set())
+                with console.lock:
+                    self.assertTrue(console.browser_target_attached())
+                requested.assert_not_called()
+            finally:
+                resume.set()
+                thread.join(3)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(errors, [])
+            requested.assert_called_once_with("test-stop", "console-cancel")
+            self.assertEqual(targets, [call])
+            self.assertFalse(console.action_lock.locked())
+            with self.assertRaises(ValueError):
+                console.action({"action": "stop", **binding}, browser=True)
+
+    def test_stop_at_other_action_lock_releases(self):
+        # Exercise the real callers at their action-lock release boundary.
+        for caller in ("clear-transcript", "clear-failure", "reception-invalidated"):
+            with self.subTest(caller=caller):
+                console, call, peer, binding = self._bound_stop_handoff_fixture()
+                reached, proceed = threading.Event(), threading.Event()
+                errors, targets = [], []
+                worker = None
+
+                class ReleaseBoundary:
+                    def __init__(self):
+                        self.raw = threading.Lock()
+                    def acquire(self, blocking=True):
+                        return self.raw.acquire(blocking=blocking)
+                    def release(self):
+                        if threading.current_thread() is worker:
+                            reached.set()
+                            if not proceed.wait(3):
+                                raise RuntimeError("fixture stop did not reach release")
+                        self.raw.release()
+                    def __enter__(self):
+                        self.acquire()
+                        return self
+                    def __exit__(self, *_):
+                        self.release()
+
+                console.action_lock = ReleaseBoundary()
+                def finish(reason, source):
+                    with console.lock:
+                        targets.append(console.call)
+                        console.call = None
+                def run_caller():
+                    try:
+                        if caller.startswith("clear-"):
+                            console.clear_transcript(binding)
+                        else:
+                            console._finish_reception_worker()
+                    except BaseException as error:
+                        errors.append(type(error).__name__)
+                def stop():
+                    try:
+                        if console.lock.acquire(blocking=False):
+                            console.lock.release()
+                        else:
+                            proceed.set()
+                        console.action({"action": "stop", **binding}, browser=True)
+                    except BaseException as error:
+                        errors.append(type(error).__name__)
+                    finally:
+                        proceed.set()
+
+                if caller == "reception-invalidated":
+                    fields = {"name": "fictional"}
+                    console.reception_snapshot = {"fields": fields}
+                    console.history_save = "saved"
+                    console.reception_finish_request = {"serial": 1, "call": call,
+                                                       "fields": dict(fields), "transcript_count": 0}
+                if caller == "clear-failure":
+                    peer.ai._retry_pending_reception.side_effect = OSError("fictional failure")
+                def invalidate():
+                    console.history_save = "failed"
+                with patch.object(console, "request_finish", side_effect=finish) as requested, \
+                     patch.object(console, "poll_events", side_effect=invalidate), \
+                     patch.object(console, "reception_ready", return_value=True), \
+                     patch.object(trial.lab, "send_control", return_value="output:sent"):
+                    worker = threading.Thread(target=run_caller)
+                    stopper = threading.Thread(target=stop)
+                    worker.start()
+                    try:
+                        self.assertTrue(reached.wait(3), "caller did not reach action lock release")
+                        stopper.start()
+                    finally:
+                        if stopper.ident is not None:
+                            stopper.join(4)
+                        proceed.set()
+                        worker.join(4)
+                    self.assertFalse(worker.is_alive() or stopper.is_alive())
+                    self.assertEqual(errors, ["ValueError"] if caller == "clear-failure" else [])
+                    self.assertTrue(console.cancel.is_set())
+                    self.assertEqual(requested.call_count, 1)
+                    self.assertIn(requested.call_args.args,
+                                  [("test-stop", "console-stop"), ("test-stop", "console-cancel")])
+                    self.assertEqual(targets, [call])
+                    self.assertFalse(console.action_lock.raw.locked())
+                    if caller == "clear-transcript":
+                        peer.ai.clear_transcripts.assert_called_once_with()
+                    elif caller == "clear-failure":
+                        peer.ai.clear_transcripts.assert_not_called()
+                    else:
+                        self.assertEqual(console.reception_closing, "interrupted")
+
     def test_history_fixture_isolation_fail_closed(self):
         from contextlib import nullcontext
         from urllib.error import HTTPError
@@ -3229,6 +3396,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
             console.call_record_id, console.generation = str(uuid.uuid4()), 1
             console.transcript_generation = 1
             console.lock, console.action_lock = threading.RLock(), threading.RLock()
+            console.cancel, console.call = threading.Event(), None
             console.reception_audit_enabled = False
             console.reception_confirmations = {}
             console.reception_saved_live, console.history_save, console.summary = False, "not-attempted", None
@@ -10375,9 +10543,12 @@ class IncomingAcceptanceTests(unittest.TestCase):
             bridge.poll.return_value = pbx.poll.return_value = None
             call = {'since': 0, 'time_limit': limit, 'bridge': bridge, 'asterisk': pbx,
                     'ai': peer, 'control_port': 1, 'observation': {}}
-            console = SimpleNamespace(call=call, state='mock-ai', action_lock=threading.Lock(),
-                                      lock=threading.Lock(), telephony_end_reason=lambda _call: None,
-                                      transport_mode=lambda: 'mock', human=Mock())
+            console = object.__new__(app.Console)
+            console.call, console.state = call, 'mock-ai'
+            console.action_lock, console.lock = threading.Lock(), threading.Lock()
+            console.cancel = threading.Event()
+            console.telephony_end_reason = lambda _call: None
+            console.transport_mode, console.human = lambda: 'mock', Mock()
             console.request_finish = Mock(side_effect=lambda _reason, _source: setattr(console, 'call', None))
             sleeps = [0]
             def tick(_seconds):

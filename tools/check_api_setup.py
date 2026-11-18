@@ -233,6 +233,7 @@ def transcript_clear_checks(test):
     console = object.__new__(IncomingConsole)
     console.call_record_id, console.generation, console.transcript_generation = "fixture-call", 1, 1
     console.lock, console.action_lock = threading.RLock(), threading.Lock()
+    console.cancel, console.call = threading.Event(), None
     console.reception_identity, console.summary = "fixture-identity", None
     adapter = OpenAILiveAdapter(Mock())
     adapter.transcripts.append(VoiceEvent("caller_text", text="架空", arrival_sequence=1))
