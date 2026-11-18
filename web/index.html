@@ -32,7 +32,7 @@
       <div class="buttons beginner-actions">
         <button id="beginner-start" class="primary" aria-describedby="beginner-start-explanation" disabled>このPCで会話する</button>
         <button id="beginner-mic" hidden>相手役のマイクを接続する</button>
-        <button id="beginner-results" hidden>受付結果を見る</button>
+        <button id="beginner-results" type="button" aria-controls="beginner-result" aria-expanded="false" hidden>受付結果を見る</button>
         <button id="end-recheck" type="button" hidden>終了状況を再確認</button>
       </div>
       <p id="end-recheck-feedback" class="small" role="status" aria-live="polite"></p>
@@ -55,7 +55,7 @@
         <p id="beginner-confirm-reason" class="small"></p>
       </section>
       <section id="beginner-result" class="beginner-result" aria-labelledby="beginner-result-title" hidden>
-        <h2 id="beginner-result-title">受付結果</h2>
+        <div class="beginner-result-heading"><h2 id="beginner-result-title">受付結果</h2><button id="beginner-result-collapse" type="button" aria-controls="beginner-result" aria-expanded="true" hidden>結果を畳む</button></div>
         <p id="beginner-result-state"></p>
         <dl class="fields"><div><dt>氏名</dt><dd id="beginner-name">未取得</dd></div><div><dt>用件</dt><dd id="beginner-purpose">未取得</dd></div><div><dt>折り返し先</dt><dd id="beginner-callback">未取得</dd></div></dl>
         <p id="beginner-save"></p><p id="beginner-transcript-brief"></p>

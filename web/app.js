@@ -461,6 +461,10 @@ function endObservationUnconfirmed(s) {
   if (typeof s.summary.sip_bye_confirmed === "boolean") return !s.summary.sip_bye_confirmed;
   return s.summary.end_reason === "end-unconfirmed";
 }
+function endedObservedForJourney(s) {
+  return s?.summary?.channel_observation ?
+    s.summary.channel_observation.ended === true : s?.summary?.sip_bye_confirmed === true;
+}
 function incomingTargetStoppable(s) {
   const b = s?.binding;
   return s?.entrypoint === "incoming" && s.target_attached === true &&
@@ -610,6 +614,17 @@ function beginnerPriceState() {
   if (now >= expiry || setupBudget?.reason === "price_expired") return "expired";
   return "valid";
 }
+function beginnerStartupOutcome(result) {
+  if (!result || !["error", "incoming-fault", "incoming-timeout"].includes(result.reason)) return null;
+  const d = result.startup_diagnostic;
+  if (d?.stage === "connect_attempt" && ["dns", "tls", "connection_refused", "http_rejected"].includes(d.failure))
+    return {state: "AIへの接続を完了できませんでした", next: "接続と終了・保存の状態を確認してください。", tone: "error"};
+  if (d?.stage === "connect_attempt" && d.failure === "timeout")
+    return {state: "AIとの接続状態は未確認です", next: "接続と終了・保存の状態を確認してください。", tone: "warning"};
+  if (["ws_established", "session_start_sent"].includes(d?.stage) && d.failure === "timeout")
+    return {state: "AIの準備が完了したか確認できません", next: "接続と終了・保存の状態を確認してください。", tone: "warning"};
+  return null;
+}
 function renderJourney(s = lastStatus) {
   const incoming = s?.entrypoint === "incoming";
   const active = !!s && (!["idle", "ended", "fault"].includes(s.state) || (incoming && incomingTargetStoppable(s)));
@@ -668,7 +683,9 @@ function renderJourney(s = lastStatus) {
   document.body.dataset.resultOpen = String(!$("beginner-result").hidden);
   const rearmed = incoming && setupPhase === "idle" && ["ended", "fault"].includes(callView?.state) &&
     !!setupRearmedBinding && callView?.binding?.call_record_id === setupRearmedBinding.call_record_id &&
-    callView?.binding?.connection_generation === setupRearmedBinding.connection_generation;
+    callView?.binding?.connection_generation === setupRearmedBinding.connection_generation &&
+    callView.history_save === "saved" && callView.transcript_save === "saved" &&
+    endedObservedForJourney(callView) && !endUnconfirmed;
   // A safely rearmed incoming result remains available, but is not a gate to
   // the next explicit start. Unsaved/unrecovered results stay in "finished".
   const reviewBeforeStart = terminal && (incoming || setupPhase === "finished") && !rearmed;
@@ -696,6 +713,8 @@ function renderJourney(s = lastStatus) {
   $("beginner-mic").hidden = !(browserCallerSelected && s?.external_caller?.available && !callerBinding && !beginnerCancelRequested);
   $("beginner-mic").disabled = $("caller-microphone").disabled;
   $("beginner-results").hidden = !terminal || !$("beginner-result").hidden;
+  $("beginner-results").setAttribute("aria-expanded", String(!$("beginner-result").hidden));
+  $("beginner-result-collapse").setAttribute("aria-expanded", String(!$("beginner-result").hidden));
   $("end-recheck").hidden = !endUnconfirmed;
   const checkIdentity = endUnconfirmed ? JSON.stringify([callView?.binding?.call_record_id,
     callView?.binding?.connection_generation, callView?.binding?.owner]) : null;
@@ -711,6 +730,12 @@ function renderJourney(s = lastStatus) {
   }
   const resultUncertain = terminal && (!callView || callView.history_save !== "saved" || callView.transcript_save !== "saved");
   $("result-unsaved-review").hidden = !resultUncertain;
+  // Collapse only the previously saved, safely rearmed result. In particular,
+  // hiding a result is never an acknowledgement of unsaved content.
+  $("beginner-result-collapse").hidden = !rearmed || resultUncertain || endUnconfirmed;
+  $("beginner-result").dataset.tone = !terminal ? "neutral" :
+    callView?.history_save === "failed" || callView?.transcript_save === "failed" ? "error" :
+    resultUncertain || endUnconfirmed || !endedObservedForJourney(callView) ? "warning" : "success";
   const needsReview = resultUncertain && !$("result-unsaved-ack").checked;
   $("beginner-reset").disabled = setupBusy || !setupToken || endUnconfirmed || needsReview;
   $("api-reset").disabled = setupPhase !== "finished" || $("beginner-reset").disabled;
@@ -726,42 +751,54 @@ function renderJourney(s = lastStatus) {
     blockedExternalSlot ? $("api-start-reason").textContent :
     !hasKey ? "先にキーの設定が必要です。" : !ready ? "画面と現在の試験状態を確認してください。" :
     "両方を確認してから開始できます。開始後にブラウザのマイク許可が必要です。";
-  let state = "会話はまだ始まっていません", next = "「このPCで会話する」から始められます。";
+  let state = "会話はまだ始まっていません", next = "「このPCで会話する」から始められます。", tone = "neutral";
   if (!connected || !setupToken) {
     state = "画面との接続を確認できません";
     next = "接続が切れても会話が終わったとは限りません。画面を開き直して状態を確認してください。";
+    tone = "warning";
   } else if (beginnerCancelRequested || setupPhase === "stopping" || s?.state === "ending") {
     state = "終了を処理しています"; next = "会話や保存の終了確認を待っています。";
   } else if (handoffFailed) {
     state = "交代未成立・AI停止中";
+    tone = "error";
     next = incoming ? (targetStoppable ?
       "AIへは自動復帰しません。「会話を終える」（終話）または「安全停止を要求」で会話の終了を要求できます。" :
       "AIへは自動復帰しません。操作対象を確認できないため、接続先で状態を確認してください。") :
       "AIへは自動復帰しません。「終話」または「試験停止」で会話を終了してください。";
   } else if (beginnerError) {
-    state = "操作を確認できませんでした"; next = beginnerError;
+    const firstSentence = beginnerError.indexOf("。");
+    state = (firstSentence < 0 ? beginnerError : beginnerError.slice(0, firstSentence)) || "操作を確認できませんでした";
+    next = firstSentence < 0 ? beginnerError : beginnerError.slice(firstSentence + 1) || beginnerError;
+    tone = /未確認|確認できません|確認できない/.test(state) ? "warning" :
+      /失敗|できませんでした|送れませんでした/.test(state) ? "error" : "warning";
   } else if (foreignPreparation) {
     state = "別の画面で準備中です";
     next = preparedNext();
   } else if (preparationUnconfirmed) {
     state = "交代準備の結果は未確認です";
+    tone = "warning";
     next = "交代は実行しておらず、AIは停止していません。通話の状態を確認し、再試行または終話してください。";
   } else if (preparationFailed) {
     state = "交代の準備に失敗しました";
+    tone = "error";
     next = "交代は実行せず、元のAI応対を維持します。通話の状態を確認し、再試行または終話してください。";
   } else if (humanDisconnected) {
     state = "音声が切断しています"; next = "AIへは自動復帰しません。終話して状態を確認してください。";
+    tone = "warning";
   } else if (callView?.state === "human") {
     state = incoming ? "自分で対応中です" : "別のお試しで人側へ交代済みです";
     next = incoming ? "AIへは自動復帰しません。会話を終えるまで自分で対応できます。" : "別のお試しの通話状態を確認してください。";
   } else if ((callView?.state === "fault" && !rearmed) || setupFailure) {
     state = endUnconfirmed ? "会話が終わったか確認できません" : "会話または操作を完了できませんでした";
+    tone = endUnconfirmed ? "warning" : "error";
     next = setupPhase === "prepared" && !active ? preparedNext() :
       endUnconfirmed ? "画面の記録は再確認できますが、切り離し後の通話先の終了は確認できません。接続先で確認してください。" :
       "接続と終了結果を確認してください。保存できたとは限りません。";
   } else if (setupPhase === "finished" && !callView) {
-    state = "今回の会話の状態は未確認です";
-    next = "今回の通話状態を取得できません。受付できたとは限りません。「受付結果を見る」で保存状態も確認してください。";
+    const startup = beginnerStartupOutcome(setupResult);
+    state = startup?.state || "今回の会話の状態は未確認です";
+    next = startup?.next || "今回の通話状態を取得できません。受付できたとは限りません。「受付結果を見る」で保存状態も確認してください。";
+    tone = startup?.tone || "warning";
   } else if (terminal && setupPhase !== "prepared") {
     state = endUnconfirmed ? "会話が終わったか確認できません" : "会話の終了を確認しています";
     if (callView?.summary?.channel_observation ? callView.summary.channel_observation.ended : callView?.summary?.sip_bye_confirmed) state = "会話は終了しました";
@@ -782,6 +819,8 @@ function renderJourney(s = lastStatus) {
       next = "模擬の結果は「受付結果を見る」へ。 " + (blockedExternalSlot ?
         $("api-start-reason").textContent : "「このPCで会話する」から次の会話を始められます。");
     }
+    tone = endUnconfirmed || resultUncertain || callView?.state === "fault" ? "warning" :
+      endedObservedForJourney(callView) ? "success" : "warning";
   } else if (stoppable) {
     const localCallerLive = !!callerBinding && !!callerStream?.getTracks().some(track => track.readyState === "live");
     if (incoming && ["greeting", "mock-ai"].includes(s?.state) && s?.external_caller?.ready &&
@@ -793,6 +832,7 @@ function renderJourney(s = lastStatus) {
       state = "AIが応対中です"; next = `相手役が用件を話せます。${privateNote}`;
     } else if (callerDisconnected) {
       state = "マイクの接続を確認できません"; next = "音声が途切れた可能性があります。会話を終了し、接続状態を確認してください。";
+      tone = "warning";
     } else if (!incoming && (callView?.state === "mock-ai" || (setupPhase === "prepared" && active))) {
       state = "別の模擬体験で応対中です"; next = "模擬体験の通話状態を確認できます。";
     } else if (browserCallerSelected && callerBinding && !s?.external_caller?.ready) {
@@ -814,8 +854,10 @@ function renderJourney(s = lastStatus) {
   } else if (setupPhase === "idle" && blockedExternalSlot) {
     state = "AI受付を開始できません";
     next = `${$("api-start-reason").textContent} 上の「受付履歴」「設定」を開けます。`;
+    tone = "warning";
   } else if (price !== "valid") {
     state = "会話は未開始です"; next = "価格根拠の期限切れ・不明のため、今は開始できません。同意しても解除されません。";
+    tone = "warning";
   }
   if (mockPreparationOverlap && connected && setupToken && !beginnerError &&
       !beginnerCancelRequested && s?.state !== "ending") {
@@ -826,6 +868,7 @@ function renderJourney(s = lastStatus) {
   }
   $("journey-state").textContent = state;
   $("journey-next").textContent = next;
+  document.body.dataset.journeyTone = tone;
   $("activity-banner").hidden = !stoppable;
   $("activity-state").textContent = state;
   $("activity-detail").textContent = callerDisconnected || mockPreparationOverlap || handoffFailed || preparationUnconfirmed || preparationFailed ||
@@ -850,8 +893,7 @@ function renderJourney(s = lastStatus) {
     incoming ? "対象の通話に停止を要求します。実際の終了は別に確認が必要です。" : "準備中・処理中も自分の試験を中断できます。";
   for (const name of ["name", "purpose", "callback"])
     $("beginner-" + name).textContent = customerFieldLabel(callView?.fields?.[name] || callView?.summary?.fields?.[name] || "未取得", callView?.candidate_provenance?.[name]);
-  const endedObserved = callView?.summary?.channel_observation ?
-    callView.summary.channel_observation.ended === true : callView?.summary?.sip_bye_confirmed === true;
+  const endedObserved = endedObservedForJourney(callView);
   $("beginner-result-state").textContent = !terminal ? "会話はまだ終了していません。" :
     callView?.state === "fault" && endedObserved ? "会話を正常に終了できませんでした。" :
     !endedObserved || endUnconfirmed ? "会話の終了は未確認です。" : "会話は終了しました。";
@@ -1169,7 +1211,7 @@ $("volume").oninput = () => { const value = Number($("volume").value); $("volume
 
 // The setup channel is separate from call control and never puts a key in a
 // URL, localStorage, diagnostic object, status message or rendered markup.
-let setupSocket, setupToken = null, setupPhase = "idle", setupBusy = false, setupTestBackend = false, setupKeyState = "unavailable", setupBudget = null, setupFailure = false, setupPjsipBinding = null, setupPreparationNonce = null, setupRunNonce = null, setupRearmedBinding = null;
+let setupSocket, setupToken = null, setupPhase = "idle", setupBusy = false, setupTestBackend = false, setupKeyState = "unavailable", setupBudget = null, setupFailure = false, setupPjsipBinding = null, setupPreparationNonce = null, setupRunNonce = null, setupRearmedBinding = null, setupResult = null;
 let dotsAudio = null, dotsCandidates = [], setupManaged = false, dotsActionError = "";
 let shortTimingPrevious = {};
 function restoreShortTiming() {
@@ -1251,6 +1293,7 @@ function setupRender(status, ok = true) {
   if ((ok && setupPhase === "idle" && ["cancel", "reset"].includes(status.action)) ||
       (!ok && status.action === "prepare")) pendingProxySelection = false;
   if (status.type === "ready" || status.type === "setup") {
+    setupResult = setupPhase === "finished" && status.result && typeof status.result === "object" ? status.result : null;
     setupPreparationNonce = typeof status.preparation_nonce === "string" ? status.preparation_nonce : null;
     setupRunNonce = typeof status.run_nonce === "string" ? status.run_nonce :
       ["starting", "running", "stopping"].includes(setupPhase) ? setupRunNonce : null;
@@ -1547,6 +1590,12 @@ $("beginner-stop").onclick = () => {
 };
 $("beginner-mic").onclick = () => { if (!$("beginner-mic").disabled) { beginnerError = ""; prepareCaller(); } };
 $("beginner-results").onclick = () => { $("beginner-result").hidden = false; renderJourney(); $("beginner-result").scrollIntoView(); };
+$("beginner-result-collapse").onclick = () => {
+  if ($("beginner-result-collapse").hidden || $("beginner-result").hidden) return;
+  $("beginner-result").hidden = true;
+  renderJourney();
+  $("beginner-results").focus?.();
+};
 $("end-recheck").onclick = async () => {
   const expected = lastStatus?.binding && {...lastStatus.binding};
   if (!expected?.call_record_id || !Number.isSafeInteger(expected.connection_generation) || !expected.owner) {

@@ -170,3 +170,20 @@ body[data-result-open="true"] #beginner-key,
 body[data-result-open="true"] #beginner-key-settings,
 body[data-result-open="true"] #beginner-result-state { display:none; }
 .history-status[data-stale="true"] { color:#694b17; background:#fff5df; border:1px solid #d8b772; border-radius:8px; padding:10px 12px; font-weight:600; }
+
+/* Color supplements the state and save text; unknown is not a success. */
+body[data-journey-tone="neutral"] .next-state,
+body[data-journey-tone="neutral"] #mode-tag { background:#f0f4f6; border-color:#cbd9df; color:#344f5b; }
+body[data-journey-tone="warning"] .next-state,
+body[data-journey-tone="warning"] #mode-tag,
+body[data-journey-tone="warning"] #activity-banner,
+.beginner-result[data-tone="warning"] { background:#fff5df; border-color:#d8b772; color:#694b17; }
+body[data-journey-tone="error"] .next-state,
+body[data-journey-tone="error"] #mode-tag,
+body[data-journey-tone="error"] #activity-banner,
+.beginner-result[data-tone="error"] { background:#fff0ed; border-color:#dfa99f; color:#813d32; }
+body[data-journey-tone="success"] .next-state,
+body[data-journey-tone="success"] #mode-tag { background:#e9f4ee; border-color:#b5d8ca; color:#275f45; }
+.beginner-result-heading { display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
+.beginner-result-heading h2 { margin:0; }
+.beginner-result-heading [hidden] { display:none; }

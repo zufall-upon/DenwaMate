@@ -10,6 +10,7 @@ const startedAt = process.hrtime.bigint();
 const root = path.resolve(__dirname, "..");
 const html = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
 const script = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
+const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
 
 class Element {
   constructor(tag, attributes = "") {
@@ -426,6 +427,55 @@ console.log("PASS: technical choice scope, timing ownership and captured prepara
   assert.equal(el("beginner-result").hidden, true);
 }
 console.log("PASS: key failure isolation, disconnected microphone, ending and independent terminal states.");
+
+// A finished setup's public diagnostic distinguishes a definite connection
+// failure from an unconfirmed connection. Other UI errors keep their own facts.
+{
+  const f = createFixtureDocument(), start = Socket.instances.length;
+  const page = {...context,document:f.document,window:{addEventListener() {}}};
+  vm.runInNewContext(script,page,{filename:"app-startup-outcome-regression.js",timeout:5000});
+  const sockets = Socket.instances.slice(start), setupPage = sockets.find(s => s.url.endsWith("/setup"));
+  const callPage = sockets.find(s => s.url.endsWith("/control")), el = id => f.elements.get(id);
+  setupPage.receive({type:"ready",token:"startup-fixture",phase:"idle",key_state:"saved",
+    budget:{mode:"browser-user-operation",allowed:true}});
+  callPage.onopen(); callPage.receive(idleStatus);
+  vm.runInNewContext('beginnerError="接続を完了できませんでした。もう一度確認してください。";renderJourney()',page);
+  assert.equal(el("journey-state").textContent, "接続を完了できませんでした");
+  assert.equal(el("journey-next").textContent, "もう一度確認してください。");
+  assert.equal(f.document.body.dataset.journeyTone, "error");
+  vm.runInNewContext('beginnerError="開始条件を確認できません。キーと設定を確認してください。";renderJourney()',page);
+  assert.equal(el("journey-state").textContent, "開始条件を確認できません");
+  assert.doesNotMatch(el("journey-state").textContent, /AI|接続.*失敗/);
+  assert.equal(f.document.body.dataset.journeyTone, "warning");
+  vm.runInNewContext('beginnerError="中止を確認できませんでした。接続と試験状態を確認してください。";renderJourney()',page);
+  assert.equal(el("journey-state").textContent, "中止を確認できませんでした");
+  assert.equal(f.document.body.dataset.journeyTone, "warning");
+  vm.runInNewContext('beginnerError=""',page);
+  const outcome = (failure,stage="connect_attempt",reason="error") => setupPage.receive({
+    type:"setup",action:"status",ok:true,phase:"finished",result:{reason,finalization:"unconfirmed",
+      startup_diagnostic:{stage,failure}}});
+  outcome("connection_refused");
+  assert.equal(el("journey-state").textContent, "AIへの接続を完了できませんでした");
+  assert.equal(f.document.body.dataset.journeyTone, "error");
+  assert.equal(el("beginner-reset").disabled, true);
+  outcome("timeout");
+  assert.equal(el("journey-state").textContent, "AIとの接続状態は未確認です");
+  assert.equal(f.document.body.dataset.journeyTone, "warning");
+  outcome("timeout","ws_established");
+  assert.equal(el("journey-state").textContent, "AIの準備が完了したか確認できません");
+  outcome("unknown");
+  assert.match(el("journey-state").textContent, /会話の状態は未確認/);
+  outcome("connection_refused","connect_attempt","price-or-settings-unavailable");
+  assert.match(el("journey-state").textContent, /会話の状態は未確認/);
+  setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle"});
+  setupPage.receive({type:"setup",action:"status",ok:true,phase:"finished",result:null});
+  assert.match(el("journey-state").textContent, /会話の状態は未確認/);
+  assert.equal(setupPage.sent.length, 0);
+  assert.match(css, /data-journey-tone="warning"[\s\S]*?background:#fff5df/);
+  assert.match(css, /data-journey-tone="error"[\s\S]*?background:#fff0ed/);
+  assert.match(css, /data-journey-tone="success"[\s\S]*?background:#e9f4ee/);
+}
+console.log("PASS: fictional startup failure, uncertainty and unrelated operation errors remain distinct.");
 
 const recoveryCheck = (async () => {
   const f = createFixtureDocument(), start = Socket.instances.length;
@@ -1172,8 +1222,40 @@ let normalCapture;
   assert.equal(el("beginner-results").hidden, false);
   assert.equal(el("beginner-terms").checked, false);
   assert.equal(el("beginner-cost").checked, false);
+  controlPage.receive({...callStatus,state:"ended",target_attached:false,history_save:"failed",transcript_save:"saved",
+    summary:{channel_observation:{ended:true},end_reason:"reception-complete",
+      identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
+  assert.equal(el("beginner-start").hidden, true, "rearm must not release a conflicting unsaved result");
+  el("beginner-results").click();
+  assert.equal(el("beginner-result-collapse").hidden, true);
+  controlPage.receive({...callStatus,state:"fault",target_attached:false,history_save:"saved",transcript_save:"saved",
+    summary:{channel_observation:{ended:false},end_reason:"end-unconfirmed",
+      identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
+  assert.equal(el("beginner-start").hidden, true, "rearm must not release an unconfirmed end");
+  assert.equal(el("beginner-result-collapse").hidden, true);
+  assert.equal(fixture.document.body.dataset.journeyTone, "warning");
+  assert.equal(el("beginner-result").dataset.tone, "warning");
+  controlPage.receive({...callStatus,state:"ended",target_attached:false,history_save:"saved",transcript_save:"saved",
+    summary:{channel_observation:{ended:true},end_reason:"reception-complete",
+      identifiers:{call_record_id:"fixture-private-call"},fields:idleStatus.fields}});
+  assert.equal(el("beginner-start").hidden, false);
+  assert.equal(el("beginner-result").hidden, false);
+  el("beginner-result-collapse").click();
   el("beginner-results").click();
   assert.equal(el("beginner-result").hidden, false);
+  assert.equal(fixture.document.body.dataset.journeyTone, "success");
+  assert.equal(el("beginner-result-collapse").hidden, false);
+  el("beginner-result-collapse").click();
+  assert.equal(el("beginner-result").hidden, true);
+  assert.equal(el("beginner-results").hidden, false);
+  assert.equal(el("beginner-start").disabled, false);
+  assert.match(el("journey-next").textContent, /受付結果を見る/);
+  controlPage.receive({...callStatus,binding:{...callStatus.binding,connection_generation:6},state:"mock-ai"});
+  assert.equal(el("beginner-result").hidden, true, "a stale generation must not reopen or replace the result");
+  assert.match(el("journey-state").textContent, /次の会話を始められます/);
+  el("beginner-results").click();
+  assert.equal(el("beginner-result").hidden, false);
+  assert.equal(el("beginner-results").hidden, true);
   assert.equal(setupPage.sent.length, sentBeforeRearm, "rearming must not start or prepare another call");
   assert.equal(setupPage.sent.filter(x => x.action === "start").length, 1);
   assert.equal(microphoneRequests, 0);
@@ -1204,6 +1286,12 @@ let normalCapture;
     assert.equal(setupPage.sent.filter(x => x.action === "start").length, starts);
     assert.equal(microphoneRequests, 0);
   }
+  el("beginner-result-collapse").click();
+  el("beginner-start").click();
+  assert.equal(el("beginner-confirm").hidden, false);
+  assert.equal(el("beginner-confirm-start").disabled, true);
+  assert.equal(setupPage.sent.length, sentBeforeRearm, "opening confirmation must not prepare or start");
+  assert.equal(microphoneRequests, 0);
 }
 if (process.argv[2] === "--emit-normal")
   console.log("NORMAL_CAPTURE=" + JSON.stringify(normalCapture));
@@ -1251,9 +1339,15 @@ const customerResultCheck = (async () => {
     assert.equal(el("result-unsaved-review").hidden, !uncertain);
     if (uncertain) {
       const before = setupPage.sent.length;
+      el("beginner-results").click();
+      assert.equal(el("beginner-result-collapse").hidden, true);
+      el("beginner-result-collapse").click();
+      assert.equal(el("beginner-result").hidden, false, "unsaved results cannot be hidden via collapse");
       el("beginner-reset").click(); el("api-reset").click();
       assert.equal(setupPage.sent.length, before, "unsaved reset must not be sent without confirmation");
     }
+    assert.equal(el("beginner-result").dataset.tone,
+      history === "failed" || transcript === "failed" ? "error" : uncertain ? "warning" : "success");
     assert.equal(copies.length, 0, "rendering must not copy");
     assert.equal(legacyWrites, 0, "incoming result must not be relabeled as browser-only legacy history");
   }
