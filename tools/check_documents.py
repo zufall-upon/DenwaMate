@@ -17,6 +17,7 @@ EXPECTED = {
     "docs/browser-poc.md",
     "docs/hardware-trials.md",
     "docs/windows-poc.md",
+    "docs/windows-visual-review.md",
     "docs/consultation-and-decisions.md",
     "docs/evidence-and-risks.md",
 }

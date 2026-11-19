@@ -7,7 +7,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = (
-    'docs/windows-poc.md', 'src/main.rs',
+    'docs/windows-visual-review.md', 'src/main.rs',
     'web/app.js', 'web/audio-worklet.js', 'web/index.html', 'web/style.css',
     'fixtures/greeting.wav', 'fixtures/speech/caller.wav', 'fixtures/speech/manifest.json',
     'fixtures/speech/operator.wav', 'fixtures/speech/prompt.wav',
@@ -25,7 +25,7 @@ FILES = (
     'tools/mobile_profile.py', 'tools/poc_server.py', 'tools/private_audio.py', 'tools/private_browser_short_trial.py', 'tools/private_store.py',
     'tools/probe_readiness.py', 'tools/plan_browser_trial.py', 'tools/reception_history.py', 'tools/setup_mobile.py',
     'tools/setup_poc.sh', 'tools/sip_registration.py', 'tools/speech_media.py',
-    'tools/start_wsl_poc.sh', 'tools/trial_media.py', 'tools/voice_ai.py',
+    'tools/start_wsl_poc.sh', 'tools/trial_media.py', 'tools/voice_ai.py', 'tools/windows_launcher.py',
 )
 
 

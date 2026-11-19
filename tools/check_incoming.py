@@ -7059,6 +7059,10 @@ class IncomingAcceptanceTests(unittest.TestCase):
         bundled_fixture = directory / 'DenwaMate' / 'fixtures' / SYNTHETIC_RECEPTION_FIXTURE.name
         with zipfile.ZipFile(archive) as bundle:
             self.assertIn('DenwaMate/tools/check_incoming.py', bundle.namelist())
+            self.assertIn('DenwaMate/docs/windows-visual-review.md', bundle.namelist())
+            self.assertNotIn('DenwaMate/docs/windows-poc.md', bundle.namelist())
+            self.assertIn('DenwaMate/tools/windows_launcher.py', bundle.namelist())
+            self.assertIn('DenwaMate/tools/start_wsl_poc.sh', bundle.namelist())
             data = bundle.read('DenwaMate/fixtures/' + SYNTHETIC_RECEPTION_FIXTURE.name)
         bundled_fixture.parent.mkdir(parents=True)
         bundled_fixture.write_bytes(data)
