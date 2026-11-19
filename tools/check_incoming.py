@@ -4562,6 +4562,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
             try:
                 with (root / "webdriver.log").open("w") as log, \
                         patch.object(live_trial.OpenAILiveAdapter, "connect_authorized", side_effect=connector), \
+                        patch.object(api_budget, "external_price_status", return_value="valid"), \
                         patch.object(api_setup.TrialSetup, "start", record_start), \
                         patch.object(api_setup.TrialSetup, "prepare", record_prepare), \
                         app.run_server(mock, port, setup_observer=observe, setup_key_store=store,
@@ -4587,6 +4588,13 @@ class IncomingAcceptanceTests(unittest.TestCase):
                             "media.volume_scale": "0.0"}}}}})
                     driver.session, driver.bidi_url = caps["sessionId"], caps["capabilities"]["webSocketUrl"]
                     driver.viewport(1360, 1100)
+                    # Exercise the valid-price branch independently of the
+                    # wall-clock expiry; the fixture still advances normally.
+                    driver.bidi_call("script.addPreloadScript", {"functionDeclaration": """() => {
+                        const now = Date.now.bind(Date);
+                        const offset = Date.parse('2026-11-15T03:49:00Z') - now();
+                        Date.now = () => now() + offset;
+                    }"""})
                     driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
                     lab.wait_for(lambda: driver.js("return document.querySelector('#connection').textContent.includes('接続済み')"),
                                  8, "normal UI unavailable")
