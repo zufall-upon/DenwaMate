@@ -4480,6 +4480,131 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.test_phone_free_combined_start_delay_keeps_admission()
         self.test_live_incoming_delayed_start_rejects_stale_captured_input()
 
+    def test_public_caller_microphone_denied(self):
+        """A denied fictional caller microphone must not become a connection."""
+        from check_browser import Driver
+        from check_foolproof_ui import fixture_history, open_pc_call_confirmation, stop_firefox_fixture
+        from private_store import PrivateKeyStore
+        import api_budget
+
+        runs = lab.PRIVATE / "runs"
+        consoles, connector_calls = [], []
+
+        def observe(_stage, console):
+            if console not in consoles:
+                consoles.append(console)
+
+        def connector(**options):
+            connector_calls.append(options)
+            raise AssertionError("denied caller must not open a live connector")
+
+        with tempfile.TemporaryDirectory(prefix="caller-denied-", dir=runs) as temp:
+            root = Path(temp)
+            for name in ("profiles", "tmp", "cache", "config", "data", "workspace"):
+                (root / name).mkdir(mode=0o700)
+            store = PrivateKeyStore(root / "keys")
+            history = fixture_history(root / "history")
+            store.save("synthetic-key")
+            driver = Driver(lab.reserve_port(socket.SOCK_STREAM))
+            env = {**os.environ, "MOZ_HEADLESS": "1", "TMPDIR": str(root / "tmp"),
+                   "XDG_CACHE_HOME": str(root / "cache"), "XDG_CONFIG_HOME": str(root / "config"),
+                   "XDG_DATA_HOME": str(root / "data")}
+            port = lab.reserve_port(socket.SOCK_STREAM)
+            mock = app.Console(root / "workspace")
+            process = None
+            try:
+                with (root / "webdriver.log").open("w") as log, \
+                        patch.object(live_trial.OpenAILiveAdapter, "connect_authorized", side_effect=connector), \
+                        patch.object(api_budget, "external_price_status", return_value="valid"), \
+                        app.run_server(mock, port, setup_observer=observe, setup_key_store=store,
+                                       setup_history_store=history) as server:
+                    server.setup.budget_ledger = api_budget.BudgetLedger(root / "budget")
+                    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+                    server_thread.start()
+                    try:
+                        process = subprocess.Popen(
+                            ["/snap/firefox/current/usr/lib/firefox/geckodriver", "--port", str(driver.url.rsplit(":", 1)[1]),
+                             "--profile-root", str(root / "profiles"), "--log", "warn"],
+                            stdout=log, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+                        def ready():
+                            try: return driver.request("/status")["ready"]
+                            except OSError: return False
+                        lab.wait_for(ready, 10, "geckodriver did not start")
+                        caps = driver.request("/session", {"capabilities": {"alwaysMatch": {
+                            "browserName": "firefox", "webSocketUrl": True,
+                            "moz:firefoxOptions": {"binary": "/snap/firefox/current/usr/lib/firefox/firefox",
+                                "args": ["-headless"], "prefs": {"browser.startup.homepage": "about:blank",
+                                "browser.newtabpage.enabled": False, "datareporting.policy.dataSubmissionEnabled": False,
+                                "toolkit.telemetry.enabled": False, "network.captive-portal-service.enabled": False,
+                                "media.volume_scale": "0.0"}}}}})
+                        driver.session, driver.bidi_url = caps["sessionId"], caps["capabilities"]["webSocketUrl"]
+                        driver.viewport(1360, 1100)
+                        driver.bidi_call("script.addPreloadScript", {"functionDeclaration": """() => {
+                            const now = Date.now.bind(Date);
+                            const offset = Date.parse('2026-11-15T03:49:00Z') - now();
+                            Date.now = () => now() + offset;
+                        }"""})
+                        driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
+                        lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "normal UI unavailable")
+                        driver.js("""
+                            document.documentElement.dataset.fixtureMicRequests = '0';
+                            navigator.mediaDevices.getUserMedia = async () => {
+                              document.documentElement.dataset.fixtureMicRequests =
+                                String(Number(document.documentElement.dataset.fixtureMicRequests) + 1);
+                              throw new DOMException('fictional denial', 'NotAllowedError');
+                            };
+                            return true;
+                        """)
+                        lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-start').disabled"),
+                                     8, "normal start unavailable")
+                        open_pc_call_confirmation(driver)
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-terms').checked"))
+                        self.assertFalse(driver.js("return document.querySelector('#beginner-cost').checked"))
+                        driver.click("#beginner-terms")
+                        driver.click("#beginner-cost")
+                        driver.click("#beginner-confirm-start")
+                        lab.wait_for(lambda: len(consoles) >= 1, 15, "normal receiver not created")
+                        console = consoles[0]
+                        lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-mic').hidden"),
+                                     10, "caller action unavailable")
+                        self.assertEqual(driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)"), 0)
+                        driver.click("#beginner-mic")
+                        lab.wait_for(lambda: "マイクを準備できませんでした" in driver.text("#journey-state"),
+                                     10, "microphone denial not shown")
+                        self.assertIn("ブラウザの許可と接続を確認するか、中止してください", driver.text("#journey-next"))
+                        self.assertEqual(driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)"), 1)
+                        self.assertEqual(driver.text("#caller-status"), "発信者マイクを準備できませんでした。")
+                        self.assertFalse(console.local_caller.external_ready.is_set())
+                        self.assertFalse(console.local_caller.external_used)
+                        self.assertIsNone(console.call)
+                        self.assertEqual(connector_calls, [])
+                        caller = driver.js("return window.denwamateDiagnostics().caller")
+                        self.assertEqual((caller["tracks"], caller["audioState"]), (0, "closed"))
+                        stop = driver.js("""const b=document.querySelector('#beginner-stop');
+                            return {hidden:b.hidden, disabled:b.disabled};""")
+                        self.assertEqual(stop, {"hidden": False, "disabled": False})
+                        driver.click("#beginner-stop")
+                        lab.wait_for(lambda: server.setup.snapshot()["phase"] in {"idle", "finished"} and
+                                     (server.setup.thread is None or not server.setup.thread.is_alive()),
+                                     30, "owned setup did not stop")
+                        result = server.setup.snapshot()["result"]
+                        self.assertTrue(server.setup.stop_event.is_set())
+                        self.assertEqual(result["reason"], "interrupted")
+                        self.assertIs(result["owned_pbx_stopped"], True)
+                        self.assertFalse(console.local_caller.external_ready.is_set())
+                        self.assertEqual(connector_calls, [])
+                    finally:
+                        server.shutdown()
+                        server_thread.join(timeout=5)
+            finally:
+                if driver.session:
+                    if driver.bidi: driver.bidi.close()
+                    try: driver.call("", method="DELETE")
+                    except OSError: pass
+                if process is not None:
+                    stop_firefox_fixture(process)
+                store.close()
+
     def test_normal_browser_public_finish_rearm(self):
         """The normal Firefox entry reaches the real runner, with loopback peers only."""
         from check_browser import Driver
