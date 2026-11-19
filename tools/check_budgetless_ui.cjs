@@ -970,7 +970,7 @@ const beginnerStart = setup.sent.at(-1);
 // Project the current call's capability, not the previously edited selector.
 // This is the captured beginner browser-caller route, with a fake live track.
 const unavailableCall = {...idleStatus, entrypoint:"incoming", incoming_mode:"live", connector_kind:"injected-test",
-  state:"mock-ai", target_attached:true, binding:{call_record_id:"fixture-call",connection_generation:7,owner:"ai"},
+  state:"mock-ai", asterisk:true, rust:true, target_attached:true, binding:{call_record_id:"fixture-call",connection_generation:7,owner:"ai"},
   external_caller:{available:false,ready:true,counts:{}},
   private_proxy:{selected:false,available:false,revision:null,state:"unavailable",uncertain:false}, reception_mode:"responses"};
 vm.runInNewContext(`callerBinding={call_record_id:"fixture-call",connection_generation:7};
