@@ -80,6 +80,10 @@ def load_synthetic_reception_fixture(path):
 if __name__ == "__main__" and "DENWAMATE_PRIVATE" not in os.environ:
     application_root = Path.home() / "_temp" / "DenwaMate"
     fixture_root = Path.home() / "_temp" / Path(__file__).resolve().parents[1].name / ".sortie-env" / "incoming-tests"
+    # The source ZIP is rooted at DenwaMate, which is also the private app name.
+    if fixture_root.is_relative_to(application_root):
+        fixture_root = Path.home() / "_temp" / "DenwaMate-tests" / ".sortie-env" / "incoming-tests"
+    require_synthetic_test_root(fixture_root)
     os.environ.setdefault("DENWAMATE_RUNTIME", str(application_root / ".sortie-env" / "runtime"))
     os.environ["DENWAMATE_PRIVATE"] = str(fixture_root)
     previous_umask = os.umask(0o077)
@@ -7044,25 +7048,57 @@ class IncomingAcceptanceTests(unittest.TestCase):
             if manager:
                 manager.close()
 
-    def test_synthetic_reception_fixture_in_windows_bundle(self):
-        """The existing source handoff must carry the required fictional input."""
+    def _check_synthetic_reception_fixture_bundle(self, directory):
         import make_windows_bundle
         import zipfile
         expected = load_synthetic_reception_fixture(SYNTHETIC_RECEPTION_FIXTURE)
+        archive = directory / 'source.zip'
+        with patch.object(sys, 'argv', ['make_windows_bundle.py', str(archive)]), \
+                redirect_stdout(io.StringIO()):
+            make_windows_bundle.main()
+        bundled_fixture = directory / 'DenwaMate' / 'fixtures' / SYNTHETIC_RECEPTION_FIXTURE.name
+        with zipfile.ZipFile(archive) as bundle:
+            self.assertIn('DenwaMate/tools/check_incoming.py', bundle.namelist())
+            data = bundle.read('DenwaMate/fixtures/' + SYNTHETIC_RECEPTION_FIXTURE.name)
+        bundled_fixture.parent.mkdir(parents=True)
+        bundled_fixture.write_bytes(data)
+        with patch(__name__ + '.SYNTHETIC_RECEPTION_FIXTURE', bundled_fixture):
+            self.assertEqual(load_synthetic_reception_fixture(bundled_fixture), expected)
+        return archive
+
+    def test_synthetic_reception_fixture_repacked_windows_bundle(self):
+        """The same bundle check must also work from a distributed source tree."""
+        with tempfile.TemporaryDirectory(prefix='reception-repack-', dir=lab.PRIVATE / 'runs') as directory:
+            self._check_synthetic_reception_fixture_bundle(Path(directory))
+
+    def test_synthetic_reception_fixture_in_windows_bundle(self):
+        """Exercise the distributed CLI without a source-tree import fallback."""
+        import zipfile
         with tempfile.TemporaryDirectory(prefix='reception-bundle-', dir=lab.PRIVATE / 'runs') as directory:
             directory = Path(directory)
-            archive = directory / 'source.zip'
-            with patch.object(sys, 'argv', ['make_windows_bundle.py', str(archive)]), \
-                    redirect_stdout(io.StringIO()):
-                make_windows_bundle.main()
-            bundled_fixture = directory / 'DenwaMate' / 'fixtures' / SYNTHETIC_RECEPTION_FIXTURE.name
+            archive = self._check_synthetic_reception_fixture_bundle(directory)
             with zipfile.ZipFile(archive) as bundle:
-                self.assertIn('DenwaMate/tools/check_incoming.py', bundle.namelist())
-                data = bundle.read('DenwaMate/fixtures/' + SYNTHETIC_RECEPTION_FIXTURE.name)
-            bundled_fixture.parent.mkdir(parents=True)
-            bundled_fixture.write_bytes(data)
-            with patch(__name__ + '.SYNTHETIC_RECEPTION_FIXTURE', bundled_fixture):
-                self.assertEqual(load_synthetic_reception_fixture(bundled_fixture), expected)
+                bundle.extractall(directory)
+            home = directory / 'home'
+            home.mkdir()
+            environment = {**os.environ, 'HOME': str(home)}
+            for name in ('DENWAMATE_PRIVATE', 'DENWAMATE_RUNTIME', 'PYTHONPATH'):
+                environment.pop(name, None)
+            for explicit in (False, True):
+                with self.subTest(bundled_private='explicit' if explicit else 'default'):
+                    child_environment = dict(environment)
+                    if explicit:
+                        private = home / '_temp' / 'explicit-fixture'
+                        (private / 'runs').mkdir(parents=True)
+                        child_environment['DENWAMATE_PRIVATE'] = str(private)
+                    result = subprocess.run([
+                        sys.executable, '-B', 'tools/check_incoming.py',
+                        'IncomingAcceptanceTests.test_synthetic_reception_fixture_repacked_windows_bundle',
+                        'IncomingAcceptanceTests.test_synthetic_reception_fixture_fail_closed',
+                    ], cwd=directory / 'DenwaMate', env=child_environment,
+                        capture_output=True, text=True, timeout=30)
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertFalse((home / '_temp' / 'DenwaMate').exists())
 
     def test_synthetic_reception_fixture_fail_closed(self):
         """Exercise the real helper's failure path without starting a call."""
