@@ -4704,9 +4704,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         finally:
                             manager.close()
 
-                    def complete_second_with_correction_and_refusal(console):
+                    def complete_second_with_correction_and_refusal(console, number=2, additional=False):
                         """Use the advertised semantic tool and the owned browser caller, not an API."""
-                        engine, commands, peer = wires[1].engine, captures[1], console.call["ai"]
+                        engine, commands, peer = wires[number-1].engine, captures[number-1], console.call["ai"]
                         def emit(event): engine.emit(event)
                         def say(text, speaker="caller"):
                             emit({"type": "session.input_transcript.delta" if speaker == "caller" else "session.output_transcript.delta",
@@ -4754,6 +4754,13 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                                  for c in commands), 6, "short ending not requested")
                         self.assertEqual(sum(c["type"] == "session.commentary.append" and
                                              c.get("event_id", "").startswith("reception_end_") for c in commands), 1)
+                        if additional:
+                            say("追加でお願いがあります")
+                            lab.wait_for(lambda: console.reception_closing == "interrupted", 3,
+                                         "additional caller request did not interrupt closing")
+                            self.assertIs(console.call["ai"], peer)
+                            self.assertIsNone(console.reception_finish_request)
+                            return
                         say("受付を承りました。お電話ありがとうございました。", "assistant")
                         emit({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\x80" * 320).decode()})
                         response({"type": "response.completed", "response": {"id": "finish-fictional-response", "output": []}})
@@ -4863,9 +4870,19 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                  8, "old-nonce warning cannot yet be acknowledged")
                     driver.click("#beginner-acknowledge")
 
+                    additional = start_call(3)
+                    reception(3, "架空の水野", "資料の相談")
+                    complete_second_with_correction_and_refusal(additional, number=3, additional=True)
+                    self.assertEqual(len(wires), 3)
+                    lab.wait_for(lambda: driver.text("#journey-state") == "AIが応対中です",
+                                 8, "additional request did not leave the public call active")
+                    remote_end(additional)
+                    lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 30,
+                                 "additional-request call did not rearm")
+
                     # A local finish request is not a media gate. Disconnect
                     # the actual still-active caller just after that request.
-                    boundary = start_call(3)
+                    boundary = start_call(4)
                     boundary_binding = dict(boundary.status()["binding"])
                     original_note = boundary.note_finish_request
                     boundary_faults = []
@@ -4917,7 +4934,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertIn("媒体障害", driver.text("#journey-state") + driver.text("#journey-next"))
                     self.assertFalse(driver.js("return document.querySelector('#beginner-start').hidden"))
                     self.assertFalse(driver.js("return document.querySelector('#beginner-results').hidden"))
-                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (3, 3))
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (4, 4))
                     with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
                         records = json.load(reply)["records"]
                     saved_fault = next(item for item in records if item["call_record_id"] == boundary_binding["call_record_id"])
@@ -4928,7 +4945,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
 
                     # The real external-caller disconnect precedes finish, and
                     # a real failing history write must remain visible.
-                    third = start_call(4)
+                    third = start_call(5)
                     with patch.object(history, "save", side_effect=OSError("fixture storage failure")):
                         third.local_caller.detach_external()
                         lab.wait_for(lambda: server.setup.snapshot()["phase"] == "finished", 30, "fault did not finish")
@@ -4937,7 +4954,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(third.history_save, "failed")
                     self.assertEqual(third.summary["end_reason"], "media-fault")
                     self.assertTrue(third.media_fault_precedes_finish())
-                    self.assertEqual(len(wires), 4)
+                    self.assertEqual(len(wires), 5)
                     lab.wait_for(lambda: not driver.js("return document.querySelector('#beginner-results').hidden") and
                                  not driver.js("return document.querySelector('#beginner-reset').hidden"),
                                  8, "failed result not displayed")
@@ -4956,7 +4973,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
 
                     # A cleanup exception occurs after stopping our fixture PBX,
                     # so the test leaks no process but cannot claim recovery.
-                    fourth = start_call(5)
+                    fourth = start_call(6)
                     original_terminate = trial.IncomingConsole.terminate
                     def uncertain_terminate(process):
                         original_terminate(process)
@@ -4969,7 +4986,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(uncertain["result"]["reason"], "error")
                     self.assertNotEqual(uncertain["result"].get("owned_pbx_stopped"), True)
                     self.assertEqual(fourth.resources["asterisk"].poll() is not None, True)
-                    self.assertEqual(len(wires), 5)
+                    self.assertEqual(len(wires), 6)
                     with connect(f"ws://127.0.0.1:{port}/setup", origin=f"http://127.0.0.1:{port}", proxy=None) as ws:
                         token = json.loads(ws.recv(timeout=3))["token"]
                         ws.send(json.dumps({"action": "reset", "token": token}))
@@ -4981,7 +4998,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                  8, "unconfirmed cleanup not rendered")
                     self.assertNotIn("次の会話を始められます", driver.text("#journey-state"))
                     self.assertTrue(driver.js("return document.querySelector('#beginner-start').hidden"))
-                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (5, 5))
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (6, 6))
                     driver.js("testOsc.stop();testOscContext.close();return true")
                     server.shutdown()
                     server_thread.join(timeout=5)
