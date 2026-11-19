@@ -1326,6 +1326,14 @@ let normalCapture;
   assert.equal(fixture.document.body.dataset.emptyPrecall, "false", "previously received content is not treated as an empty transcript");
   controlPage.receive({...preparing,fields:{...preparing.fields,name:undefined}});
   assert.equal(fixture.document.body.dataset.emptyPrecall, "false", "unknown reception is not treated as empty");
+  const deadMedia = {...callStatus,state:"mock-ai",handoff:"未要求",
+    asterisk:false,rust:false,target_attached:true};
+  controlPage.receive(deadMedia);
+  assert.equal(el("journey-state").textContent, "応対の状態を確認してください");
+  assert.equal(el("mode-tag").textContent, el("journey-state").textContent);
+  assert.match(el("journey-next").textContent, /会話を終える.*通常の終話ができない時.*安全停止を要求.*終了は別に確認/);
+  assert.equal(el("stop").disabled, false);
+  assert.equal(fixture.document.body.dataset.showEmergency, "true");
   // Continue the actual beginner start through a fault with both owned child
   // processes exited. A separate control socket must send the same binding.
   const deadTarget = {...callStatus,state:"handoff-failed",handoff:"受付凍結未確認・AI停止を維持",

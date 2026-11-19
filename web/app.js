@@ -507,6 +507,10 @@ function incomingTargetStoppable(s) {
     typeof b?.call_record_id === "string" && !!b.call_record_id &&
     Number.isSafeInteger(b.connection_generation) && ["ai", "human"].includes(b.owner);
 }
+function incomingMediaProcessesStopped(s) {
+  return s?.state === "mock-ai" && incomingTargetStoppable(s) &&
+    s.asterisk === false && s.rust === false;
+}
 function resultTranscriptCopyNotice() {
   return resultTranscriptUncertain ? " 未保存の会話文字はこの結果画面から閲覧できません。" : "";
 }
@@ -700,6 +704,7 @@ function renderJourney(s = lastStatus) {
   const humanDisconnected = callView?.state === "human" && !callView.human?.ready;
   $("human-audio-retry").hidden = !humanDisconnected;
   const handoffFailed = callView?.state === "handoff-failed";
+  const mediaProcessesStopped = incomingMediaProcessesStopped(callView);
   const endUnconfirmed = endObservationUnconfirmed(callView);
   const preparationUnconfirmed = callView?.state === "mock-ai" && callView.handoff?.startsWith("準備未確認");
   const preparationFailed = callView?.state === "mock-ai" && callView.handoff?.startsWith("準備失敗");
@@ -873,6 +878,10 @@ function renderJourney(s = lastStatus) {
           "「受付結果を見る」で今回表示できる内容と保存状態を確認してください。通話先の状態は接続先で確認してください。" :
           "設定と接続先で状態を確認してください。この画面からは通話先の終了を確認できません。";
     }
+  } else if (mediaProcessesStopped) {
+    state = "応対の状態を確認してください";
+    tone = "warning";
+    next = "まず「会話を終える」で終了を要求してください。通常の終話ができない時は「安全停止を要求」を使えます。終了は別に確認してください。";
   } else if (foreignPreparation) {
     state = "別の画面で準備中です";
     next = preparedNext();
@@ -991,7 +1000,7 @@ function renderJourney(s = lastStatus) {
   document.body.dataset.journeyTone = tone;
   $("activity-banner").hidden = !stoppable;
   $("activity-state").textContent = state;
-  $("activity-detail").textContent = callerDisconnected || mockPreparationOverlap || handoffFailed || preparationUnconfirmed || preparationFailed ||
+  $("activity-detail").textContent = callerDisconnected || mockPreparationOverlap || handoffFailed || mediaProcessesStopped || preparationUnconfirmed || preparationFailed ||
     beginnerCancelRequested || setupPhase === "stopping" || s?.state === "ending" ? next :
     setupPhase === "prepared" ? (active ?
       "準備と別のお試しの状態を確認してください。画面を切り替えても準備は中止されません。" :
