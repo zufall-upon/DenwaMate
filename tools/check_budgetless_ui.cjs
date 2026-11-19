@@ -105,6 +105,13 @@ assert.match(privatePanel, /未送出.*送信済み処理の取消は確認で�
 assert.doesNotMatch(privatePanel, /試作|観測用接続/);
 assert.match(html, /合計最大4回/);
 assert.match(html, /観測用接続を1本追加/);
+const privateGuidance = html.match(/<p class="small">([^<]*合計最大4回[^<]*)<\/p>/);
+assert(privateGuidance, "private instruction guidance must be present");
+assert.match(privateGuidance[1], /通常のブラウザ通話では私的指示の判断と取消後の音声審査に試験用の回数上限を設けません。/);
+assert.match(privateGuidance[1], /旧単回試験ではこれらは合計最大4回です。/);
+for (const notice of ["65,536バイト", "1,024 token", "観測用接続を1本追加", "追加費用", "明示許可", "実APIでの復帰は未検証"]) {
+  assert(privateGuidance[1].includes(notice), `missing private instruction notice: ${notice}`);
+}
 // This text is shown for every source, so scope each statement to its source.
 const sourceGuidance = html.match(/<select id="api-source">[\s\S]*?<\/select><\/label>\s*<p class="small">([^<]+)<\/p>/);
 assert(sourceGuidance, "source guidance must follow the source selector");

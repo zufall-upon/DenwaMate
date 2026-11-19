@@ -173,7 +173,7 @@
         <label class="setup-check"><input id="api-managed-stop" type="checkbox" aria-describedby="api-technical-unavailable"> この短い試験ではmanaged Responsesの固有ID作成を10件観測したら停止要求する（課金件数の上限ではありません）</label>
         <p id="api-technical-unavailable" class="small" hidden>通常のブラウザ通話では試験用の短時間設定・観測回数停止を使いません。旧単回試験の時間・使用済み条件は別に保持されます。</p>
         <p class="small">短い技術試験は通常の5分設定とは別です。終了・回収が間に合わなければ未確認として扱います。</p>
-        <p class="small">私的指示の判断と取消後の音声審査は合計最大4回、1回の送信データは65,536バイト以内、出力は最大1,024 token。同じLiveセッションへの観測用接続を1本追加します。追加費用も含めた確認と明示許可が必要です。実APIでの復帰は未検証です。</p>
+        <p class="small">通常のブラウザ通話では私的指示の判断と取消後の音声審査に試験用の回数上限を設けません。旧単回試験ではこれらは合計最大4回です。1回の送信データは65,536バイト以内、出力は最大1,024 token。同じLiveセッションへの観測用接続を1本追加します。追加費用も含めた確認と明示許可が必要です。実APIでの復帰は未検証です。</p>
         <p id="api-capability" class="small"></p>
         <div class="buttons"><button id="api-check" disabled>設定を確認（通信なし）</button><button id="api-start" class="primary" disabled>今回1回だけ実API試験を開始</button><button id="api-start-test" disabled hidden>非課金のローカル試験を開始</button><button id="api-cancel" disabled>取消・試験停止</button><button id="api-reset" disabled>終了結果を確認して戻る</button></div>
         <p id="api-check-reason" class="small"></p><a id="api-details-link" href="#api-technical">モデル・音声などの詳細設定を開く</a><p id="api-start-reason" class="small" role="status"></p><p id="api-reset-reason" class="small" role="status"></p>
