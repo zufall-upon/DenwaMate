@@ -4859,6 +4859,27 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     boundary_faults = []
                     lab.wait_for(lambda: driver.text("#journey-state") == "AIが応対中です",
                                  8, "boundary call not yet rendered as active")
+                    button = driver.call("/element", {"using": "css selector", "value": "#beginner-stop"})
+                    state_script = """const b=document.querySelector('#beginner-stop');
+                      return {hidden:b.hidden,disabled:b.disabled,label:b.textContent,
+                              standardEnd:document.body.dataset.standardEnd};"""
+                    before_hover = driver.js(state_script)
+                    self.assertEqual(before_hover, {"hidden": False, "disabled": False,
+                        "label": "会話を終える", "standardEnd": "true"})
+                    driver.call("/actions", {"actions": [{"type": "pointer", "id": "hover-test",
+                        "parameters": {"pointerType": "mouse"}, "actions": [
+                            {"type": "pointerMove", "duration": 0, "origin": button, "x": 0, "y": 0}]}]})
+                    self.assertEqual(driver.js(state_script), before_hover)
+                    hover = driver.js("""const b=document.querySelector('#beginner-stop'), s=getComputedStyle(b);
+                      const rgb=c=>c.match(/[\\d.]+/g).slice(0,3).map(Number);
+                      const lum=c=>rgb(c).map(v=>v/255).map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4)
+                        .reduce((a,v,i)=>a+v*[0.2126,0.7152,0.0722][i],0);
+                      const a=lum(s.color), z=lum(s.backgroundColor);
+                      return {hover:b.matches(':hover'), opacity:Number(s.opacity),
+                              contrast:(Math.max(a,z)+0.05)/(Math.min(a,z)+0.05)};""")
+                    self.assertTrue(hover["hover"])
+                    self.assertEqual(hover["opacity"], 1)
+                    self.assertGreaterEqual(hover["contrast"], 4.5, hover)
                     def disconnect_before_gate(call, reason, source, trigger=None):
                         original_note(call, reason, source, trigger)
                         if not boundary_faults:
