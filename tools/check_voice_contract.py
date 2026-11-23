@@ -757,17 +757,21 @@ class LiveContractTests(unittest.TestCase):
         for text in ("自然な短い間", "相づちは同意や受付完了を意味せず", "それだけで受付更新や終話をしない"):
             self.assertIn(text, normal["instructions"])
         for instructions in (normal["instructions"], normal["delegation"]["responses"]["instructions"]):
-            self.assertIn("氏名と用件を受けたら番号を尋ねず", instructions)
+            self.assertIn("氏名と用件を受けただけでは番号を尋ねず", instructions)
             self.assertIn("受取先や第三者の名前を発信者名にしない", instructions)
             self.assertIn("締めはアプリの固定音声", instructions)
             self.assertNotIn("折り返しが必要なら氏名と用件の後で番号を一度だけ", instructions)
             for text in ("今は取り次げない", "受付全体の辞退", "明確な辞退は追問しない",
-                         "本人が残すことを希望した場合", "取得と利用への同意は別",
-                         "番号なしでも終えられる", "訂正や追加", "話が続いている間は受付を終えず"):
+                         "本人が折り返しを希望し、番号が取得されておらず", "残せる連絡先を一度だけ尋ねる",
+                         "既に伝えられた連絡先は尋ね直さず", "辞退や未提示の後も追問しない", "取得と利用への同意は別",
+                         "番号なしでも終えられる", "訂正や追加", "reviewは受付情報の整理"):
                 self.assertIn(text, instructions)
         pc_backend = normal["delegation"]["responses"]
-        self.assertIn("話が続いている間はreviewせず", pc_backend["instructions"])
-        self.assertIn("話が続いている間はreviewせず", pc_backend["tools"][0]["parameters"]["properties"]["operation"]["description"])
+        self.assertIn("未回答の依頼や話の続きがなく", pc_backend["instructions"])
+        operation = pc_backend["tools"][0]["parameters"]["properties"]["operation"]
+        self.assertIn("reviewだけでは締めない", operation["description"])
+        self.assertIn("finish", operation["enum"])
+        self.assertNotIn("finish", tool["parameters"]["properties"]["operation"]["enum"])
 
     def test_responses_async_validation_failure_after_started_is_not_success(self):
         t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}},

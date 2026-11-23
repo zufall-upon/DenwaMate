@@ -4933,8 +4933,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                          peer.ai.transcript_snapshot()[-1]["text"] == text, 3, "fixture text missing")
                         def response(event):
                             emit({"type": "response.event", "delegation_id": "finish-fictional", "event": event})
-                        def propose(tool, field, operation, value, revision, evidence, question="", refresh=False):
-                            version = None
+                        def propose(tool, field, operation, value, revision, evidence, question="", refresh=False, version=None):
                             if refresh:
                                 peek = propose(tool + "-context", field, "review", "", revision, evidence)
                                 version = peek["context"]["version"]
@@ -4954,8 +4953,44 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         # state boundaries, not the provider's choice of words.
                         before = console.read_reception(console.call["control_port"])
                         say("担当の方に取り次いでください。")
+                        early = propose("early-review", "purpose", "review", "", 1,
+                                        "担当の方に取り次いでください。", refresh=True)
+                        self.assertEqual(early["status"], "applied", early)
+                        self.assertTrue(console.reception_ready(console.call["control_port"]))
+                        self.assertFalse(early["review_required"], early)
+                        time.sleep(1)
+                        self.assertFalse(any(item[0] == console.call_record_id and item[2:] == ("playing", True)
+                                             for item in closing_replies), "unanswered transfer started the closing clip")
+                        self.assertIsNone(console.reception_finish_request)
+                        self.assertFalse(early["reception_complete"], early)
+                        self.assertEqual(console.history_save, "not-attempted")
+                        stale = propose("stale-finish", "purpose", "finish", "", 1, "架空の水野です",
+                                        version=early["context"]["version"])
+                        self.assertEqual(stale["status"], "rejected")
+                        # Fake normal Live output and synthetic microphone input
+                        # overlap on the public PCM route. This is not listening
+                        # evidence or a measurement of physical echo handling.
+                        before_input = console.local_caller.external_counts["input_forwarded"]
+                        before_output = console.local_caller.external_counts["output_forwarded"]
+                        say("はい。", "assistant")
+                        driver.js("testOscContext.resume();testGain.gain.value=0.15;return true")
+                        try:
+                            for _ in range(25):
+                                emit({"type": "session.output_audio.delta",
+                                      "delta": base64.b64encode(b"\x80" * 160).decode()})
+                                time.sleep(.02)
+                            lab.wait_for(lambda: console.local_caller.external_counts["input_forwarded"] > before_input and
+                                         console.local_caller.external_counts["output_forwarded"] > before_output,
+                                         5, "fake Live audio and microphone input were not both forwarded")
+                        finally:
+                            driver.js("testGain.gain.value=0;return true")
+                        self.assertEqual(console.read_reception(console.call["control_port"])["fields"], before["fields"])
+                        self.assertIsNone(console.reception_finish_request)
                         say("今は取り次げません。", "assistant")
                         say("もういいです。")
+                        superseded = propose("superseded-finish", "purpose", "finish", "", 1,
+                                             "担当の方に取り次いでください。", version=early["context"]["version"])
+                        self.assertEqual(superseded["status"], "rejected")
                         say("取次だけをやめますか、それとも受付をやめますか。", "assistant")
                         say("取次はやめます。折り返しをお願いします。")
                         say("はい。", "assistant")
@@ -4979,6 +5014,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                              "名前と訂正後の用件", refresh=True)
                             self.assertEqual((result["status"], result["reception_complete"]), ("applied", False), result)
                         result = propose("review-finish", "purpose", "review", "", 2, answer, refresh=True)
+                        self.assertFalse(result["reception_complete"], result)
+                        result = propose("finish-request", "purpose", "finish", "", 2, answer,
+                                         version=result["context"]["version"])
                         self.assertTrue(result["reception_complete"], result)
                         lab.wait_for(lambda: any(c["type"] == "session.commentary.append" and
                                                  c.get("event_id", "").startswith("reception_end_")
@@ -5359,7 +5397,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         self.assertEqual(console.read_reception(console.call["control_port"])["fields"]["callback"]["state"], "missing")
                         review = propose("purpose", "review", "", 1, utterances[-1],
                                          current_context["version"], f"review-{number}")
-                        self.assertTrue(review["reception_complete"], review)
+                        self.assertFalse(review["reception_complete"], review)
+                        finish_evidence = name_correction[1] if name_correction is not None else utterances[-1]
+                        finish = propose("purpose", "finish", "", 1, finish_evidence,
+                                         review["context"]["version"], f"finish-{number}")
+                        self.assertTrue(finish["reception_complete"], finish)
                         lab.wait_for(lambda: any(c["type"] == "session.commentary.append" and
                                                  c.get("event_id", "").startswith("reception_end_")
                                                  for c in commands), 6, "short ending not requested")

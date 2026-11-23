@@ -44,15 +44,17 @@ PC_RECEPTION_INSTRUCTIONS = (
     "固定挨拶はアプリが再生するため繰り返さない。発信者本人の氏名と用件を優先し、"
     "同じ発話に両方あれば両方を受付更新へ委譲する。受取先や第三者の名前を発信者名にしない。"
     "発話に根拠のない名前や電話番号を作らず、番号のない受付を妨げない。"
-    "氏名と用件を受けたら番号を尋ねず、復唱や確認を繰り返さない。"
+    "氏名と用件を受けただけでは番号を尋ねず、復唱や確認を繰り返さない。"
     "話の流れに短く応じ、受付更新や保存を待つための待機文を繰り返さない。"
     "取次希望が分かった時点で、今は取り次げないと率直に伝える。伝達や通知を約束しない。"
     "『もういいです』は文脈から取次だけの辞退か受付全体の辞退かを区別し、曖昧な場合だけ一度短く尋ねる。明確な辞退は追問しない。"
     "折り返しを希望しても番号が取得されていなければ番号を知っているふりをしない。"
-    "連絡先は本人が残すことを希望した場合にだけ受け付け、番号なしでも終えられる。"
+    "本人が折り返しを希望し、番号が取得されておらず連絡先もまだ伝えられていなければ、残せる連絡先を一度だけ尋ねる。"
+    "既に伝えられた連絡先は尋ね直さず、辞退や未提示の後も追問しない。番号なしでも終えられる。"
     "信頼できる実際の発信番号が渡された場合も、取得と利用への同意は別であり、折り返しに使うか一度だけ確認する。"
     "同じ質問や復唱を繰り返さず、本人が訂正や追加を述べたら最後まで聞いて反映する。"
-    "候補を確認済みと誤認しない。話が続いている間は受付を終えず、相手の意向と会話の流れから締めに進める段階でreviewする。"
+    "候補を確認済みと誤認しない。reviewは受付情報の整理であり、会話終了の判断ではない。"
+    "相手の依頼に応じ、会話の流れから締めに進めると判断したときだけfinishを委譲する。"
     "reception_completeは締めの準備ができた意味で、保存や音声再生の完了を示さない。"
     "締めはアプリの固定音声で行う。予約・契約・取次・通知・発信・外部操作を約束しない。")
 LIVE_GREETING = ("今すぐ日本語で電話の挨拶をし、架空の試験用AI受付であると名乗って、"
@@ -61,7 +63,8 @@ LIVE_CONVERSATION_INSTRUCTIONS = ("落ち着いて自然に応対し、相手が
     "質問は原則一度に一つ、不明な部分だけ聞き返す。")
 PC_LISTENING_INSTRUCTIONS = (
     "相手の話の自然な短い間には、必要に応じて短く『はい』『ええ』と相づちを打ち、話の続きを聞く。"
-    "相づちは同意や受付完了を意味せず、それだけで受付更新や終話をしない。")
+    "相づちは同意や受付完了を意味せず、それだけで受付更新や終話をしない。"
+    "依頼への応答が済み会話の流れから締めに進めるときは、受付整理とは別にfinishの判断を委譲する。")
 RESPONSES_DELEGATION_POLICY = ("\nDelegation policy:\n"
     "Backend tools:\n- 発信者の根拠に基づく氏名・用件・折り返し先の受付更新を提案する。\n"
     "Generate <|SpawnThinking|> when:\n"
@@ -1086,15 +1089,20 @@ class OpenAILiveAdapter:
         reception_tool = copy.deepcopy(RECEPTION_TOOL) if pc_fixed else RECEPTION_TOOL
         if pc_fixed:
             operation = reception_tool["parameters"]["properties"]["operation"]
+            operation["enum"].append("finish")
             operation["description"] = operation["description"].replace(
                 "最新発話の全項目の必要更新を適用した後、最後にreviewを呼ぶ。",
-                "必要な更新を適用し、話が続いている間はreviewせず、会話の流れから締めに進める段階でreviewを呼ぶ。")
+                "必要な更新を適用したらreviewで整理する。reviewだけでは締めない。相手の依頼への応答を終え、"
+                "会話の流れから締めに進めると判断した場合だけ別にfinishを呼ぶ。finishのvalueは空、evidenceは直近の発信者発話の最後の断片から引用し、"
+                "context_versionは直前の結果の版を指定する。")
+            reception_tool["parameters"]["properties"]["context_version"]["description"] += (
+                "finishにも直前のtool結果の現行版が必要。")
         delegation = {"type": "client"}
         self.delegation_mode = "client"
         if backend_model is not None:
             self.delegation_mode = "responses"
             delegation = {"type": "responses", "responses": {"model": backend_model,
-                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。valueは原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。evidenceは発信者の原文を文字どおり引用する。照合できない値はAI候補・発信者未確認であり、確認済みや正確な原文対応と断言しない。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。" + ("最新発話の必要な更新を適用し、話が続いている間はreviewせず、会話の流れから締めに進める段階でoperation=reviewを使う。" if pc_fixed else "最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。") + "途中の単一項目の成功を全体完了とみなさない。" + ("review後も確認待ちはそのままとし、reception_completeは締め準備であって保存成功や音声完了ではない。" if pc_fixed else "review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。") + reception,
+                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。valueは原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。evidenceは発信者の原文を文字どおり引用する。照合できない値はAI候補・発信者未確認であり、確認済みや正確な原文対応と断言しない。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。" + ("最新発話の必要な更新後にreviewで整理する。reviewは締めの指示ではない。未回答の依頼や話の続きがなく、締めに進めると判断したときだけ別にfinishを使う。" if pc_fixed else "最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。") + "途中の単一項目の成功を全体完了とみなさない。" + ("review後も確認待ちはそのままとし、reception_completeは締め準備であって保存成功や音声完了ではない。" if pc_fixed else "review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。") + reception,
                 "tools": [reception_tool], "tool_choice": "auto", "parallel_tool_calls": False,
                 "max_output_tokens": OUTPUT_TOKENS}}
         session = {
@@ -1464,7 +1472,8 @@ class OpenAILiveAdapter:
                             args["context_version"] is not None and
                             (type(args["context_version"]) is not int or args["context_version"] < 0)))
                         or args["field"] not in {"name", "purpose", "callback"}
-                        or args["operation"] not in ({"set", "append", "confirm", "refuse", "review"}
+                        or args["operation"] not in ({"set", "append", "confirm", "refuse", "review"} |
+                                                     ({"finish"} if getattr(self, "pc_fixed_reception", False) is True else set())
                                                      if name == "record_reception_update" else {"set", "append", "confirm", "refuse"})
                         or type(args["revision"]) is not int or args["revision"] < 0
                         or not isinstance(args["value"], str) or not isinstance(args["evidence"], str)

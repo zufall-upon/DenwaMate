@@ -956,13 +956,30 @@ class IncomingConsole(app.Console):
                         return {"status": "rejected", "result": "error:frozen", **context}
                 if args["revision"] != revision:
                     return {"status": "rejected", "result": "error:revision", **context}
-                if semantic and ((args['operation'] in {'confirm', 'review'} or args.get('context_version') is not None) and
+                if semantic and ((args['operation'] in {'confirm', 'review', 'finish'} or args.get('context_version') is not None) and
                                  (args.get('context_version') != context['context']['version'] or
-                                  args['operation'] in {'confirm', 'review'} and
+                                  args['operation'] in {'confirm', 'review', 'finish'} and
                                   ai.ai._reception_context_delivered !=
                                       (self.call_record_id, segment, context['context']['version']))):
                     return {"status": "rejected", "result": "error:context",
                              "reason": "current reception context required", "retry_required": True, **context}
+                if semantic and args['operation'] == 'finish' and self.pc_fixed_reception():
+                    # A review only stamps structured data. A distinct semantic
+                    # finish request must refer to the current caller turn and
+                    # the already reviewed, still-live call. It is a model
+                    # judgment, not proof of speech playback or caller consent.
+                    latest = context['context']['caller_sequence']
+                    last_part = next((part for part in transcript if part['speaker'] == 'caller' and
+                                      not part['received_after_gate'] and part['arrival_sequence'] == latest), None)
+                    valid_evidence = bool(last_part and quote in last_part['text'])
+                    if (args['value'] or not valid_evidence or not self.call or self.call.get('ai') is not ai or
+                            self.reception_identity != identity or not ai.active or ai.ai._audio_gated or
+                            not self.reception_ready(control_port)):
+                        return {"status": "rejected", "reason": "current reviewed caller turn required", **context}
+                    return {"status": "applied", "revision": revision, "fields": snapshot['labels'],
+                            "candidates": [], "history_save": self.history_save,
+                            "reception_complete": True, "review_required": False,
+                            "context": application_context(snapshot)}
                 def material_expired():
                     return args.get('_deadline') is not None and time.monotonic() >= args['_deadline']
                 if semantic and (args.get('_material_timeout') or material_expired()):
@@ -1306,7 +1323,7 @@ class IncomingConsole(app.Console):
                       "result": reply, "revision": snapshot["revisions"][args["field"]],
                       "fields": snapshot["labels"], "candidates": context["candidates"],
                       "history_save": history_save,
-                       "reception_complete": complete and (self.pc_fixed_reception() or history_save == 'saved')}
+                       "reception_complete": complete and not self.pc_fixed_reception() and history_save == 'saved'}
             if semantic:
                 result['context'] = returned_context
                 result['review_required'] = not (semantic_review and reply.startswith('applied:'))
