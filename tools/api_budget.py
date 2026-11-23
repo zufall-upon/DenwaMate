@@ -91,6 +91,10 @@ def _runtime_fingerprint():
     # IncomingConsole compiles this source for each call. A plan bound only to
     # Python could otherwise silently admit different reception/media code.
     digest.update(b'../src/main.rs\0' + (directory.parent / 'src' / 'main.rs').read_bytes() + b'\0')
+    # These files now participate in the PC closing and its playback receipt.
+    # Bind them to the same already-authorized runner snapshot.
+    for relative in ('web/app.js', 'web/audio-worklet.js', 'fixtures/reception-closing.wav'):
+        digest.update(relative.encode('ascii') + b'\0' + (directory.parent / relative).read_bytes() + b'\0')
     return digest.hexdigest()
 
 

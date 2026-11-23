@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 from types import SimpleNamespace
+import unicodedata
 import uuid
 
 import check_poc as lab
@@ -40,6 +41,59 @@ from datetime import datetime, timezone
 
 NO_RESPONSE_IDLE_SECONDS = 18.0  # Provisional consultation value, not a user deadline.
 NO_RESPONSE_SEND_SECONDS = 12.0  # Existing announcement-observation window.
+
+
+def recipient_name_in_evidence(name, spans, caller_snapshot):
+    """Distinguish quoted self-identification from a same-name recipient."""
+    name = name.strip()
+    if not name or not spans:
+        return False
+    pattern = re.compile(re.escape(name) +
+        r"\s*(?:さん|様|さま|氏|殿|に|へ|宛(?:て)?)")
+    self_name = re.compile(
+        r"(?:^|[。！？!?、\s])(?:私は|(?:私の)?(?:名前|氏名|名字|姓)(?:は|を))\s*"
+        r"(?P<name>" + re.escape(name) + r")\s*"
+        r"(?:です|と(?:申します|いいます)|に(?:訂正|変更)します)")
+    groups, group = [], []
+    for part in caller_snapshot:
+        if group and part["arrival_sequence"] != group[-1]["arrival_sequence"] + 1:
+            groups.append(group)
+            group = []
+        group.append(part)
+    if group:
+        groups.append(group)
+    recipient = False
+    for group in groups:
+        offsets, size = {}, 0
+        for part in group:
+            offsets[part["arrival_sequence"]] = size
+            size += len(part["text"])
+        evidence = [(offsets[seq] + start, offsets[seq] + end)
+                    for seq, start, end in spans if seq in offsets]
+        if not evidence:
+            continue
+        text = "".join(part["text"] for part in group)
+        for match in self_name.finditer(text):
+            start, end = match.span("name")
+            # Only the self-identifying name actually touched by the quote can
+            # override a recipient marker, never an unquoted same-name caller.
+            if any(start < right and end > left for left, right in evidence):
+                return False
+        for match in pattern.finditer(text):
+            name_end = match.start() + len(name)
+            if any(match.start() < end and name_end > start for start, end in evidence):
+                recipient = True
+    return recipient
+
+
+def callback_in_caller_quote(value, quote):
+    """Require the numeric candidate to come from the matched caller quote."""
+    if not isinstance(value, str) or not isinstance(quote, str):
+        return False
+    if len(value) not in (10, 11) or not all("0" <= char <= "9" for char in value):
+        return False
+    observed = "".join(char for char in unicodedata.normalize("NFKC", quote) if "0" <= char <= "9")
+    return observed == value
 
 
 def wait_for_peer_startup(peer):
@@ -451,7 +505,13 @@ class IncomingConsole(app.Console):
         self.transcript_archive = archive
         try:
             if self.adapter_factory:
-                return app.LiveMediaPeer(adapter_factory=self.adapter_factory, wait_started=False, model=self.model, voice=self.voice,
+                factory = self.adapter_factory
+                if self.pc_fixed_reception():
+                    def factory():
+                        adapter = self.adapter_factory()
+                        adapter.pc_fixed_reception = True
+                        return adapter
+                return app.LiveMediaPeer(adapter_factory=factory, wait_started=False, model=self.model, voice=self.voice,
                                          backend_model=self.backend_model, sock=sock, live_greeting=self.live_greeting,
                                          transcript_archive=archive,
                                          private_proxy_enabled=self._private_proxy_enabled,
@@ -596,9 +656,27 @@ class IncomingConsole(app.Console):
                     ('origin', 'quote_alignment', 'revision', 'connection_generation', 'ai_segment_id')}
         return result
 
+    def pc_fixed_reception(self):
+        return bool(getattr(self, "local_caller_enabled", False) and
+                    getattr(self, "caller_source", None) == "external-pcm" and
+                    getattr(self, "unlimited_conversation", False))
+
     def reception_ready(self, port):
         try:
-            return lab.send_control(port, f"RREADY {self.reception_identity}") == 'reception:ready'
+            if self.pc_fixed_reception():
+                if not self.reception_snapshot or not isinstance(self.reception_snapshot.get("fields"), dict):
+                    return False
+                provenance = self.candidate_provenance(self.reception_snapshot)
+                for field in ("name", "purpose"):
+                    item = self.reception_snapshot["fields"][field]
+                    confirmed = self.reception_confirmations.get(field, {})
+                    if (provenance.get(field, {}).get("quote_alignment") != "matched" and
+                            not (item["state"] == "confirmed" and confirmed.get("revision") == item["revision"])):
+                        return False
+                command = "RREADYPC"
+            else:
+                command = "RREADY"
+            return lab.send_control(port, f"{command} {self.reception_identity}") == 'reception:ready'
         except (OSError, UnicodeError):
             return False
 
@@ -746,6 +824,7 @@ class IncomingConsole(app.Console):
             # answering; this is not a confirmation or evidence of speech.
             # Rust still requires the original question, output and reply.
             reminded_question = [0]
+            missing_reminded_turn = [None]
             def observe_with_confirmation_reminder(event):
                 ai._observe_transcript(event)
                 if event.kind != 'caller_text' or event.received_after_gate or ai.ai.delegation_mode != 'responses':
@@ -759,6 +838,26 @@ class IncomingConsole(app.Console):
                 previous = next((i for i in range(answer - 1, -1, -1) if timeline[i][0] == 'caller'), -1)
                 question_parts = [item for item in timeline[previous + 1:answer] if item[0] == 'assistant']
                 question = ''.join(item[2] for item in question_parts)
+                if self.pc_fixed_reception():
+                    previous_assistant = next((item[1] for item in reversed(timeline[:answer])
+                                               if item[0] == 'assistant'), 0)
+                    with self.lock:
+                        snapshot = self.reception_snapshot
+                        missing = (not snapshot or any(snapshot["fields"][field]["state"] == "missing"
+                                                       for field in ("name", "purpose")))
+                        if (missing and missing_reminded_turn[0] != previous_assistant and self.call and
+                                self.call.get('ai') is ai and self.browser_owner() == 'ai'):
+                            with ai.ai._transcript_lock:
+                                if not ai.ai._audio_gated and ai.ai.state == 'active':
+                                    try:
+                                        ai.ai.append_instructions(
+                                            '発信者の発話が終わったら、発信者本人の氏名と用件に新情報があるか確認し、'
+                                            '必要な受付更新を委譲してください。第三者名を発信者名にせず、'
+                                            '発話に根拠のない内容や番号を作らないでください。',
+                                            'reception_missing_' + uuid.uuid4().hex)
+                                        missing_reminded_turn[0] = previous_assistant
+                                    except (OSError, ValueError, RuntimeError):
+                                        ai.ai.delegation_diagnostics.append('missing reception reminder send failed')
                 # The backend decides whether this is a confirmation, a new
                 # request, or small talk; punctuation is not a semantic gate.
                 if not question_parts:
@@ -948,8 +1047,11 @@ class IncomingConsole(app.Console):
                                self._reception_caller_omitted_through >= boundary_seq)
                 outside = bool(semantic and matches and
                                any(seq not in returned_caller for seq, _, _ in matches[0]))
+                name_not_quoted = bool(self.pc_fixed_reception() and semantic and
+                    args["field"] == "name" and args["operation"] == "set" and
+                    args["value"] not in quote)
                 unverified = bool(semantic and args["operation"] in {"set", "append"} and
-                                  (not matches or omitted or outside))
+                                  (not matches or omitted or outside or name_not_quoted))
                 if unverified:
                     # An assistant-only quote is known not to be caller proof.
                     # It is not a safe basis even for this candidate fallback.
@@ -991,6 +1093,22 @@ class IncomingConsole(app.Console):
                 if not semantic and args.get("_deadline") is not None and time.monotonic() >= args["_deadline"]:
                     return {"status": "rejected", "result": "error:evidence", "reason": "caller evidence timeout", **context}
                 spans = [] if unverified else matches[0]
+                if (self.pc_fixed_reception() and semantic and args["field"] == "callback" and
+                        args["operation"] == "set" and
+                        (not spans or not callback_in_caller_quote(args["value"], quote))):
+                    return {"status": "rejected", "reason": "callback requires caller digits", **context}
+                if (self.pc_fixed_reception() and semantic and
+                        args["field"] == "name" and args["operation"] == "set"):
+                    # A verbatim quote may name the recipient rather than the
+                    # caller. Examine the retained caller fragment, not just a
+                    # model-selected crop that can omit the recipient marker.
+                    # If the quote is unverified, no caller span can identify a
+                    # different same-name speaker, so do not turn an observed
+                    # recipient into an unverified caller candidate either.
+                    name_spans = spans or [(part["arrival_sequence"], 0, len(part["text"]))
+                                           for part in caller_snapshot if part["text"]]
+                    if recipient_name_in_evidence(args["value"], name_spans, caller_snapshot):
+                        return {"status": "rejected", "reason": "recipient is not caller", **context}
                 confirmation = None
                 closed_refusal = False
                 observed_question = ""
@@ -1150,7 +1268,8 @@ class IncomingConsole(app.Console):
                 # turn has superseded the evidence for the callback.
                 # An unknown readiness response must never imply completion.
                 complete = self.reception_ready(control_port)
-                if reply.startswith('applied:') and (complete or self.reception_saved_live or unverified):
+                if (not self.pc_fixed_reception() and reply.startswith('applied:') and
+                        (complete or self.reception_saved_live or unverified)):
                     # The persisted snapshot is explicitly still in a call;
                     # finalization later replaces it under the same identity.
                     record = {'call_record_id': self.call_record_id,
@@ -1187,7 +1306,7 @@ class IncomingConsole(app.Console):
                       "result": reply, "revision": snapshot["revisions"][args["field"]],
                       "fields": snapshot["labels"], "candidates": context["candidates"],
                       "history_save": history_save,
-                      "reception_complete": complete and history_save == 'saved'}
+                       "reception_complete": complete and (self.pc_fixed_reception() or history_save == 'saved')}
             if semantic:
                 result['context'] = returned_context
                 result['review_required'] = not (semantic_review and reply.startswith('applied:'))
@@ -1297,7 +1416,8 @@ class IncomingConsole(app.Console):
                 state = self.proxy_status(call, peer)
                 if state['state'] in {'not-sent', 'media-sent'}:
                     self.proxy_busy = False
-            if (not call or call["ai"] is not peer or getattr(self, "proxy_busy", False) or not self.reception_snapshot or self.history_save != "saved" or
+            if (not call or call["ai"] is not peer or getattr(self, "proxy_busy", False) or not self.reception_snapshot or
+                    (not self.pc_fixed_reception() and self.history_save != "saved") or
                     not self.reception_ready(call['control_port'])):
                 return
             # A repeated receipt for unchanged caller input and fields must not
@@ -1382,7 +1502,110 @@ class IncomingConsole(app.Console):
             finally:
                 self._release_action_lock()
 
+    def _finish_pc_reception_worker(self):
+        """End only after the bound browser reports the fixed clip rendered."""
+        while True:
+            with self.lock:
+                request = self.reception_finish_request
+                if request is None:
+                    self.reception_finish_thread = None
+                    return
+            call, peer = request["call"], request["call"]["ai"]
+            caller, token = self.local_caller, None
+            outcome, announced, played_at = "unconfirmed", False, None
+            deadline = time.monotonic() + 20
+            initial = peer.completion_observation()
+            try:
+                while time.monotonic() < deadline:
+                    with self.lock:
+                        valid_request = (self.reception_finish_request is request and self.call is call and
+                            self.state in {"greeting", "mock-ai"} and self.reception_snapshot and
+                            self.reception_snapshot["fields"] == request["fields"] and
+                            call["endpoint"]["owner"] == "ai" and not call["endpoint"]["ended"] and
+                            not call["endpoint"]["media_lost"] and caller is self.local_caller)
+                    observation = peer.completion_observation()
+                    if (not valid_request or not observation["active"] or
+                            observation["input_speech_epoch"] != initial["input_speech_epoch"] or
+                            any(item[0] == "caller" and item[1] > request["transcript_count"]
+                                for item in observation["timeline"])):
+                        outcome = "interrupted"
+                        break
+                    if token is None:
+                        if observation["last_input_speech"] and time.monotonic() - observation["last_input_speech"] < 0.4:
+                            time.sleep(0.05)
+                            continue
+                        if not self.reception_ready(call["control_port"]):
+                            outcome = "interrupted"
+                            break
+                        token = caller.request_fixed_closing()
+                    state = caller.fixed_closing_state(token)
+                    if state in {"interrupted", "failed", None}:
+                        outcome = "interrupted" if state == "interrupted" else "unconfirmed"
+                        break
+                    if state in {"playing", "played"} and not announced:
+                        # Existing Live context is notified only after the
+                        # browser has muted old output and started the clip.
+                        peer.ai.send({"type": "session.commentary.append",
+                            "event_id": "reception_end_" + uuid.uuid4().hex,
+                            "delegation_id": None,
+                            "content": "アプリの固定音声で短く締めています。発話を重ねず、追加の用件があれば聞いてください。"})
+                        announced = True
+                        with self.lock:
+                            if self.reception_finish_request is request:
+                                self.reception_closing = "announcing"
+                    if state == "played":
+                        if played_at is None:
+                            played_at = time.monotonic()
+                        # Allow already-captured browser frames to reach the
+                        # ordinary speech guard before retiring the call.
+                        if time.monotonic() - played_at >= 0.5 and self.action_lock.acquire(blocking=False):
+                            try:
+                                self.poll_events()
+                                with self.lock, peer.lock:
+                                    latest = peer.completion_observation()
+                                    delivery = latest["delivery"]
+                                    valid = (self.reception_finish_request is request and self.call is call and
+                                        self.state in {"greeting", "mock-ai"} and self.reception_snapshot and
+                                        self.reception_snapshot["fields"] == request["fields"] and
+                                        call["endpoint"]["owner"] == "ai" and not call["endpoint"]["ended"] and
+                                        not call["endpoint"]["media_lost"] and latest["active"] and
+                                        caller.fixed_closing_state(token) == "played" and
+                                        delivery.get("kind") == "external-pcm" and delivery.get("healthy") and
+                                        delivery.get("discard") == initial["delivery"].get("discard") and
+                                        latest["input_speech_epoch"] == initial["input_speech_epoch"] and
+                                        self.reception_ready(call["control_port"]) and
+                                        not any(item[0] == "caller" and item[1] > request["transcript_count"]
+                                                for item in latest["timeline"]))
+                                    if valid:
+                                        peer.gate()
+                                        self.reception_closing = "announcement-sent"
+                                if valid:
+                                    self.request_finish("reception-complete", "reception-worker")
+                                    outcome = "ended" if self.ending == "reception-complete" else "unconfirmed"
+                                    break
+                            finally:
+                                self._release_action_lock()
+                    time.sleep(0.05)
+            except (OSError, ValueError, RuntimeError):
+                outcome = "unconfirmed"
+            finally:
+                if token is not None:
+                    if outcome != "ended":
+                        caller.cancel_fixed_closing(token)
+                    until = time.monotonic() + 1
+                    while not caller.clear_fixed_closing(token) and time.monotonic() < until:
+                        time.sleep(0.01)
+            with self.lock:
+                if self.reception_finish_request is request:
+                    self.reception_finish_request = None
+                    self.reception_closing = outcome
+                    self.reception_finish_thread = None
+                    return
+
     def _finish_reception_worker(self):
+        if self.pc_fixed_reception():
+            self._finish_pc_reception_worker()
+            return
         while True:
             with self.lock:
                 request = self.reception_finish_request

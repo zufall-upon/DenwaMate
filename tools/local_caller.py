@@ -44,6 +44,7 @@ class LocalCaller:
         self.external_gated_at_ns = None
         self.synthetic_guard = None
         self.external_failed = False
+        self.fixed_closing = None
         self.first_external_fault = None
         self.last_external_input = None
         self.last_external_output = None
@@ -108,7 +109,67 @@ class LocalCaller:
             if not self.external_gated:
                 self.external_gated_at_ns = time.monotonic_ns()
             self.external_gated = True
+            if self.fixed_closing and self.fixed_closing["state"] not in {"played", "interrupted", "failed"}:
+                self.fixed_closing["state"] = "interrupted"
             self._clear_external()
+
+    def request_fixed_closing(self):
+        with self.external_lock:
+            if (self.source != "external-pcm" or not self.external_attached or self.external_gated or
+                    self.external_failed or self.fixed_closing is not None):
+                raise ValueError("fixed closing unavailable")
+            token = uuid.uuid4().hex
+            self.fixed_closing = {"token": token, "state": "requested", "cancel_sent": False}
+            return token
+
+    def fixed_closing_message(self):
+        with self.external_lock:
+            closing = self.fixed_closing
+            if not closing:
+                return None
+            if closing["state"] == "requested":
+                closing["state"] = "sent"
+                return {"type": "fixed-closing", "token": closing["token"]}
+            if closing["state"] == "interrupted" and not closing["cancel_sent"]:
+                closing["cancel_sent"] = True
+                return {"type": "fixed-closing-cancel", "token": closing["token"]}
+            return None
+
+    def fixed_closing_reply(self, token, state):
+        with self.external_lock:
+            closing = self.fixed_closing
+            if not closing or token != closing["token"]:
+                return False
+            previous = closing["state"]
+            if state == "playing" and previous == "sent":
+                closing["state"] = "playing"
+            elif state == "played" and previous == "playing":
+                closing["state"] = "played"
+            elif state in {"interrupted", "failed"} and previous in {"sent", "playing", "played"}:
+                closing["state"] = state
+            else:
+                return False
+            return True
+
+    def cancel_fixed_closing(self, token):
+        with self.external_lock:
+            closing = self.fixed_closing
+            if closing and closing["token"] == token and closing["state"] not in {"interrupted", "failed"}:
+                closing["state"] = "interrupted"
+
+    def fixed_closing_state(self, token):
+        with self.external_lock:
+            closing = self.fixed_closing
+            return closing["state"] if closing and closing["token"] == token else None
+
+    def clear_fixed_closing(self, token):
+        with self.external_lock:
+            if self.fixed_closing and self.fixed_closing["token"] == token:
+                if (self.fixed_closing["state"] == "interrupted" and
+                        self.external_attached and not self.fixed_closing["cancel_sent"]):
+                    return False
+                self.fixed_closing = None
+            return True
 
     def _enqueue_external(self, frames, stamp, pcm, direction):
         if frames.full():

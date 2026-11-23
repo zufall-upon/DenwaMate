@@ -44,6 +44,7 @@ reviewed-private-*.json
 
 # These are the checked-in, generated speech fixtures, not call recordings.
 !fixtures/greeting.wav
+!/fixtures/reception-closing.wav
 !fixtures/speech/caller.wav
 !fixtures/speech/operator.wav
 !fixtures/speech/prompt.wav

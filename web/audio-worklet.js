@@ -16,6 +16,7 @@ class DenwaAudio extends AudioWorkletProcessor {
     this.input = [];
     this.position = 0;
     this.enabled = true;
+    this.captureBarrier = null;
     this.port.onmessage = ({data}) => {
       if (data.type === "reset") {
         this.queue = []; this.frame = null; this.index = 0; this.playPhase = 0;
@@ -25,6 +26,12 @@ class DenwaAudio extends AudioWorkletProcessor {
       } else if (data.type === "audio" && data.epoch === this.epoch) {
         if (this.queue.length >= 8) { this.queue = []; this.frame = null; }
         this.queue.push(data.pcm);
+      } else if (data.type === "clear-playback") {
+        // Keep the capture buffer and clock: caller speech is independent of
+        // retiring old output during a fixed closing.
+        this.queue = []; this.frame = null; this.index = 0; this.framePeak = 0;
+      } else if (data.type === "capture-barrier" && this.mode === "microphone") {
+        this.captureBarrier = data.token;
       } else if (data.type === "gain") {
         this.gain = data.value;
       } else if (data.type === "stop") {
@@ -46,6 +53,10 @@ class DenwaAudio extends AudioWorkletProcessor {
         if (this.input.length === 160) {
           const pcm = Int16Array.from(this.input); this.input = [];
           this.port.postMessage({type: "input", pcm, epoch: this.epoch, capturedAt: currentTime + i / sampleRate}, [pcm.buffer]);
+          if (this.captureBarrier !== null) {
+            this.port.postMessage({type: "capture-barrier", token: this.captureBarrier});
+            this.captureBarrier = null;
+          }
         }
         }
       }

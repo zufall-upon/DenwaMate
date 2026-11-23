@@ -89,6 +89,7 @@ struct Session {
     field_evidence_sequences: [u64; 3],
     field_evidence_offsets: [usize; 3],
     field_unverified: [bool; 3],
+    field_pc_exact_evidence: [bool; 3],
     field_evidence_superseded: [bool; 3],
     semantic_reception: bool,
     semantic_latest_sequence: u64,
@@ -150,7 +151,7 @@ impl Session {
             fields: [Field::Missing, Field::Missing, Field::Missing],
             reception_identity: None, reception_frozen: false, field_revisions: [0; 3],
             field_evidence_sequences: [0; 3], field_evidence_offsets: [0; 3],
-            field_unverified: [false; 3],
+            field_unverified: [false; 3], field_pc_exact_evidence: [false; 3],
             field_evidence_superseded: [false; 3],
             semantic_reception: false, semantic_latest_sequence: 0, semantic_reviewed_sequence: 0,
             semantic_context_version: 0,
@@ -441,6 +442,21 @@ impl Session {
                 } else { !self.field_evidence_superseded.iter().any(|superseded| *superseded) });
             return if ready { "reception:ready" } else { "reception:not-ready" }.into();
         }
+        if p[0] == "RREADYPC" && p.len() == 4 {
+            // Readiness is not confirmation: retain both candidates as-is.
+            // The external PC caller has no source for a telephone number.
+            let name_ready = matches!(self.fields[0], Field::Confirmed(_)) ||
+                matches!(self.fields[0], Field::Pending(_)) &&
+                    (!self.field_unverified[0] || self.field_pc_exact_evidence[0]);
+            let purpose_ready = matches!(self.fields[1], Field::Confirmed(_)) ||
+                matches!(self.fields[1], Field::Pending(_)) &&
+                    (!self.field_unverified[1] || self.field_pc_exact_evidence[1]);
+            let ready = !self.reception_frozen && !self.human && !self.stopping && self.media_available &&
+                self.identity_authorized && self.semantic_reception && name_ready && purpose_ready &&
+                self.semantic_reviewed_sequence > 0 &&
+                self.semantic_latest_sequence == self.semantic_reviewed_sequence;
+            return if ready { "reception:ready" } else { "reception:not-ready" }.into();
+        }
         if p[0] == "ROUTPUT" && p.len() == 6 {
             return match (p[4].parse::<u64>(), p[5].parse::<u64>()) {
                 (Ok(first), Ok(last)) => format!("output:{}", self.output_range(first, last)),
@@ -717,6 +733,7 @@ impl Session {
                 self.fields[index] = Field::Pending(candidate);
             }
             self.field_unverified[index] = true;
+            self.field_pc_exact_evidence[index] = false;
             self.semantic_reception = true;
             self.semantic_reviewed_sequence = 0;
             self.semantic_context_version += 1;
@@ -803,6 +820,13 @@ impl Session {
                     if !matches!(&self.fields[index], Field::Pending(v) if *v == candidate) {
                         self.field_revisions[index] += 1;
                         self.fields[index] = Field::Pending(candidate);
+                    }
+                    if p[7] == "set" {
+                        // This separate PC readiness observation must never
+                        // weaken the legacy unverified-confirmation guard.
+                        self.field_pc_exact_evidence[index] = quote.contains(&value);
+                    } else if !quote.contains(&value) {
+                        self.field_pc_exact_evidence[index] = false;
                     }
                 }
                 "confirm" => {
@@ -2213,6 +2237,43 @@ mod tests {
         let receipt = s.command(&format!("RRECEIPT {id} {} {}", hex_encode("delegation"), hex_encode("confirmed")));
         assert_eq!(receipt, format!("receipt:{} name confirm 2 4 0 9 {} {}", hex_encode("applied:2:confirmed:春野"),
                                    hex_encode("春野で合っています"), hex_encode("春野")));
+    }
+
+    #[test]
+    fn pc_readiness_keeps_pending_and_rejects_unverified_or_stale_review() {
+        let mut s = Session::new();
+        s.strict_identity = true;
+        let id = "19d48151-af44-4cc7-8dc2-da92dbcc4c91 7 19d48151-af44-4cc7-8dc2-da92dbcc4c92";
+        assert_eq!(s.command(&format!("RINIT {id}")), "reception:ready");
+        let ready = format!("RREADYPC {id}");
+        s.semantic_reception = true;
+        s.fields = [Field::Pending("架空の小波".into()), Field::Pending("資料の相談".into()), Field::Missing];
+        s.semantic_latest_sequence = 1;
+        assert_eq!(s.command(&ready), "reception:not-ready");
+        s.semantic_reviewed_sequence = 1;
+        assert_eq!(s.command(&ready), "reception:ready");
+        assert!(matches!(s.fields[0], Field::Pending(_)));
+        assert!(matches!(s.fields[1], Field::Pending(_)));
+        assert!(matches!(s.fields[2], Field::Missing));
+        for index in [0, 1] {
+            s.field_unverified[index] = true;
+            assert_eq!(s.command(&ready), "reception:not-ready");
+            s.field_pc_exact_evidence[index] = true;
+            assert_eq!(s.command(&ready), "reception:ready");
+            s.field_pc_exact_evidence[index] = false;
+            s.field_unverified[index] = false;
+        }
+        s.field_unverified[0] = true;
+        s.fields[0] = Field::Confirmed("架空の小波".into());
+        assert_eq!(s.command(&ready), "reception:ready");
+        s.fields[0] = Field::Pending("架空の小波".into());
+        s.field_unverified[0] = false;
+        assert_eq!(s.command(&format!("RFRAG {id} 2 {}", hex_encode("追加のお願いです"))), "fragment:retained");
+        assert_eq!(s.command(&ready), "reception:not-ready");
+        s.semantic_reviewed_sequence = 2;
+        assert_eq!(s.command(&ready), "reception:ready");
+        assert_eq!(s.command(&format!("RFREEZE {id}")), "reception:frozen");
+        assert_eq!(s.command(&ready), "reception:not-ready");
     }
 
     #[test]

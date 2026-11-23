@@ -2788,6 +2788,15 @@ if __name__ == "__main__":
                     self.assertNotEqual(api_budget._runtime_fingerprint(), api_budget._LOADED_FINGERPRINT)
                     self.assertEqual(restarted.snapshot()['reason'], 'plan_unconfirmed')
                     self.assertFalse(restarted.snapshot()['allowed'])
+            for name in ('web/app.js', 'web/audio-worklet.js', 'fixtures/reception-closing.wav'):
+                target = Path(api_budget.__file__).parent.parent / name
+                def changed_pc_output(path):
+                    data = original_read(path)
+                    return data + b'\nchanged fixture\n' if path == target else data
+                with self.subTest(changed_pc_output=name), patch.object(Path, 'read_bytes', changed_pc_output):
+                    self.assertNotEqual(api_budget._runtime_fingerprint(), api_budget._LOADED_FINGERPRINT)
+                    self.assertEqual(restarted.snapshot()['reason'], 'plan_unconfirmed')
+                    self.assertFalse(restarted.snapshot()['allowed'])
             with patch('api_budget._now', return_value=api_budget._now() + timedelta(hours=25)):
                 self.assertFalse(restarted.snapshot()['allowed'])
                 self.assertEqual(restarted.snapshot()['plan_registration']['status'], 'expired_or_changed')

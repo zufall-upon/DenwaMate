@@ -302,6 +302,71 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.addCleanup(replacement.stop)
 
 
+    def test_recipient_marker_tracks_quoted_name_not_same_name_caller(self):
+        name = "架空の若月"
+        text = name + "さんへ。私は" + name + "です。"
+        first, second = text.index(name), text.rindex(name)
+        caller = [{"arrival_sequence": 1, "text": text}]
+        self.assertTrue(trial.recipient_name_in_evidence(name, [(1, first, first + len(name))], caller))
+        self.assertFalse(trial.recipient_name_in_evidence(name, [(1, second, second + len(name))], caller))
+        split = [{"arrival_sequence": 1, "text": name}, {"arrival_sequence": 2, "text": "さんへお願いします。"}]
+        self.assertTrue(trial.recipient_name_in_evidence(name, [(1, 0, len(name))], split))
+        honorific = [{"arrival_sequence": 1, "text": name + "さんお願いします。"}]
+        self.assertTrue(trial.recipient_name_in_evidence(name, [(1, 0, len(name))], honorific))
+        unverified_spans = [(part["arrival_sequence"], 0, len(part["text"])) for part in split]
+        self.assertTrue(trial.recipient_name_in_evidence(name, unverified_spans, split))
+        separated = [{"arrival_sequence": 1, "text": name}, {"arrival_sequence": 3, "text": "さんへお願いします。"}]
+        self.assertFalse(trial.recipient_name_in_evidence(name, [(1, 0, len(name))], separated))
+        # A full quote can contain both a same-name recipient and the caller.
+        self.assertFalse(trial.recipient_name_in_evidence(name, [(1, 0, len(text))], caller))
+        for prefix in ("名前は", "氏名を"):
+            correction = prefix + name + "に訂正します。"
+            with self.subTest(self_correction=prefix):
+                self.assertFalse(trial.recipient_name_in_evidence(
+                    name, [(1, 0, len(correction))],
+                    [{"arrival_sequence": 1, "text": correction}]))
+        correction_parts = [{"arrival_sequence": 1, "text": "名前は" + name},
+                            {"arrival_sequence": 2, "text": "に訂正します。"}]
+        self.assertFalse(trial.recipient_name_in_evidence(name, [(1, 3, 3 + len(name))], correction_parts))
+        recipient = "担当の" + name + "に訂正をお願いします。"
+        self.assertTrue(trial.recipient_name_in_evidence(
+            name, [(1, 0, len(recipient))], [{"arrival_sequence": 1, "text": recipient}]))
+        recipient_correction = "担当の名前は" + name + "に訂正します。"
+        self.assertTrue(trial.recipient_name_in_evidence(
+            name, [(1, 0, len(recipient_correction))], [{"arrival_sequence": 1, "text": recipient_correction}]))
+
+    def test_pc_callback_requires_digits_from_caller_quote(self):
+        self.assertTrue(trial.callback_in_caller_quote("0000000000", "折り返しは０００-０００-００００です。"))
+        self.assertFalse(trial.callback_in_caller_quote("0000000000", "折り返しをお願いします。"))
+        self.assertFalse(trial.callback_in_caller_quote("0000000000", "０００-０００-０００１です。"))
+        self.assertFalse(trial.callback_in_caller_quote("not-a-number", "not-a-number"))
+
+
+    def test_fixed_closing_rejects_stale_duplicate_and_cancelled_replies(self):
+        from local_caller import LocalCaller
+        caller = LocalCaller.__new__(LocalCaller)
+        caller.external_lock = threading.RLock()
+        caller.source, caller.external_attached = "external-pcm", True
+        caller.external_gated, caller.external_failed, caller.fixed_closing = False, False, None
+        token = caller.request_fixed_closing()
+        self.assertFalse(caller.fixed_closing_reply(token, "played"))
+        self.assertEqual(caller.fixed_closing_message(), {"type": "fixed-closing", "token": token})
+        self.assertTrue(caller.fixed_closing_reply(token, "playing"))
+        self.assertFalse(caller.fixed_closing_reply(token, "playing"))
+        self.assertFalse(caller.fixed_closing_reply("old-token", "played"))
+        self.assertTrue(caller.fixed_closing_reply(token, "played"))
+        self.assertFalse(caller.fixed_closing_reply(token, "played"))
+        caller.cancel_fixed_closing(token)
+        self.assertEqual(caller.fixed_closing_state(token), "interrupted")
+        self.assertFalse(caller.fixed_closing_reply(token, "played"))
+        self.assertFalse(caller.clear_fixed_closing(token))
+        self.assertEqual(caller.fixed_closing_message(), {"type": "fixed-closing-cancel", "token": token})
+        self.assertTrue(caller.clear_fixed_closing(token))
+        next_token = caller.request_fixed_closing()
+        self.assertNotEqual(next_token, token)
+        self.assertFalse(caller.fixed_closing_reply(token, "played"))
+
+
     def test_bound_stop_target_when_children_exit(self):
         # Exercise the actual incoming status/action implementations with fake
         # processes and peers; no PBX, call, API, or application history runs.
@@ -4607,8 +4672,10 @@ class IncomingAcceptanceTests(unittest.TestCase):
 
     def test_normal_browser_public_finish_rearm(self):
         """The normal Firefox entry reaches the real runner, with loopback peers only."""
+        import hashlib
         from check_browser import Driver
         from check_foolproof_ui import fixture_history, open_pc_call_confirmation, save_capture_exclusive
+        from local_caller import LocalCaller
         from private_store import PrivateKeyStore
         from urllib.request import urlopen
         from websockets.sync.client import connect
@@ -4617,9 +4684,26 @@ class IncomingAcceptanceTests(unittest.TestCase):
 
         runs = lab.PRIVATE / "runs"
         wires, captures, consoles = [], [], []
-        owner_starts, prepared_settings = [], []
+        owner_starts, prepared_settings, closing_replies = [], [], []
+        incoming_failures = []
         old_start = api_setup.TrialSetup.start
         old_prepare = api_setup.TrialSetup.prepare
+        old_incoming_start = trial.IncomingConsole.start_call
+        old_closing_reply = LocalCaller.fixed_closing_reply
+
+        def record_closing_reply(caller, token, state):
+            accepted = old_closing_reply(caller, token, state)
+            closing_replies.append((caller.console.call_record_id, token, state, accepted))
+            return accepted
+
+        def record_incoming_start(console, *args, **kwargs):
+            try:
+                return old_incoming_start(console, *args, **kwargs)
+            except Exception as error:
+                import traceback
+                frame = traceback.extract_tb(error.__traceback__)[-1]
+                incoming_failures.append((type(error).__name__, Path(frame.filename).name, frame.lineno))
+                raise
 
         def record_prepare(setup, owner, settings):
             prepared_settings.append(dict(settings))
@@ -4690,6 +4774,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         patch.object(api_budget, "external_price_status", return_value="valid"), \
                         patch.object(api_setup.TrialSetup, "start", record_start), \
                         patch.object(api_setup.TrialSetup, "prepare", record_prepare), \
+                        patch.object(trial.IncomingConsole, "start_call", record_incoming_start), \
+                        patch.object(LocalCaller, "fixed_closing_reply", record_closing_reply), \
                         app.run_server(mock, port, setup_observer=observe, setup_key_store=store,
                                        setup_history_store=history) as server:
                     server.setup.budget_ledger = api_budget.BudgetLedger(root / "budget")
@@ -4723,6 +4809,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.call("/url", {"url": f"http://127.0.0.1:{port}/"})
                     lab.wait_for(lambda: driver.js("return document.querySelector('#connection').textContent.includes('接続済み')"),
                                  8, "normal UI unavailable")
+                    with urlopen(f"http://127.0.0.1:{port}/fixtures/reception-closing.wav", timeout=3) as reply:
+                        self.assertEqual(hashlib.sha256(reply.read()).hexdigest(),
+                                         "8e8d55bfc74ab88d1872ecc946c0d060febb78fbfbcc81201ff99e3e4eafa6b4")
                     # Reuse the public browser fixture's oscillator-backed
                     # MediaStream; never call the physical getUserMedia.
                     self.assertEqual(driver.js("""
@@ -4786,7 +4875,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (number - 1, number - 1))
                         driver.click("#beginner-mic")
                         lab.wait_for(lambda: console.local_caller.external_ready.is_set(), 10, "synthetic caller not ready")
-                        lab.wait_for(lambda: len(wires) == number and console.call is not None, 20, "normal call not admitted")
+                        try:
+                            lab.wait_for(lambda: len(wires) == number and console.call is not None, 20, "normal call not admitted")
+                        except AssertionError:
+                            raise AssertionError(f"normal call not admitted: phase={server.setup.phase}, "
+                                                 f"state={console.state}, failures={incoming_failures}") from None
                         lab.wait_for(lambda: console.call["ai"].input_sent > 3, 8, "synthetic caller PCM missing")
                         self.assertEqual(driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)"), number)
                         self.assertEqual(owner_starts[-1][2:], ("browser-user-operation", "gpt-live-1",
@@ -4880,9 +4973,24 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         self.assertEqual(sum(c["type"] == "session.commentary.append" and
                                              c.get("event_id", "").startswith("reception_end_") for c in commands), 1)
                         if additional:
+                            before_input = peer.completion_observation()["input_speech_epoch"]
+                            before_forwarded = console.local_caller.external_counts["input_forwarded"]
+                            driver.js("testOscContext.resume();testGain.gain.value=0.15;return true")
+                            try:
+                                lab.wait_for(lambda: driver.js("return testOscContext.state") == "running",
+                                             5, "fictional microphone source was not running")
+                                lab.wait_for(lambda: peer.completion_observation()["input_speech_epoch"] > before_input,
+                                             5, "fictional microphone input was not forwarded during closing")
+                            finally:
+                                driver.js("testGain.gain.value=0;return true")
+                            self.assertGreater(console.local_caller.external_counts["input_forwarded"], before_forwarded)
                             say("追加でお願いがあります")
                             lab.wait_for(lambda: console.reception_closing == "interrupted", 3,
                                          "additional caller request did not interrupt closing")
+                            self.assertTrue(any(item[0] == console.call_record_id and item[2:] == ("interrupted", True)
+                                                for item in closing_replies))
+                            self.assertFalse(any(item[0] == console.call_record_id and item[2:] == ("played", True)
+                                                 for item in closing_replies))
                             self.assertIs(console.call["ai"], peer)
                             self.assertIsNone(console.reception_finish_request)
                             return
@@ -4932,6 +5040,44 @@ class IncomingAcceptanceTests(unittest.TestCase):
                         driver.click("#nav-reception")
 
                     second = start_call(2)
+                    # Observe the real decoded closing graph, without replacing
+                    # the source or feeding microphone or network input.
+                    driver.js("""
+                        window.fixtureClosingGraph = null;
+                        window.fixtureWorkletMessages = [];
+                        window.fixtureClosingPort = null;
+                        const post = MessagePort.prototype.postMessage;
+                        MessagePort.prototype.postMessage = function(...args) {
+                          if (args[0]?.type === 'clear-playback') window.fixtureClosingPort = this;
+                          if (args[0]?.type === 'gain') fixtureWorkletMessages.push({port: this, value: args[0].value});
+                          return post.apply(this, args);
+                        };
+                        window.fixtureCallerGains = () => fixtureWorkletMessages
+                          .filter(item => item.port === fixtureClosingPort).map(item => item.value);
+                        const connect = AudioNode.prototype.connect;
+                        AudioNode.prototype.connect = function(destination, ...rest) {
+                          const result = connect.call(this, destination, ...rest);
+                          if (this instanceof AudioBufferSourceNode && this.buffer &&
+                              Math.abs(this.buffer.duration - 7.329) < .02 &&
+                              destination instanceof GainNode) {
+                            const analyser = this.context.createAnalyser();
+                            analyser.fftSize = 256;
+                            const sink = this.context.createGain();
+                            sink.gain.value = 0;
+                            connect.call(destination, analyser);
+                            connect.call(analyser, sink);
+                            connect.call(sink, this.context.destination);
+                            window.fixtureClosingGraph = {source: this, gain: destination, analyser};
+                          }
+                          return result;
+                        };
+                        window.fixtureClosingPeak = () => {
+                          const values = new Float32Array(fixtureClosingGraph.analyser.fftSize);
+                          fixtureClosingGraph.analyser.getFloatTimeDomainData(values);
+                          return Math.max(...values.map(Math.abs));
+                        };
+                        return true;
+                    """)
                     second_binding = dict(second.status()["binding"])
                     self.assertNotEqual(first_binding["call_record_id"], second_binding["call_record_id"])
                     self.assertNotEqual(first_binding["connection_generation"], second_binding["connection_generation"])
@@ -4974,6 +5120,29 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertNotIn("古い架空イベント",
                                      [part["text"] for part in second.status()["transcript"]["fragments"]])
                     complete_second_with_correction_and_refusal(second)
+                    lab.wait_for(lambda: driver.js("return !!window.fixtureClosingGraph"), 8,
+                                 "fixed closing graph was not created")
+                    lab.wait_for(lambda: any(item[0] == second.call_record_id and item[2:] == ("playing", True)
+                                             for item in closing_replies), 5, "closing did not start")
+                    self.assertEqual(driver.js("const gains=fixtureCallerGains();return gains[gains.length-1]"), 0)
+                    driver.js("""const volume=document.querySelector('#volume');
+                        volume.value='0.3'; volume.dispatchEvent(new Event('input')); return true;""")
+                    self.assertAlmostEqual(driver.js("return fixtureClosingGraph.gain.gain.value"), 0.3, places=5)
+                    lab.wait_for(lambda: driver.js("return fixtureClosingPeak()") > 0.00001, 3,
+                                 "closing output did not render nonzero samples")
+                    driver.js("""const volume=document.querySelector('#volume');
+                        volume.value='0'; volume.dispatchEvent(new Event('input')); return true;""")
+                    self.assertEqual(driver.js("return fixtureClosingGraph.gain.gain.value"), 0)
+                    time.sleep(.12)
+                    self.assertEqual(driver.js("return fixtureClosingPeak()"), 0)
+                    self.assertEqual(driver.js("const gains=fixtureCallerGains();return gains[gains.length-1]"), 0)
+                    self.assertFalse(any(item[0] == second.call_record_id and item[2:] == ("played", True)
+                                         for item in closing_replies), "muting must not end playback")
+                    driver.js("""const volume=document.querySelector('#volume');
+                        volume.value='0.45'; volume.dispatchEvent(new Event('input')); return true;""")
+                    self.assertAlmostEqual(driver.js("return fixtureClosingGraph.gain.gain.value"), 0.45, places=5)
+                    lab.wait_for(lambda: driver.js("return fixtureClosingPeak()") > 0.00001, 3,
+                                 "closing output did not resume while playing")
                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 30, "second call did not rearm")
                     self.assertEqual(second.summary["end_reason"], "reception-complete")
                     self.assertEqual(second.history_save, "saved")
@@ -5096,9 +5265,153 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.click("#beginner-reset")
                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 8, "failed result reset unavailable")
 
+                    def finish_without_callback(number, utterances, name, purpose, name_index, recipient_index,
+                                                name_correction=None):
+                        console = start_call(number)
+                        binding = dict(console.status()["binding"])
+                        engine, commands, peer = wires[number - 1].engine, captures[number - 1], console.call["ai"]
+                        engine.stop.set()
+                        if engine.thread:
+                            engine.thread.join(timeout=1)
+                        def emit(event):
+                            engine.emit(event)
+                        def response(event):
+                            emit({"type": "response.event", "delegation_id": f"simple-{number}", "event": event})
+                        emit({"type": "session.delegation.created",
+                              "delegation": {"id": f"simple-{number}", "target": "responses"}})
+                        response({"type": "response.created", "response": {"id": f"simple-response-{number}"}})
+                        def propose(field, operation, value, revision, evidence, version, call_id):
+                            args = dict(field=field, operation=operation, value=value, revision=revision,
+                                        evidence=evidence, question="", context_version=version)
+                            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                                      "call_id": call_id, "name": "record_reception_update",
+                                      "arguments": json.dumps(args, ensure_ascii=False)}})
+                            def output():
+                                return next((json.loads(item["item"]["output"]) for item in commands
+                                             if item.get("item", {}).get("call_id") == call_id), None)
+                            lab.wait_for(lambda: output() is not None, 6, "fixture receipt missing")
+                            return output()
+                        for index, text in enumerate(utterances):
+                            emit({"type": "session.input_transcript.delta", "delta": text, "start_ms": 1, "end_ms": 2})
+                            lab.wait_for(lambda: peer.ai.transcript_snapshot() and
+                                         peer.ai.transcript_snapshot()[-1]["text"] == text, 3, "caller text missing")
+                            if index == 0:
+                                # Transcript delivery alone does not update
+                                # structured reception. The fake backend below
+                                # proposes values only after the missing-field
+                                # reminder; no provider behavior is inferred.
+                                fields = console.read_reception(console.call["control_port"])["fields"]
+                                self.assertEqual((fields["name"]["state"], fields["purpose"]["state"]),
+                                                 ("missing", "missing"))
+                                lab.wait_for(lambda: any(c.get("type") == "session.instructions.append" and
+                                                         c.get("event_id", "").startswith("reception_missing_")
+                                                         for c in commands), 5, "missing-field reminder not sent")
+                            if index == recipient_index:
+                                # The quoted words are real caller material but
+                                # identify only the intended recipient, not the caller.
+                                wrong = propose("name", "set", "架空の三島", 0, "架空の三島",
+                                                None, f"recipient-{number}")
+                                self.assertNotEqual(wrong["status"], "applied", wrong)
+                                self.assertEqual(console.read_reception(console.call["control_port"])["fields"]["name"]["state"], "missing")
+                                invented = propose("callback", "set", "0000000000", 0, "架空の三島",
+                                                   None, f"invented-number-{number}")
+                                self.assertNotEqual(invented["status"], "applied", invented)
+                                self.assertEqual(console.read_reception(console.call["control_port"])["fields"]["callback"]["state"], "missing")
+                        name_result = propose("name", "set", name, 0, utterances[name_index], None, f"name-{number}")
+                        self.assertEqual(name_result["status"], "applied")
+                        purpose_result = propose("purpose", "set", purpose, 0, utterances[-1], None, f"purpose-{number}")
+                        self.assertEqual(purpose_result["status"], "applied")
+                        lab.wait_for(lambda: name in driver.text("#field-name") and purpose in driver.text("#field-purpose"),
+                                     8, "fictional reception values not rendered")
+                        current_context = purpose_result["context"]
+                        if name_correction is not None:
+                            name, correction = name_correction
+                            emit({"type": "session.input_transcript.delta", "delta": correction, "start_ms": 1, "end_ms": 2})
+                            lab.wait_for(lambda: peer.ai.transcript_snapshot() and
+                                         peer.ai.transcript_snapshot()[-1]["text"] == correction, 3, "caller correction missing")
+                            changed = propose("name", "set", name, 1, correction, None, f"name-correction-{number}")
+                            self.assertEqual(changed["status"], "applied", changed)
+                            self.assertEqual(changed["context"]["fields"]["name"],
+                                             {"state": "pending", "value": name, "revision": 2})
+                            current_context = changed["context"]
+                            lab.wait_for(lambda: name in driver.text("#field-name"), 8, "caller correction not rendered")
+                        self.assertEqual(console.read_reception(console.call["control_port"])["fields"]["callback"]["state"], "missing")
+                        review = propose("purpose", "review", "", 1, utterances[-1],
+                                         current_context["version"], f"review-{number}")
+                        self.assertTrue(review["reception_complete"], review)
+                        lab.wait_for(lambda: any(c["type"] == "session.commentary.append" and
+                                                 c.get("event_id", "").startswith("reception_end_")
+                                                 for c in commands), 6, "short ending not requested")
+                        return console, binding, engine, response
+
+                    driver.js("""
+                        window.fixturePreviousClosing = null;
+                        window.fixtureDuplicatePlayed = 0;
+                        window.fixtureStalePlayed = 0;
+                        const send = WebSocket.prototype.send;
+                        WebSocket.prototype.send = function(data) {
+                          let event;
+                          try { event = typeof data === 'string' ? JSON.parse(data) : null; } catch (_) {}
+                          if (event?.type === 'fixed-closing-result' && event.state === 'playing' && window.fixturePreviousClosing) {
+                            send.call(this, JSON.stringify({type:'fixed-closing-result', token:window.fixturePreviousClosing, state:'played'}));
+                            window.fixtureStalePlayed++;
+                          }
+                          send.call(this, data);
+                          if (event?.type === 'fixed-closing-result' && event.state === 'played') {
+                            window.fixturePreviousClosing = event.token;
+                            send.call(this, data);
+                            window.fixtureDuplicatePlayed++;
+                          }
+                        };
+                        return true;
+                    """)
+                    with patch.object(history, "save", wraps=history.save) as saves:
+                        for number, utterances, initial_name, name, purpose, name_index, recipient_index, correction in (
+                            (6, ["架空の三島", "さんへお願いします。", "架空の小波です。", "会議の相談です。"],
+                             "架空の小波", "架空の朝霧", "会議の相談", 2, 1,
+                             ("架空の朝霧", "名前は架空の朝霧に訂正します。")),
+                            (7, ["架空の三島さんへ資料の相談です。私は架空の朝霧です。"],
+                             "架空の朝霧", "架空の朝霧", "資料の相談", 0, 0, None),
+                            (8, ["架空の三島さんへ資料の相談です。私は架空の三島です。"],
+                             "架空の三島", "架空の三島", "資料の相談", 0, 0, None),
+                        ):
+                            before = saves.call_count
+                            simple, binding, engine, response = finish_without_callback(
+                                number, utterances, initial_name, purpose, name_index, recipient_index, correction)
+                            self.assertEqual(saves.call_count, before, "history saved before closing audio")
+                            self.assertIsNone(simple.finish_request)
+                            engine.emit({"type": "session.output_transcript.delta",
+                                         "delta": "ご用件を承りました。お電話ありがとうございました。それでは失礼いたします。",
+                                         "start_ms": 1, "end_ms": 2})
+                            engine.emit({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\x80" * 320).decode()})
+                            # This is a backend response completion, not proof
+                            # that Live speech generation has completed.
+                            response({"type": "response.completed", "response": {"id": f"simple-response-{number}", "output": []}})
+                            # A later Live chunk is deliberately delayed longer
+                            # than the old quiet-time heuristic. The receiver
+                            # must not finish while this response is unfinished.
+                            time.sleep(1.5)
+                            self.assertIsNone(simple.finish_request)
+                            self.assertEqual(saves.call_count, before, "history saved during closing speech")
+                            engine.emit({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\x80" * 320).decode()})
+                            lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 30, "simple call did not rearm")
+                            self.assertEqual(simple.summary["end_reason"], "reception-complete")
+                            self.assertEqual(saves.call_count, before + 1, "history was not saved exactly once")
+                            played = [item for item in closing_replies if item[0] == binding["call_record_id"] and item[2] == "played"]
+                            self.assertEqual([item[3] for item in played if item[1] == played[-1][1]], [True, False])
+                            with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
+                                records = json.load(reply)["records"]
+                            saved_simple = next(item for item in records if item["call_record_id"] == binding["call_record_id"])
+                            self.assertEqual((saved_simple["fields"]["name"]["value"],
+                                              saved_simple["fields"]["purpose"]["value"],
+                                              saved_simple["fields"]["callback"]["state"]), (name, purpose, "missing"))
+                            lab.wait_for(lambda: purpose in driver.text("#recent-reception-text"), 8, "saved value not displayed")
+                    self.assertEqual(driver.js("return window.fixtureDuplicatePlayed"), 3)
+                    self.assertEqual(driver.js("return window.fixtureStalePlayed"), 2)
+
                     # A cleanup exception occurs after stopping our fixture PBX,
                     # so the test leaks no process but cannot claim recovery.
-                    fourth = start_call(6)
+                    fourth = start_call(9)
                     original_terminate = trial.IncomingConsole.terminate
                     def uncertain_terminate(process):
                         original_terminate(process)
@@ -5111,7 +5424,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertEqual(uncertain["result"]["reason"], "error")
                     self.assertNotEqual(uncertain["result"].get("owned_pbx_stopped"), True)
                     self.assertEqual(fourth.resources["asterisk"].poll() is not None, True)
-                    self.assertEqual(len(wires), 6)
+                    self.assertEqual(len(wires), 9)
                     with connect(f"ws://127.0.0.1:{port}/setup", origin=f"http://127.0.0.1:{port}", proxy=None) as ws:
                         token = json.loads(ws.recv(timeout=3))["token"]
                         ws.send(json.dumps({"action": "reset", "token": token}))
@@ -5123,7 +5436,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                  8, "unconfirmed cleanup not rendered")
                     self.assertNotIn("次の会話を始められます", driver.text("#journey-state"))
                     self.assertTrue(driver.js("return document.querySelector('#beginner-start').hidden"))
-                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (6, 6))
+                    self.assertEqual((len(wires), driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)")), (9, 9))
                     driver.js("testOsc.stop();testOscContext.close();return true")
                     server.shutdown()
                     server_thread.join(timeout=5)
@@ -7213,6 +7526,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
             self.assertNotIn('DenwaMate/docs/windows-poc.md', bundle.namelist())
             self.assertIn('DenwaMate/tools/windows_launcher.py', bundle.namelist())
             self.assertIn('DenwaMate/tools/start_wsl_poc.sh', bundle.namelist())
+            self.assertEqual(bundle.read('DenwaMate/fixtures/reception-closing.wav'),
+                             (lab.ROOT / 'fixtures/reception-closing.wav').read_bytes())
             data = bundle.read('DenwaMate/fixtures/' + SYNTHETIC_RECEPTION_FIXTURE.name)
         bundled_fixture.parent.mkdir(parents=True)
         bundled_fixture.write_bytes(data)

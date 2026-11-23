@@ -4,7 +4,7 @@ let control, audio, context, worklet, stream, source, connected = false, pending
 let actionSerial = 0;
 let audioMode = null, audioSerial = 0, audioReleased = false;
 let listenAudio, listenContext, listenNode, listenSerial = 0;
-let callerAudio, callerContext, callerNode, callerStream, callerSource, callerSerial = 0, callerBinding;
+let callerAudio, callerContext, callerNode, callerStream, callerSource, callerSerial = 0, callerBinding, callerFixedClosing;
 const personalBrowserFragment = typeof location.hash === "string" && /^#personal-browser=([A-Za-z0-9_-]{43})$/.exec(location.hash);
 let personalBrowserCapability = personalBrowserFragment ? personalBrowserFragment[1] : null;
 let personalBrowserAuthorized = false;
@@ -1139,6 +1139,7 @@ async function releaseListen() {
 }
 async function releaseCaller() {
   ++callerSerial;
+  callerFixedClosing = null;
   callerNode?.port.postMessage({type: "stop"}); callerNode?.disconnect(); callerNode = null;
   callerStream?.getTracks().forEach(track => track.stop()); callerStream = null;
   callerSource?.disconnect(); callerSource = null;
@@ -1169,11 +1170,64 @@ async function prepareCaller() {
     node.port.postMessage({type: "gain", value: Number($("volume").value)});
     const ws = callerAudio = new WebSocket(`ws://${location.host}/external-caller`); ws.binaryType = "arraybuffer";
     callerStats.inputFrames = callerStats.outputFrames = callerStats.playedFrames = 0;
-    let serverClock = null, browserClock = null;
+    let serverClock = null, browserClock = null, fixedClosing = null;
+    const finishFixedClosing = (entry, state) => {
+      if (fixedClosing !== entry) return;
+      fixedClosing = null;
+      if (callerFixedClosing === entry) callerFixedClosing = null;
+      entry.cancelled = state !== "played";
+      if (entry.source && state !== "played") {
+        entry.source.onended = null;
+        try { entry.source.stop(); } catch (_) {}
+      }
+      node.port.postMessage({type: "clear-playback"});
+      node.port.postMessage({type: "gain", value: Number($("volume").value)});
+      if (ws.readyState === WebSocket.OPEN)
+        ws.send(JSON.stringify({type: "fixed-closing-result", token: entry.token, state}));
+    };
+    const beginFixedClosing = async token => {
+      if (fixedClosing || typeof token !== "string" || !/^[0-9a-f]{32}$/.test(token)) {
+        if (ws.readyState === WebSocket.OPEN && typeof token === "string")
+          ws.send(JSON.stringify({type: "fixed-closing-result", token, state: "failed"}));
+        return;
+      }
+      const entry = fixedClosing = callerFixedClosing = {token, source: null, gain: null, cancelled: false};
+      node.port.postMessage({type: "gain", value: 0});
+      node.port.postMessage({type: "clear-playback"});
+      try {
+        const reply = await fetch("/fixtures/reception-closing.wav", {cache: "no-store"});
+        if (!reply.ok) throw new Error("fixed closing unavailable");
+        const buffer = await ctx.decodeAudioData(await reply.arrayBuffer());
+        if (fixedClosing !== entry || serial !== callerSerial) return;
+        if (ctx.state !== "running" || !buffer.length) throw new Error("fixed closing unavailable");
+        const source = entry.source = ctx.createBufferSource(), gain = entry.gain = ctx.createGain();
+        source.buffer = buffer; gain.gain.value = Number($("volume").value);
+        source.connect(gain); gain.connect(ctx.destination);
+        source.onended = () => {
+          if (fixedClosing !== entry || entry.cancelled) return;
+          if (ctx.state !== "running") { finishFixedClosing(entry, "failed"); return; }
+          // Drain microphone messages already captured by the worklet before
+          // acknowledging graph completion. Keep old Live output muted.
+          entry.rendered = true;
+          node.port.postMessage({type: "capture-barrier", token: entry.token});
+        };
+        source.start();
+        ws.send(JSON.stringify({type: "fixed-closing-result", token, state: "playing"}));
+      } catch (_) {
+        finishFixedClosing(entry, "failed");
+      }
+    };
     node.port.onmessage = ({data}) => {
       if (serial !== callerSerial || ws.readyState !== WebSocket.OPEN || serverClock === null) return;
       if (data.type === "played") { callerStats.playedFrames += data.frames; return; }
+      if (data.type === "capture-barrier") {
+        if (fixedClosing && fixedClosing.rendered && fixedClosing.token === data.token && ctx.state === "running")
+          ws.send(JSON.stringify({type: "fixed-closing-result", token: data.token, state: "played"}));
+        return;
+      }
       if (data.type !== "input") return;
+      if (fixedClosing && data.pcm && Array.from(data.pcm).filter(value => Math.abs(value) >= 1200).length >= 8)
+        finishFixedClosing(fixedClosing, "interrupted");
       const age = ctx.currentTime - data.capturedAt;
       if (!Number.isFinite(age) || age < 0 || age > 0.15 || ws.bufferedAmount > 640) return;
       const packet = new Uint8Array(328), stamp = serverClock + (performance.now() - browserClock) / 1000 - age;
@@ -1185,6 +1239,11 @@ async function prepareCaller() {
       if (typeof data === "string") {
         let event; try { event = JSON.parse(data); } catch (_) { releaseCaller(); return; }
         if (event.type === "stopped") { releaseCaller(); return; }
+        if (event.type === "fixed-closing" && serverClock !== null) { beginFixedClosing(event.token); return; }
+        if (event.type === "fixed-closing-cancel" && serverClock !== null) {
+          if (fixedClosing && fixedClosing.token === event.token) finishFixedClosing(fixedClosing, "interrupted");
+          return;
+        }
         if (event.type !== "ready" || event.rate !== 8000 || event.frame_samples !== 160 || !Number.isFinite(event.server_monotonic) || serverClock !== null) { releaseCaller(); return; }
         serverClock = event.server_monotonic; browserClock = performance.now();
         try { callerSource.connect(node); node.connect(ctx.destination); ws.send(JSON.stringify({type: "duplex-ready"})); }
@@ -1192,6 +1251,7 @@ async function prepareCaller() {
         $("caller-stop").disabled = false; $("caller-status").textContent = "発信者マイク接続中。実際の受聴は未確認です。"; renderJourney();
       } else {
         if (serverClock === null || data.byteLength !== 328) { releaseCaller(); return; }
+        if (fixedClosing) return;
         const stamp = new DataView(data).getFloat64(0), age = serverClock + (performance.now() - browserClock) / 1000 - stamp;
         if (!Number.isFinite(age) || age < -0.05 || age > 0.25) return;
         const pcm = new Int16Array(data.slice(8)); node.port.postMessage({type: "audio", epoch: 0, pcm}, [pcm.buffer]); callerStats.outputFrames++;
@@ -1366,7 +1426,7 @@ window.addEventListener("pagehide", () => { releaseCaller(); });
 $("listen").onclick = () => prepareListen();
 $("listen-stop").onclick = () => releaseListen();
 $("scenario").onchange = () => { $("scenario-hint").textContent = $("scenario").value === "speech" ? "発信者の名乗り・用件・訂正/辞退、固定の受付案内、人相当の挨拶。文字は別投入です。" : "発信者530 Hz / 模擬AI660 Hz / 合成人側900 Hz"; discardSyntheticAudio(); };
-$("volume").oninput = () => { const value = Number($("volume").value); $("volume-value").textContent = Math.round(value * 100) + "%"; $("volume-note").textContent = value === 0 ? "0%：このブラウザの出力は無音です。送信媒体は停止しません。聴取は未確認です。" : "聴取は未確認。音量は控えめから。実ヘッドセット品質は未検証です。"; worklet?.port.postMessage({type: "gain", value}); listenNode?.port.postMessage({type: "gain", value}); callerNode?.port.postMessage({type: "gain", value}); };
+$("volume").oninput = () => { const value = Number($("volume").value); $("volume-value").textContent = Math.round(value * 100) + "%"; $("volume-note").textContent = value === 0 ? "0%：このブラウザの出力は無音です。送信媒体は停止しません。聴取は未確認です。" : "聴取は未確認。音量は控えめから。実ヘッドセット品質は未検証です。"; worklet?.port.postMessage({type: "gain", value}); listenNode?.port.postMessage({type: "gain", value}); if (callerFixedClosing) { if (callerFixedClosing.gain) callerFixedClosing.gain.gain.value = value; } else callerNode?.port.postMessage({type: "gain", value}); };
 
 // The setup channel is separate from call control and never puts a key in a
 // URL, localStorage, diagnostic object, status message or rendered markup.

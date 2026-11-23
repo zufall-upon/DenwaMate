@@ -748,6 +748,18 @@ class LiveContractTests(unittest.TestCase):
         self.assertEqual(paid["delegation"]["responses"]["max_output_tokens"], 1024)
         self.assertIn("input", paid)
 
+        pc = OpenAILiveAdapter(MemoryTransport([]))
+        pc.pc_fixed_reception = True
+        pc.start(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", live_greeting=True)
+        normal = pc.transport.sent[0]["session"]
+        self.assertEqual((normal["model"], normal["audio"]["output"]["voice"],
+                          normal["delegation"]["responses"]["model"]), ("gpt-live-1", "harema", "gpt-6-luna"))
+        for instructions in (normal["instructions"], normal["delegation"]["responses"]["instructions"]):
+            self.assertIn("氏名と用件を受けたら番号を尋ねず", instructions)
+            self.assertIn("受取先や第三者の名前を発信者名にしない", instructions)
+            self.assertIn("締めはアプリの固定音声", instructions)
+            self.assertNotIn("折り返しが必要なら氏名と用件の後で番号を一度だけ", instructions)
+
     def test_responses_async_validation_failure_after_started_is_not_success(self):
         t = MemoryTransport([{"type": "session.started", "session": {"id": "fixture"}},
                              {"type": "error", "error": {"code": "responses_validation_failed"}}])

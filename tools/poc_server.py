@@ -1685,6 +1685,10 @@ def _serve_console(console, port, setup=None, history_store=None):
                 import array
                 data = array.array("h", load_clip("operator")); data.byteswap(); body = data.tobytes()
             mime = "application/octet-stream"
+        elif parsed.path == "/fixtures/reception-closing.wav":
+            # This is the checked-in fixed closing, never a recording endpoint.
+            body = (lab.ROOT / "fixtures/reception-closing.wav").read_bytes()
+            mime = "audio/wav"
         elif parsed.path in files:
             name, mime = files[parsed.path]
             body = (WEB / name).read_bytes()
@@ -1843,9 +1847,19 @@ def _serve_console(console, port, setup=None, history_store=None):
                     try:
                         message = ws.recv(timeout=0.005)
                         if isinstance(message, str):
-                            if json.loads(message) != {"type": "duplex-ready"} or output_ready:
+                            control = json.loads(message)
+                            if control == {"type": "duplex-ready"} and not output_ready:
+                                output_ready = True
+                            elif (output_ready and isinstance(control, dict) and
+                                  set(control) == {"type", "token", "state"} and
+                                  control["type"] == "fixed-closing-result" and
+                                  isinstance(control["token"], str) and
+                                  control["state"] in {"playing", "played", "interrupted", "failed"}):
+                                # A stale or duplicate reply cannot revive a
+                                # different call or a retired closing.
+                                caller.fixed_closing_reply(control["token"], control["state"])
+                            else:
                                 raise ValueError("invalid external readiness")
-                            output_ready = True
                         else:
                             try:
                                 if synthetic is None:
@@ -1877,6 +1891,9 @@ def _serve_console(console, port, setup=None, history_store=None):
                     except TimeoutError:
                         pass
                     now = time.monotonic()
+                    closing_message = caller.fixed_closing_message() if output_ready else None
+                    if closing_message:
+                        ws.send(json.dumps(closing_message))
                     if now >= next_output:
                         frame = caller.external_next_output()
                         if frame:
