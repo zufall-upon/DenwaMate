@@ -4950,6 +4950,19 @@ class IncomingAcceptanceTests(unittest.TestCase):
                             return output()
                         emit({"type": "session.delegation.created", "delegation": {"id": "finish-fictional", "target": "responses"}})
                         response({"type": "response.created", "response": {"id": "finish-fictional-response"}})
+                        # Scripted provider events exercise the public route and
+                        # state boundaries, not the provider's choice of words.
+                        before = console.read_reception(console.call["control_port"])
+                        say("担当の方に取り次いでください。")
+                        say("今は取り次げません。", "assistant")
+                        say("もういいです。")
+                        say("取次だけをやめますか、それとも受付をやめますか。", "assistant")
+                        say("取次はやめます。折り返しをお願いします。")
+                        say("はい。", "assistant")
+                        after = console.read_reception(console.call["control_port"])
+                        self.assertEqual(after["fields"], before["fields"])
+                        self.assertIsNone(console.reception_finish_request)
+                        self.assertEqual(console.reception_closing, "idle")
                         correction = "用件は請求書の相談に訂正します。急ぎません。折り返し先はお伝えしません。"
                         say(correction)
                         changed = propose("correct-purpose", "purpose", "set", "請求書の相談。急ぎません", 1, correction)
@@ -4984,7 +4997,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                             finally:
                                 driver.js("testGain.gain.value=0;return true")
                             self.assertGreater(console.local_caller.external_counts["input_forwarded"], before_forwarded)
-                            say("追加でお願いがあります")
+                            addition = "追加で明日の午後に確認してください。"
+                            say(addition)
                             lab.wait_for(lambda: console.reception_closing == "interrupted", 3,
                                          "additional caller request did not interrupt closing")
                             self.assertTrue(any(item[0] == console.call_record_id and item[2:] == ("interrupted", True)
@@ -4993,6 +5007,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                                  for item in closing_replies))
                             self.assertIs(console.call["ai"], peer)
                             self.assertIsNone(console.reception_finish_request)
+                            added = propose("add-purpose", "purpose", "append", "明日の午後に確認", 2, addition)
+                            self.assertEqual((added["status"], added["reception_complete"]), ("applied", False))
                             return
                         say("受付を承りました。お電話ありがとうございました。", "assistant")
                         emit({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\x80" * 320).decode()})
@@ -5165,6 +5181,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     driver.click("#beginner-acknowledge")
 
                     additional = start_call(3)
+                    additional_binding = dict(additional.status()["binding"])
                     reception(3, "架空の水野", "資料の相談")
                     complete_second_with_correction_and_refusal(additional, number=3, additional=True)
                     self.assertEqual(len(wires), 3)
@@ -5173,6 +5190,10 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     remote_end(additional)
                     lab.wait_for(lambda: server.setup.snapshot()["phase"] == "idle", 30,
                                  "additional-request call did not rearm")
+                    with urlopen(f"http://127.0.0.1:{port}/reception-history", timeout=3) as reply:
+                        records = json.load(reply)["records"]
+                    additional_saved = next(item for item in records if item["call_record_id"] == additional_binding["call_record_id"])
+                    self.assertIn("明日の午後に確認", additional_saved["fields"]["purpose"]["value"])
 
                     # A local finish request is not a media gate. Disconnect
                     # the actual still-active caller just after that request.
