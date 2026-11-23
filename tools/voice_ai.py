@@ -61,10 +61,15 @@ LIVE_GREETING = ("今すぐ日本語で電話の挨拶をし、架空の試験�
                  "お名前を短く尋ねてから相手の話を聞いてください。実在の会社名は作らないでください。")
 LIVE_CONVERSATION_INSTRUCTIONS = ("落ち着いて自然に応対し、相手が話しているときや割り込んだときは遮らず聞き役に戻る。"
     "質問は原則一度に一つ、不明な部分だけ聞き返す。")
-PC_LISTENING_INSTRUCTIONS = (
-    "相手の話の自然な短い間には、必要に応じて短く『はい』『ええ』と相づちを打ち、話の続きを聞く。"
+PC_CONVERSATION_INSTRUCTIONS = (
+    "落ち着いて自然に応対し、質問は原則一度に一つ、不明な部分だけ聞き返す。"
+    "依頼への応答が済み会話の流れから締めに進めるときは、受付整理とは別にfinishの判断を委譲する。"
+    "\nBackchannel policy: 聞いている合図として、自然な短い間や相手の発話中に、"
+    "必要に応じて控えめに短く『はい』『ええ』と相づちを打ってよい。"
+    "短い重なりは許すが、相手に話す順番を残し、話の続きを聞く。"
     "相づちは同意や受付完了を意味せず、それだけで受付更新や終話をしない。"
-    "依頼への応答が済み会話の流れから締めに進めるときは、受付整理とは別にfinishの判断を委譲する。")
+    "\nInterruption policy: 本応答中に相手が割り込んだら、すぐに話すのを止めて相手の発話を聞く。"
+    "止めるよう求められたら、相づちも挟まずに止める。\n")
 RESPONSES_DELEGATION_POLICY = ("\nDelegation policy:\n"
     "Backend tools:\n- 発信者の根拠に基づく氏名・用件・折り返し先の受付更新を提案する。\n"
     "Generate <|SpawnThinking|> when:\n"
@@ -1107,8 +1112,8 @@ class OpenAILiveAdapter:
                 "max_output_tokens": OUTPUT_TOKENS}}
         session = {
             "model": model, "store": False,
-            "instructions": "日本語で短く電話受付をする。" + LIVE_CONVERSATION_INSTRUCTIONS +
-                            (PC_LISTENING_INSTRUCTIONS if pc_fixed else "") + reception +
+            "instructions": "日本語で短く電話受付をする。" +
+                            (PC_CONVERSATION_INSTRUCTIONS if pc_fixed else LIVE_CONVERSATION_INSTRUCTIONS) + reception +
                             (RESPONSES_DELEGATION_POLICY if backend_model is not None else ""),
             "audio": {"format": {"type": "audio/pcmu", "rate": 8000}, "output": {"voice": voice}},
             "delegation": delegation,

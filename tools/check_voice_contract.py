@@ -705,6 +705,7 @@ class LiveContractTests(unittest.TestCase):
         ai.start(backend_model="backend-fixture")
         session = ai.transport.sent[0]["session"]
         self.assertIn(conversation + RECEPTION_INSTRUCTIONS, session["instructions"])
+        self.assertNotIn("Backchannel policy:", session["instructions"])
         for text in ("Backend tools:", "Generate <|SpawnThinking|> when:", "Do not generate <|SpawnThinking|> when:",
                      "まとまった新情報、訂正、明示確認または辞退", "挨拶、単なる相槌、AIの復唱、不足項目を尋ねるだけ",
                      "結果を得る前に受付完了を断言しない"):
@@ -732,7 +733,9 @@ class LiveContractTests(unittest.TestCase):
         live = OpenAILiveAdapter(MemoryTransport([]))
         live.start(backend_model="gpt-6-luna", live_greeting=True)
         paid = live.transport.sent[0]["session"]
+        self.assertIn(conversation, paid["instructions"])
         for instructions in (paid["instructions"], paid["delegation"]["responses"]["instructions"]):
+            self.assertNotIn("Backchannel policy:", instructions)
             self.assertIn("同じ質問の反復は避ける", instructions)
             self.assertIn("確認できなければ未確認のまま", instructions)
             self.assertIn("実際の発信番号が渡されていない場合", instructions)
@@ -751,11 +754,16 @@ class LiveContractTests(unittest.TestCase):
         pc = OpenAILiveAdapter(MemoryTransport([]))
         pc.pc_fixed_reception = True
         pc.start(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", live_greeting=True)
+        self.assertEqual([event["type"] for event in pc.transport.sent], ["session.start"])
         normal = pc.transport.sent[0]["session"]
         self.assertEqual((normal["model"], normal["audio"]["output"]["voice"],
                           normal["delegation"]["responses"]["model"]), ("gpt-live-1", "harema", "gpt-6-luna"))
-        for text in ("自然な短い間", "相づちは同意や受付完了を意味せず", "それだけで受付更新や終話をしない"):
+        for text in ("Backchannel policy:", "自然な短い間や相手の発話中", "短い重なりは許す",
+                     "相手に話す順番を残し", "相づちは同意や受付完了を意味せず",
+                     "それだけで受付更新や終話をしない",
+                     "Interruption policy: 本応答中に相手が割り込んだら、すぐに話すのを止め"):
             self.assertIn(text, normal["instructions"])
+        self.assertNotIn(conversation, normal["instructions"])
         for instructions in (normal["instructions"], normal["delegation"]["responses"]["instructions"]):
             self.assertIn("氏名と用件を受けただけでは番号を尋ねず", instructions)
             self.assertIn("受取先や第三者の名前を発信者名にしない", instructions)
@@ -767,6 +775,7 @@ class LiveContractTests(unittest.TestCase):
                          "番号なしでも終えられる", "訂正や追加", "reviewは受付情報の整理"):
                 self.assertIn(text, instructions)
         pc_backend = normal["delegation"]["responses"]
+        self.assertNotIn("Backchannel policy:", pc_backend["instructions"])
         self.assertIn("未回答の依頼や話の続きがなく", pc_backend["instructions"])
         operation = pc_backend["tools"][0]["parameters"]["properties"]["operation"]
         self.assertIn("reviewだけでは締めない", operation["description"])
