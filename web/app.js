@@ -516,6 +516,8 @@ function resultTranscriptCopyNotice() {
 }
 function render(s) {
   if (!s) return;
+  trackPhoneCall(s);
+  renderPhoneStatus();
   if (!acceptBoundStatus(s)) return;
   const previousState = lastStatus?.state;
   lastStatus = s;
@@ -1478,6 +1480,42 @@ let phoneAvailable = false;
 let phoneWaiting = false;
 let phoneLastSkip = null;
 let phoneRouteCan = null;
+// Phone call view from the live reception status (display only).
+let phoneCall = null, phoneLastCall = null;
+const phoneCallActiveStates = ["waiting-incoming", "greeting", "mock-ai", "preparing", "human", "handoff-failed", "ending"];
+function phoneCallLines(fragments) {
+  const groups = [];
+  for (const part of fragments || []) {
+    const previous = groups.at(-1);
+    if (previous && previous.speaker === part.speaker) previous.text += part.text;
+    else groups.push({speaker: part.speaker, text: part.text});
+  }
+  return groups.slice(-8).map(group => (group.speaker === "caller" ? "相手：" : "AI：") + group.text.trim());
+}
+function trackPhoneCall(s) {
+  if (!phoneNormal() || s?.entrypoint !== "incoming" || s.incoming_mode !== "live" || !s.binding?.call_record_id) return;
+  const id = s.binding.call_record_id, active = phoneCallActiveStates.includes(s.state);
+  if (!phoneCall || phoneCall.id !== id) {
+    if (!active) return;
+    phoneCall = {id, started: Date.now(), ended: null, state: s.state, lines: [], fields: {}};
+  }
+  if (phoneCall.ended) return;
+  phoneCall.state = s.state;
+  if (Array.isArray(s.transcript?.fragments)) phoneCall.lines = phoneCallLines(s.transcript.fragments);
+  if (s.fields && typeof s.fields === "object") phoneCall.fields = s.fields;
+  if (!active) { phoneCall.ended = Date.now(); phoneLastCall = phoneCall; }
+}
+function phoneCallText(call) {
+  const fields = [["name", "名前"], ["purpose", "用件"], ["callback", "折り返し先"]]
+    .map(([key, label]) => [label, call.fields?.[key]]).filter(([, v]) => typeof v === "string" && v && v !== "未取得")
+    .map(([label, v]) => label + "：" + v);
+  const lines = call.lines.length ? call.lines : ["（会話文字はまだありません）"];
+  return [...(fields.length ? ["聞き取った内容", ...fields, ""] : []), "会話（最新8件）", ...lines].join("\n");
+}
+function phoneClock(ms) {
+  const sec = Math.max(0, Math.floor(ms / 1000));
+  return Math.floor(sec / 60) + ":" + String(sec % 60).padStart(2, "0");
+}
 let phoneLastMedia = null;
 let phoneSessionError = null;
 let phoneLastOutcome = null;
@@ -1563,10 +1601,17 @@ function phoneStatusView() {
   }
   if (!setupToken) return {title: "DenwaMateとの接続が切れています", next: "DenwaMateを起動し、この画面を開き直してください。通話の終了は未確認です。", warning: true};
   if (setupFailure && setupPhase === "idle") return {title: "設定確認に失敗しました", next: "設定が受け付けられていません。待受は開始していません。下の結果詳細を確認してください。", detail: $("api-status").textContent, warning: true};
+  if (["starting", "running"].includes(setupPhase) && phoneCall && !phoneCall.ended && !phoneWaiting)
+    return {title: phoneCall.state === "waiting-incoming" ? "通話を受けました（AIを接続中）" : "通話中（AIが応対しています）",
+      next: "経過 " + phoneClock(Date.now() - phoneCall.started) + "　相手の発言とAIの応答は下に文字で表示されます。",
+      detail: phoneCallText(phoneCall), open: true};
+  const previousCall = phoneLastCall ? "直前の通話（" + new Date(phoneLastCall.started).toLocaleTimeString("ja-JP", {hour: "2-digit", minute: "2-digit"}) +
+    "・" + phoneClock(phoneLastCall.ended - phoneLastCall.started) + "）\n" + phoneCallText(phoneLastCall) : "";
   if (setupPhase === "starting" && phoneWaiting && phoneRouteCan === false) return {title: "待受中（音声がつながらない可能性があります）",
     next: "Windowsが「このスマホの通話音声をPCへ回せない」と判定しています（他のBluetoothヘッドセットのハンズフリー接続などで起きます）。AIは応答しますが、音声がつながらない場合があります。状態が変わるとここが自動で切り替わります。",
-    detail: phoneSkipText(), warning: true};
-  if (setupPhase === "starting" && phoneWaiting) return {title: phoneRouteCan === true ? "スマホの着信を待っています（AI応答可能）" : "スマホの着信を待っています", next: "先に自分で出た通話にはAIは応答しません。停止は下の「取消・待受を停止」から。", detail: phoneSkipText(), warning: !!phoneLastSkip};
+    detail: [phoneSkipText(), previousCall].filter(Boolean).join("\n\n"), warning: true};
+  if (setupPhase === "starting" && phoneWaiting) return {title: phoneRouteCan === true ? "スマホの着信を待っています（AI応答可能）" : "スマホの着信を待っています", next: "先に自分で出た通話にはAIは応答しません。停止は下の「取消・待受を停止」から。",
+    detail: [phoneSkipText(), previousCall].filter(Boolean).join("\n\n"), warning: !!phoneLastSkip, open: !!previousCall};
   if (setupPhase === "starting") return {title: "スマホ受付を準備しています", next: "待受表示に変わるまで発信せずお待ちください。", detail: phoneSkipText(), warning: !!phoneLastSkip};
   if (setupPhase === "running") return {title: "スマホ受付を処理しています", next: "この画面で応対と終了の状態を確認できます。"};
   if (setupPhase === "stopping") return {title: "停止を確認しています", next: "停止要求を送信しました。まだ停止完了ではありません。"};
@@ -1590,7 +1635,8 @@ function renderPhoneStatus() {
   $("phone-state-next").textContent = view.next;
   $("phone-state-detail").textContent = view.detail || "";
   $("phone-state-details").hidden = !view.detail;
-  $("phone-state-details").open = !!view.warning && !!view.detail;
+  $("phone-state-details").open = !!view.detail && (view.open ?? !!view.warning);
+  $("phone-state-details").querySelector("summary").textContent = view.open ? "通話の内容（この画面で確認できます）" : "停止情報（この画面で確認できます）";
   $("phone-state-card").dataset.warning = String(!!view.warning);
 }
 
