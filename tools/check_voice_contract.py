@@ -378,10 +378,12 @@ class LiveContractTests(unittest.TestCase):
         capture.transcript(text('two', 40, 60, '返事します'))
         first = capture.snapshot(candidate)
         self.assertEqual(first['text'], '明日返事します')
+        self.assertTrue(first['contained'])
         capture.transcript(text('two', 40, 60, '返事します'))
         self.assertEqual(capture.snapshot(candidate), first)
         capture.transcript(text('three', 40, 60, '追加'))
         self.assertNotEqual(capture.snapshot(candidate)['version'], first['version'])
+        self.assertFalse(capture.snapshot(candidate)['contained'])
         with self.assertRaises(ValueError):
             capture.transcript(text('two', 40, 60, '別内容'))
 
@@ -394,7 +396,10 @@ class LiveContractTests(unittest.TestCase):
         gap.audio(audio(1260, voice), 1.0)
         for at in range(1280, 1480, 20):
             gap.audio(audio(at, quiet), 1.0)
-        self.assertIsNotNone(gap.next_candidate(1.5))
+        next_segment = gap.next_candidate(1.5)
+        self.assertIsNotNone(next_segment)
+        gap.transcript(text('spans-gap', 1040, 1280, '前の区間と次の区間'))
+        self.assertFalse(gap.snapshot(next_segment)['contained'])
         with self.assertRaises(ValueError):
             gap.audio({'type': 'session.output_audio.delta', 'start_ms': 1480, 'end_ms': 1500,
                        'delta': base64.b64encode(b'bad').decode()}, 1.0)

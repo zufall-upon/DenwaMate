@@ -935,6 +935,10 @@ if __name__ == "__main__":
             barrier.wait()
             for thread in threads: thread.join(5); self.assertFalse(thread.is_alive())
             self.assertEqual((len(set(leases)), len(refused)), (4, 2))
+            old_stop = threading.Event()
+            with self.assertRaises(api_budget.PrivateCallLimit):
+                api_budget.PrivateResponsesBudget(ledger, ident, old_stop).reserve()
+            self.assertTrue(old_stop.is_set())
             pending = api_budget.BudgetLedger(ledger.directory).snapshot()
             self.assertFalse(pending['allowed'])
             self.assertEqual(pending['attempt_observations'][-1]['private_responses_attempts'], 4)
@@ -950,6 +954,11 @@ if __name__ == "__main__":
             # remain separate charged attempts, not invented free responses.
             self.assertFalse(ledger.settle_private(ident, leases[1], complete))
             self.assertFalse(ledger.settle_private(ident, leases[2], {'response_id': 'partial', 'usage': {}}))
+            # A full journal cannot hide an independently unconfirmed receipt.
+            call_stop = threading.Event()
+            with self.assertRaises(ValueError):
+                api_budget.PrivateResponsesBudget(ledger, ident, call_stop, keep_call_on_limit=True).reserve()
+            self.assertTrue(call_stop.is_set())
             ledger.seal_private(ident)
             with self.assertRaises(ValueError): ledger.reserve_private(ident)
             ledger.finish(ident, {'connection_attempts': 1, 'finalization': 'closed', 'usage_seconds': 1, 'backend_usage': []})

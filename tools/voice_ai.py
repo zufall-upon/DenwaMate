@@ -987,6 +987,23 @@ class OpenAILiveAdapter:
                 self._frozen_transcripts.clear()
             self.transcript_revision += 1
 
+    def _store_transcript_locked(self, item):
+        self.transcript_count += 1
+        item.arrival_sequence = self.transcript_count
+        if item.received_after_gate:
+            self.transcript_after_gate_count += 1
+        self.transcripts.append(item)
+        # Enqueue under the sequence lock so primary and reflected fragments
+        # cannot reach the append-only archive in the opposite order.
+        if self.transcript_archive is not None:
+            self.transcript_archive.append(self, item)
+
+    def record_written_proxy(self, text, start, end):
+        with self._transcript_lock:
+            if self.private_output_pending and self.state == 'active' and not self._audio_gated:
+                self._store_transcript_locked(VoiceEvent('assistant_text', text=text, start_ms=start,
+                                                        end_ms=end, received_after_gate=False))
+
     @classmethod
     def connect_local(cls, url):
         parsed = urlsplit(url)
@@ -1248,11 +1265,7 @@ class OpenAILiveAdapter:
                 item = VoiceEvent("caller_text" if "input_transcript" in kind else "assistant_text",
                                   text=text, start_ms=event["start_ms"], end_ms=event["end_ms"],
                                   received_after_gate=received_after_gate)
-                self.transcript_count += 1
-                item.arrival_sequence = self.transcript_count
-                if received_after_gate:
-                    self.transcript_after_gate_count += 1
-                self.transcripts.append(item)
+                self._store_transcript_locked(item)
         if kind == "error":
             # No full server message or outgoing credentials in diagnostic errors.
             detail = event.get("error", {})
@@ -1297,10 +1310,6 @@ class OpenAILiveAdapter:
                     self._diagnostic_pcm.extend(audio[:count * 2])
             return VoiceEvent("audio", audio=audio)
         if kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
-            # The archive sees the original event, including arrivals after the
-            # local gate; neither it nor a display clear alters Rust evidence.
-            if self.transcript_archive is not None:
-                self.transcript_archive.append(self, item)
             if item.kind == "caller_text" and not received_after_gate and self.reception_fragment:
                 self.reception_fragment(item.arrival_sequence, item.text)
             if self.transcript_observer and not received_after_gate:

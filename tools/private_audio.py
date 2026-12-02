@@ -185,7 +185,14 @@ class ReflectedCandidates:
         if not text.strip() or len(text.encode('utf-8')) > 8192:
             return None
         digest = hashlib.sha256(repr(parts).encode('utf-8')).hexdigest()
-        return {'text': text, 'version': digest}
+        # A delta extending into an adjacent candidate can support review,
+        # but its whole text cannot be attributed to this PCM in history.
+        voiced = candidate['voiced']
+        contained = all(voiced[0][0] <= left < right <= voiced[-1][1] and
+                        any(left < end and right > start for start, end in voiced) and
+                        (i == 0 or parts[i - 1][1] <= left)
+                        for i, (left, right, _) in enumerate(parts))
+        return {'text': text, 'version': digest, 'contained': contained}
 
     def next_candidate(self, now):
         if not self.finished or self.finished[0]['ready_at'] > now:
@@ -235,7 +242,7 @@ class ReflectedRelay:
             return (self.dispatch_revision == revision and
                     self.observed_audio_bytes > self.dispatch_audio_baseline)
 
-    def begin(self, revision, intent, context, control, review):
+    def begin(self, revision, intent, context, control, review, on_written=None):
         # Caller serializes this with the Rust dispatch and gate. Resetting the
         # local buffer is not a claim that a provider has cancelled anything.
         with self.lock:
@@ -243,7 +250,7 @@ class ReflectedRelay:
                 raise ValueError('reflected relay unavailable')
             self.collector.reset_pending()
             self.recovery = {'revision': revision, 'intent': intent, 'context': context,
-                             'control': control, 'review': review,
+                             'control': control, 'review': review, 'on_written': on_written,
                              'deadline': time.monotonic() + self.RECOVERY_SECONDS, 'slot': None, 'enabled': False}
 
     def activate(self, revision):
@@ -274,7 +281,7 @@ class ReflectedRelay:
     def _invalidate(self, state, candidate, version):
         try:
             reply = self._command(state, 'RPROXYINVALID', candidate, version)
-            if reply in {'candidate:invalidated', 'error:candidate', 'error:revision', 'error:frozen', 'error:state'}:
+            if reply in {'candidate:invalidated', 'candidate:already-started', 'error:candidate', 'error:revision', 'error:frozen', 'error:state'}:
                 return reply
         except Exception:
             pass
@@ -353,6 +360,14 @@ class ReflectedRelay:
         slot = state['slot']
         if slot and slot.get('queued'):
             reply = self._command(state, 'RPROXYQUERY', slot['candidate'], slot['version'])
+            if reply == 'candidate:written':
+                state['slot'] = None
+                candidate = slot['candidate']
+                snapshot = self.collector.snapshot(candidate)
+                if (state['on_written'] and snapshot and snapshot['version'] == slot['version'] and
+                        snapshot['contained'] and snapshot['text'] == state['intent']):
+                    return state['on_written'], snapshot['text'], candidate['start_ms'], candidate['end_ms']
+                return
             if reply == 'candidate:missing':
                 state['slot'] = None
                 slot = None
@@ -433,7 +448,12 @@ class ReflectedRelay:
                             raise RuntimeError('sideband reported an error')
                         # Primary is the sole consumer of usage, tools and all
                         # other session events; never dispatch them twice.
-                    self._tick(now)
+                    written = self._tick(now)
+                if written:
+                    # Never take the adapter transcript lock inside the relay
+                    # lock: dispatch takes them in the opposite order.
+                    record, text, start, end = written
+                    record(text, start, end)
         except Exception:
             if not self.stopped.is_set():
                 self.fault()

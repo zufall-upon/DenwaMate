@@ -1103,10 +1103,15 @@ class PriorBudgetRequired(ValueError):
     """A portable session must not silently replace prior history with an empty ledger."""
 
 
+class PrivateCallLimit(ValueError):
+    """The owned private journal is healthy but has no remaining requests."""
+
+
 class PrivateResponsesBudget:
     """Per-run capability; the durable ledger, not this object, owns leases."""
-    def __init__(self, ledger, ident, stop_event):
+    def __init__(self, ledger, ident, stop_event, *, keep_call_on_limit=False):
         self.ledger, self.ident, self.stop_event = ledger, ident, stop_event
+        self.keep_call_on_limit = keep_call_on_limit
         self.lock = threading.Lock()
         self.closed = False
         self.attempts = 0
@@ -1119,6 +1124,10 @@ class PrivateResponsesBudget:
                 token = self.ledger.reserve_private(self.ident)
                 self.attempts += 1
                 return token
+            except PrivateCallLimit:
+                if not self.keep_call_on_limit:
+                    self.stop_event.set()
+                raise
             except Exception:
                 self.stop_event.set()
                 raise ValueError('private Responses admission unavailable') from None
@@ -1784,9 +1793,15 @@ class BudgetLedger:
             journal = data.get('private_journals', {}).get(ident)
             if (active != ident or not journal or journal['sealed'] or
                     not any(r['id'] == ident and r['status'] == 'pending' for r in data['attempts']) or
-                    (journal['max_calls'] is not None and len(journal['attempts']) >= journal['max_calls']) or
                     _runtime_fingerprint() != _LOADED_FINGERPRINT):
                 raise ValueError('private Responses admission unavailable')
+            if journal['max_calls'] is not None and len(journal['attempts']) >= journal['max_calls']:
+                # In-flight leases still settle independently and must stop
+                # the call if their accounting fails.
+                settled = {**journal, 'attempts': [e for e in journal['attempts'] if e['settled']]}
+                if _private_unknown(settled):
+                    raise ValueError('private Responses accounting unconfirmed')
+                raise PrivateCallLimit('private Responses call limit reached')
             token = secrets.token_hex(16)
             journal['attempts'].append({'id': token, 'settled': False, 'usage': None})
             self._write(directory, data)

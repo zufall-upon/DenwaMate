@@ -1409,7 +1409,8 @@ class IncomingConsole(app.Console):
                         self.proxy_slots.release()
                 try:
                     if recovering:
-                        reflected.begin(revision, args['speech'], context, control, review)
+                        reflected.begin(revision, args['speech'], context, control, review,
+                                        ai.ai.record_written_proxy if ai.ai.review_private_proposals else None)
                     with ai.ai._transcript_lock:
                         if ai.ai._audio_gated or ai.ai.state != "active":
                             raise ValueError("AI segment retired")

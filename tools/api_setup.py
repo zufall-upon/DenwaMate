@@ -1076,7 +1076,9 @@ class TrialSetup:
                             if phone_ledger is not None:
                                 budget_run_id = phone_ledger.reserve_phone_connection(args)
                                 if args.incoming_private_proxy:
-                                    private_budget = api_budget.PrivateResponsesBudget(phone_ledger, budget_run_id, call_stop)
+                                    private_budget = api_budget.PrivateResponsesBudget(
+                                        phone_ledger, budget_run_id, call_stop,
+                                        keep_call_on_limit=mode == api_budget.PHONE_USER_OPERATION)
                                     self.private_budget = private_budget
                         if connector is None:
                             if getattr(args, "voice_provider", "openai") == "gemini":

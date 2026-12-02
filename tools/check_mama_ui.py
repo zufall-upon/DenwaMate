@@ -35,9 +35,11 @@ from windows_phone.normal_policy import NormalWorker
 A = "今なら受けられる。架空の内緒の事情は言わないで"
 B = "今日は受けない。明日の正午までにこちらから返事すると伝えて"
 SPEECH = "今日はお受けできません。明日の正午までにこちらからお返事します。"
-OUTWARD = {A: "今ならお受けできます。", B: SPEECH}
+PARTIAL = "資料は来週の月曜に送ると伝えて"
+PARTIAL_SPEECH = "資料は来週の月曜日にお送りします。"
+OUTWARD = {A: "今ならお受けできます。", B: SPEECH, PARTIAL: PARTIAL_SPEECH}
 WITHHELD = "今日は断って。架空の内緒の事情は伏せて"
-SECRETS = (A, B, WITHHELD, "内緒の事情")
+SECRETS = (A, B, PARTIAL, WITHHELD, "内緒の事情")
 
 
 def contains_private(text):
@@ -102,13 +104,13 @@ class Reflection:
         self.events = queue.Queue()
         self.ms = 0
 
-    def segment(self, text, sample):
+    def segment(self, text, sample, voiced_frames=3):
         def emit(event):
             self.events.put(json.dumps(event))
-        emit(dict(type="session.output_transcript.delta", start_ms=self.ms, end_ms=self.ms + 60,
+        emit(dict(type="session.output_transcript.delta", start_ms=self.ms, end_ms=self.ms + 20 * voiced_frames,
                   event_id=uuid.uuid4().hex, delta=text))
-        for index in range(13):
-            pcm = struct.pack("<h", sample if index < 3 else 0) * 480
+        for index in range(voiced_frames + 10):
+            pcm = struct.pack("<h", sample if index < voiced_frames else 0) * 480
             emit(dict(type="session.output_audio.delta", start_ms=self.ms, end_ms=self.ms + 20,
                       delta=base64.b64encode(pcm).decode()))
             self.ms += 20
@@ -143,7 +145,10 @@ def exercise(phone, demo, check_limit):
             if event.get("type") == "session.commentary.append" and event.get("event_id", "").startswith("proxy_"):
                 spoken.append(event["content"])
                 wire.engine.emit(dict(type="session.output_transcript.delta", delta=A, start_ms=0, end_ms=60))
-                reflection.segment(event["content"], 9000 if event["content"] == SPEECH else 6000)
+                if event["content"] == PARTIAL_SPEECH:
+                    reflection.segment(PARTIAL_SPEECH, 12000, voiced_frames=150)
+                else:
+                    reflection.segment(event["content"], 9000 if event["content"] == SPEECH else 6000)
             return original_send(message)
         wire.engine.send = live_send
 
@@ -164,6 +169,7 @@ def exercise(phone, demo, check_limit):
             connected.append(adapter)
             return adapter
 
+        https_requests = []
         class FakeHTTPS:
             status = 200
             def __init__(self, host, timeout):
@@ -174,6 +180,7 @@ def exercise(phone, demo, check_limit):
                 payload = json.loads(req["input"][0]["content"])
                 args = {"revision": payload["revision"]}
                 name = req["tools"][0]["name"]
+                https_requests.append(name)
                 if name == "apply_private_proxy":
                     instruction = payload["instruction"]
                     if instruction == A:
@@ -199,10 +206,14 @@ def exercise(phone, demo, check_limit):
                 pass
 
         original_output = LocalCaller.external_next_output
+        partial_frames = 0
         def record_frame(caller):
+            nonlocal partial_frames
             frame = original_output(caller)
             if frame:
                 played.update(sample for sample in (6000, 9000) if struct.pack("<h", sample) * 40 in frame[1])
+                if struct.pack("<h", 12000) * 40 in frame[1]:
+                    partial_frames += 1
             return frame
         stack.enter_context(patch.object(LocalCaller, 'external_next_output', record_frame))
         stack.enter_context(patch.object(app.OpenAILiveAdapter, 'connect_authorized', side_effect=connect))
@@ -290,20 +301,30 @@ def exercise(phone, demo, check_limit):
         click("private-proxy-send")
         release.set()
         wait(lambda: 9000 in played and "一部を送出" in driver.text("#private-proxy-status"), "B media missing")
+        wait(lambda: SPEECH in driver.text("#conversation-list"), "complete B write receipt missing")
         assert spoken == [SPEECH] and played == {9000} and console.status()["binding"] == binding
         assert server.setup.private_budget.count() == 4  # A, B, proposed words, reflected audio.
         capture("sent")
         if check_limit:
             budget = server.setup.private_budget
-            driver.fill("#private-proxy-input", B)
-            click("private-proxy-send")
-            wait(lambda: budget.stop_event.is_set() and server.setup.phase == "finished", "fifth request did not stop", 25)
-            assert budget.count() == 4 and len(spoken) == 1 and not privacy_fault.is_set()
-            assert len(worker.children) == 1 and worker.children[0].wait(5) == 20
-            assert worker.children[0].stderr.read() == b"[9000]\n"
-            worker.children[0].stderr.close()
-            print("PASS fifth private request refused before HTTPS; owned call stopped without another worker")
-            return
+            peer = console.call["ai"]
+            for text in (B, A):
+                previous = console.status()["private_proxy"]["revision"]
+                driver.fill("#private-proxy-input", text)
+                click("private-proxy-send")
+                def rejected():
+                    state = console.status()["private_proxy"]
+                    return (state["revision"] == previous + 1 and state["state"] == "failed" and
+                            state["held"] and not state["media_sent"])
+                wait(rejected, "additional instruction was not held")
+                wait(lambda: "発話は要求できません" in driver.text("#private-proxy-status"), "incorrect send status")
+                assert budget.count() == len(https_requests) == 4 and spoken == [SPEECH]
+                assert not budget.stop_event.is_set() and console.status()["binding"] == binding
+                assert len(worker.children) == 1 and worker.children[0].poll() is None
+            frames = peer.input_sent
+            wait(lambda: peer.input_sent > frames + 3, "owned phone media stopped after private limit")
+            capture("limit")
+            print("PASS two more instructions refused; 4 mock HTTPS requests, same active caller media and owner")
         if phone:
             os.write(signal, b"E")
         else:
@@ -315,6 +336,11 @@ def exercise(phone, demo, check_limit):
             click("private-proxy-send")
             wait(lambda: console.status()["private_proxy"]["state"] == "failed", "unsafe proposal not withheld")
             assert server.setup.private_budget.count() == 6 and spoken == [SPEECH]
+            driver.fill("#private-proxy-input", PARTIAL)
+            click("private-proxy-send")
+            wait(lambda: partial_frames > 0, "partial candidate did not start")
+            click("private-proxy-cancel")
+            wait(lambda: console.status()["private_proxy"]["state"] == "uncertain", "partial cancel missing")
             click("beginner-stop")
         wait(lambda: console.history_save == "saved" and console.transcript_archive.status == "saved", "save unconfirmed", 25)
         click("nav-history")
@@ -326,6 +352,10 @@ def exercise(phone, demo, check_limit):
         wait(lambda: caller_line in driver.text("#history-list .history-transcript-container"), "saved transcript unavailable")
         archived = driver.text("#history-list .history-transcript-container")
         assert "代弁開始後のAI生成文字は非表示" in archived and "内緒の事情" not in archived
+        assert archived.count(SPEECH) == 1 and PARTIAL_SPEECH not in archived and OUTWARD[A] not in archived
+        if not phone:
+            assert spoken == [SPEECH, PARTIAL_SPEECH] and 0 < partial_frames < 150
+            print(f"PASS full B text saved once; interrupted candidate ({partial_frames}/150 voiced frames at caller) omitted")
         capture("transcript")
         for path in server.setup.history_store.directory.rglob("*"):
             if path.is_file():
@@ -350,14 +380,14 @@ def exercise(phone, demo, check_limit):
             assert worker.children[1].stderr.read() == b"[]\n"
             worker.children[1].stderr.close()
             print("PASS no reservation in standby, automatic second call without private permission or previous PCM")
-        print("PASS same binding, held/cancelled A, delayed A rejected, B PCM only, three fields and saved history", flush=True)
+        print("PASS same binding, cancelled A withheld, B PCM and saved B text, three fields reopened", flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--phone", action="store_true", help="use the synthetic native pipe instead of a synthetic PC microphone")
     parser.add_argument("--demo", action="store_true", help="leave the fictional Firefox call open for manual input")
-    parser.add_argument("--phone-limit", action="store_true", help="check that a fifth private request stops the synthetic phone call")
+    parser.add_argument("--phone-limit", action="store_true", help="check private request exhaustion during an active synthetic phone call")
     parser.add_argument("--pipe-peer", type=int, help=argparse.SUPPRESS)
     options = parser.parse_args()
     if options.pipe_peer is not None:

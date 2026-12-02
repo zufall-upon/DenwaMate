@@ -229,6 +229,9 @@ function renderReceptionHistory(records, browserUnavailable = false) {
           }
           turn.text += part.text; turn.end = Math.max(turn.end, part.end_ms);
         }
+        if (data.fragments.some(part => part.text === "［代弁開始後のAI生成文字は非表示］")) {
+          note.textContent += " 代弁の文字は、審査した発言案と一致し、対応する音声区間をこの端末から送出できた分だけ表示します。";
+        }
         const clock = ms => Number.isFinite(ms) ? `${Math.floor(ms / 60000)}:${(ms % 60000 / 1000).toFixed(1).padStart(4, "0")}` : "時刻未取得";
         pre.className = "history-transcript";
         pre.textContent = turns.map(turn => `[${clock(turn.start)}–${clock(turn.end)}] ${turn.speaker === "caller" ? "相手（音声認識）" : "AI（生成文字）"}${turn.late ? "（停止・交代後の遅着）" : ""}\n${turn.text}`).join("\n\n") || "会話文字は記録されていません。";
@@ -575,7 +578,7 @@ function render(s) {
     ready: "指示の判断を受け取りました。発話の送出・相手の聴取は未確認です。",
     requested: "AIに発話を要求しました。送出・相手の聴取・了承は未確認です。",
     holding: "発話を保留中です。再度伝えるには指示を入力して送信を要求してください。送出済み音声は取り消せません。", clarify: "指示の意味を確認できません。書き直してください。",
-    failed: "指示を判断できませんでした。発話は保留中です。書き直して再試行できます。",
+    failed: "この指示での発話は要求できませんでした。AIの発話は保留中です。",
     cancelled: "指示を取消しました。発話は保留中です。送信済み処理の取消は未確認です。",
     uncertain: "取消結果は未確認です。AIから相手への音声は保留中で、通常の音声は自動再開できません。取消を再要求できますが、結果は別に確認してください。",
     waiting: "指示の判断を受け取りました。以前の音声と区別できないため、発話はまだ要求していません。",
@@ -1966,7 +1969,7 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("phone-proxy").disabled = !normalPhone || !editable || !phoneAvailable || gemini ||
     $("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna";
   $("phone-proxy-note").textContent = gemini ? "Geminiのスマホ受付では代弁を使えません。" :
-    `${proxyConsent} 次の1通話のみ。指示の解釈・審査は合計4回までで、超過時は接続を停止します。`;
+    `${proxyConsent} 次の1通話のみ。解釈・審査は合計4回まで。枠を使い切っても通話は続きます。追加の代弁は送らず、AIの発話は保留します。`;
   if ($("phone-proxy").disabled) $("phone-proxy").checked = false;
   const phoneBackend = $("api-backend").value === "responses" ?
     (gemini ? "受付内容の整理：同じGeminiモデル" : `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}`) :
