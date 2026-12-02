@@ -67,7 +67,7 @@ void closing_queue(DWORD bytes, unsigned batch, bool interrupt, size_t clip_samp
     for (size_t i = 0; i < WriteDepth; ++i) call.Tx(i).Allocate({bytes, 3});
     require(call.WritePacket(io, true), "prime render queue");
     require(closing.command('F', std::string(32, 'a')), "start closing");
-    for (unsigned tick = 0; tick < 3 * WriteDepth; ++tick) {
+    for (unsigned tick = 0; tick < 64 * WriteDepth; ++tick) {
         io.available = batch;
         require(call.WritePacket(io), "closing must permit writes after its final queued packet");
         if (interrupt && renders >= 1 && reports.back() != 'I')
@@ -176,9 +176,9 @@ int main() {
         unsigned passed = hf_incoming::media::SelfTest();
         std::printf("media self-test passed: %u checks\n", passed);
         output_wakes_loop();
-        for (DWORD bytes : {DWORD{240}, DWORD{320}}) {
+        for (DWORD bytes : {DWORD{240}, DWORD{320}, DWORD{960}}) {
             for (unsigned batch : {1u, 3u, static_cast<unsigned>(WriteDepth)}) {
-                for (size_t samples : {size_t{1}, size_t{180}, size_t{240}, size_t{480}}) {
+                for (size_t samples : {size_t{1}, size_t{180}, size_t{240}, size_t{480}, size_t{1300}}) {
                     closing_queue(bytes, batch, false, samples);
                     closing_queue(bytes, batch, true, samples);
                 }
@@ -188,7 +188,7 @@ int main() {
             for (DWORD returned : {DWORD{0}, DWORD{2}, bytes - 2, bytes + 2})
                 rejected_completion(bytes, returned);
         }
-        std::puts("240/320 B render queues: PCM order, accounting, closing ACK, interruption, stop and partial completion checks passed");
+        std::puts("240/320/960 B render queues: PCM order, accounting, closing ACK, interruption, stop and partial completion checks passed");
         return 0;
     } catch (std::exception const& error) {
         std::printf("media self-test FAILED: %s\n", error.what());
