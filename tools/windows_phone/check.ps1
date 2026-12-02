@@ -19,6 +19,12 @@ try {
         & cmd.exe /d /c "call `"$envScript`" >nul && cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /O2 /MT /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I`"$PSScriptRoot`" `"$src`" /Fe:$name.exe /link /INCREMENTAL:NO windowsapp.lib OneCore.lib crypt32.lib setupapi.lib ksuser.lib user32.lib"
         if ($LASTEXITCODE) { throw "$name build failed" }
     }
+    # The headset switch scripts run under Windows PowerShell 5.1; parse them there.
+    foreach ($name in 'headset_switch.ps1', 'install_headset_switch.ps1') {
+        $path = (Join-Path $PSScriptRoot $name).Replace("'", "''")
+        & powershell.exe -NoProfile -NonInteractive -Command "`$e=`$null; [void][Management.Automation.Language.Parser]::ParseFile('$path',[ref]`$null,[ref]`$e); if (`$e) { `$e | ForEach-Object { `$_.Message }; exit 1 }"
+        if ($LASTEXITCODE) { throw "$name does not parse in Windows PowerShell" }
+    }
     & '.\media_selftest.exe'
     if ($LASTEXITCODE) { throw 'media self-test failed' }
     $wsl = @('-d', 'DenwaMate-Ubuntu-26.04', '-u', 'user', '--exec')
@@ -31,6 +37,8 @@ set -eu
 umask 077
 b=$HOME/_temp/DenwaMate
 export DENWAMATE_RUNTIME="$b/.sortie-env/runtime" PYTHONPATH="$1/..:$1" PYTHONDONTWRITEBYTECODE=1
+# Desk checks must never switch the real headset.
+export DENWAMATE_HEADSET_SWITCH=0
 py="$b/.sortie-env/python/bin/python"
 exe="$2/lifecycle_peer.exe"
 run() {
@@ -43,6 +51,7 @@ run() {
     fi
     rm -rf -- "$t"
 }
+run "$1/check_headset_switch.py"
 run "$1/check_peer.py"
 run "$1/check_exchange.py" "$exe"
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3

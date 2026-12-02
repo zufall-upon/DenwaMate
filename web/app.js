@@ -1480,6 +1480,14 @@ let phoneAvailable = false;
 let phoneWaiting = false;
 let phoneLastSkip = null;
 let phoneRouteCan = null;
+let phoneHeadset = null;
+function phoneHeadsetText() {
+  if (!phoneHeadset) return "";
+  if (phoneHeadset.error === "headset-off-failed") return "ヘッドセットのハンズフリーを自動でOFFにできませんでした。通話音声がPCに回らない場合があります。";
+  if (phoneHeadset.error === "headset-restore-failed") return "ヘッドセットのハンズフリーを元に戻せませんでした。デバイスマネージャーで確認してください。";
+  if (phoneHeadset.active) return "待受中は " + phoneHeadset.devices.join("・") + " のハンズフリーをOFFにしています（通話用マイクは使えません。音楽は聞けます）。";
+  return "";
+}
 // Phone call view from the live reception status (display only).
 let phoneCall = null, phoneLastCall = null, phoneRestart = false;
 const phoneCallActiveStates = ["waiting-incoming", "greeting", "mock-ai", "preparing", "human", "handoff-failed", "ending"];
@@ -1608,10 +1616,10 @@ function phoneStatusView() {
   const previousCall = phoneLastCall ? "直前の通話（" + new Date(phoneLastCall.started).toLocaleTimeString("ja-JP", {hour: "2-digit", minute: "2-digit"}) +
     "・" + phoneClock(phoneLastCall.ended - phoneLastCall.started) + "）\n" + phoneCallText(phoneLastCall) : "";
   if (setupPhase === "starting" && phoneWaiting && phoneRouteCan === false) return {title: "待受中（音声がつながらない可能性があります）",
-    next: "Windowsが「このスマホの通話音声をPCへ回せない」と判定しています（他のBluetoothヘッドセットのハンズフリー接続などで起きます）。AIは応答しますが、音声がつながらない場合があります。状態が変わるとここが自動で切り替わります。",
+    next: "Windowsが「このスマホの通話音声をPCへ回せない」と判定しています（他のBluetoothヘッドセットのハンズフリー接続などで起きます）。AIは応答しますが、音声がつながらない場合があります。状態が変わるとここが自動で切り替わります。" + phoneHeadsetText(),
     detail: [phoneSkipText(), previousCall].filter(Boolean).join("\n\n"), warning: true};
-  if (setupPhase === "starting" && phoneWaiting) return {title: phoneRouteCan === true ? "スマホの着信を待っています（AI応答可能）" : "スマホの着信を待っています", next: "先に自分で出た通話にはAIは応答しません。停止は下の「取消・待受を停止」から。",
-    detail: [phoneSkipText(), previousCall].filter(Boolean).join("\n\n"), warning: !!phoneLastSkip, open: !!previousCall};
+  if (setupPhase === "starting" && phoneWaiting) return {title: phoneRouteCan === true ? "スマホの着信を待っています（AI応答可能）" : "スマホの着信を待っています", next: "先に自分で出た通話にはAIは応答しません。停止は下の「取消・待受を停止」から。" + phoneHeadsetText(),
+    detail: [phoneSkipText(), previousCall].filter(Boolean).join("\n\n"), warning: !!phoneLastSkip || !!phoneHeadset?.error, open: !!previousCall};
   if (setupPhase === "starting") return {title: "スマホ受付を準備しています", next: "待受表示に変わるまで発信せずお待ちください。", detail: phoneSkipText(), warning: !!phoneLastSkip};
   if (setupPhase === "running") return {title: "スマホ受付を処理しています", next: "この画面で応対と終了の状態を確認できます。"};
   if (setupPhase === "stopping") return {title: "停止を確認しています", next: "停止要求を送信しました。まだ停止完了ではありません。"};
@@ -1852,6 +1860,7 @@ function setupRender(status, ok = true) {
   if (typeof status.windows_phone_waiting === "boolean") phoneWaiting = status.windows_phone_waiting;
   phoneLastSkip = status.phone_last_skip && typeof status.phone_last_skip === "object" ? status.phone_last_skip : null;
   phoneRouteCan = typeof status.phone_route_can === "boolean" ? status.phone_route_can : null;
+phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" && Array.isArray(status.phone_headset.devices) ? status.phone_headset : null;
   phoneLastMedia = status.phone_last_media && typeof status.phone_last_media === "object" ? status.phone_last_media : null;
   phoneSessionError = status.phone_session_error && typeof status.phone_session_error === "object" ? status.phone_session_error : null;
   phoneLastOutcome = status.phone_last_outcome && typeof status.phone_last_outcome === "object" ? status.phone_last_outcome : null;

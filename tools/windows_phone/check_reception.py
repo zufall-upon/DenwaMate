@@ -131,6 +131,8 @@ exit $code
                             server.setup.phone_worker_factory=TestWorker()
                         else:
                             server.setup.phone_worker_factory=launch
+                    # Never switch the real headset from a desk check.
+                    server.setup.headset_switch = None
                     threading.Thread(target=server.serve_forever,daemon=True).start()
                     with connect(f"ws://127.0.0.1:{port}/setup",origin=f"http://127.0.0.1:{port}",proxy=None) as ui:
                         token=json.loads(ui.recv(timeout=3))["token"]

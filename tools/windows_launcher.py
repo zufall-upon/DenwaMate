@@ -113,6 +113,17 @@ def _stop_signal(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def restore_headset():
+    """Re-enable headset hands-free left off by an interrupted standby."""
+    try:
+        from windows_phone import headset_switch
+        switch = headset_switch.default()
+        if switch is not None and switch.restore() is not None:
+            print("ヘッドセットのハンズフリーを元に戻しました。", flush=True)
+    except Exception:
+        print("ヘッドセットのハンズフリーを元に戻せませんでした。デバイスマネージャーで確認してください。", flush=True)
+
+
 def main(argv=()):
     try:
         personal, port = launch_mode(argv)
@@ -121,6 +132,7 @@ def main(argv=()):
         return 2
 
     print("DenwaMateを起動しています。通話や有料接続は自動では始まりません。", flush=True)
+    restore_headset()
     print("終了するときは、先に画面で通話を終え、この窓でCtrl+Cを押してください。", flush=True)
     env = os.environ.copy()
     env["DENWAMATE_PORT"] = str(port)
@@ -213,6 +225,8 @@ def main(argv=()):
             result = 1
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        if server.poll() is not None:
+            restore_headset()
         try:
             server.stdout.close()
         except Exception:

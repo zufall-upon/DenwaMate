@@ -93,6 +93,11 @@ class TrialSetup:
         self.phone_worker_factory = None  # Only a trusted local supervisor can supply this; never a UI path.
         self.phone_package_status = "unconfirmed"
         self.phone_session = None
+        # Headset hands-free (HFP AG) off during real phone standby; None when
+        # not registered on this PC. Desk checks replace it with None.
+        from windows_phone import headset_switch
+        self.headset_switch = headset_switch.default()
+        self.phone_headset = None
         self.phone_test_ledger = None  # Explicit isolated nonbilling integration tests only.
         self.phone_capability = None
         self.phone_active_owner = None
@@ -276,6 +281,7 @@ class TrialSetup:
                                                   and self.phase=="starting" and not self.stop_event.is_set()),
                     "rearmed_binding": self.rearmed_binding if self.phase == "idle" else None,
                     "phone_last_skip": self.phone_last_skip,
+                    "phone_headset": self.phone_headset if self.phase == "starting" else None,
                     "phone_route_can": (getattr(self.phone_session, "route_can", None)
                                         if self.phone_session is not None and self.phase == "starting" else None),
                     "phone_session_error": getattr(self.phone_last_session, "error", None),
@@ -813,6 +819,20 @@ class TrialSetup:
                 self.mock.action_lock.release()
 
     def _run_phone_standby(self, args, key_input, connector, *options):
+        # Windows will not route a phone call to the PC while a headset is
+        # connected over Hands-Free. Turn registered headsets' hands-free off
+        # for the whole real standby (across calls) and always try to restore.
+        from windows_phone import headset_switch
+        from windows_phone.normal_policy import NormalWorker
+        switch = (self.headset_switch if connector is None and
+                  isinstance(args.incoming_phone_factory, NormalWorker) else None)
+        def report(state):
+            with self.lock:
+                self.phone_headset = state
+        with headset_switch.standby_guard(switch, report):
+            return self._run_phone_standby_calls(args, key_input, connector, *options)
+
+    def _run_phone_standby_calls(self, args, key_input, connector, *options):
         # Only the active owner's thread retains the submitted key until standby ends.
         # Each call gets a disposable reader and a fresh usage reservation.
         armed_key = key_input.key
