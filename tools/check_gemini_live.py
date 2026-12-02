@@ -11,8 +11,9 @@ import unittest
 
 from websockets.sync.server import serve
 
-from gemini_live import (APP_NOTE, DEFAULT_MODEL, DEFAULT_VOICE, PLAYBACK_BYTES_PER_SECOND, PLAYBACK_LEAD_SECONDS,
-                         Downsampler, GeminiLiveAdapter, function_declaration)
+from gemini_live import (APP_NOTE, DEFAULT_MODEL, DEFAULT_VOICE, GEMINI_STYLE, PLAYBACK_BYTES_PER_SECOND,
+                         PLAYBACK_LEAD_SECONDS, Downsampler, GeminiLiveAdapter, function_declaration)
+import voice_ai
 from voice_ai import LIVE_GREETING, RECEPTION_TOOL, reception_tool_for
 
 
@@ -121,6 +122,11 @@ class GeminiLiveTest(unittest.TestCase):
             self.assertEqual(setup["generationConfig"]["responseModalities"], ["AUDIO"])
             self.assertEqual(setup["generationConfig"]["speechConfig"]["voiceConfig"]["prebuiltVoiceConfig"]["voiceName"], DEFAULT_VOICE)
             self.assertTrue(setup["systemInstruction"]["parts"][0]["text"].startswith("日本語で短く電話受付をする。"))
+            self.assertTrue(setup["systemInstruction"]["parts"][0]["text"].endswith(GEMINI_STYLE))
+            # The style note is Gemini-only; the shared OpenAI rules are unchanged.
+            for shared in (voice_ai.RECEPTION_INSTRUCTIONS, voice_ai.PC_RECEPTION_INSTRUCTIONS,
+                           voice_ai.LIVE_CONVERSATION_INSTRUCTIONS, voice_ai.PC_CONVERSATION_INSTRUCTIONS):
+                self.assertNotIn("会話の姿勢", shared)
             self.assertEqual(setup["inputAudioTranscription"], {"languageCodes": ["ja-JP"]})
             self.assertIn("outputAudioTranscription", setup)
             self.assertNotIn("tools", setup)

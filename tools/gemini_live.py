@@ -50,6 +50,16 @@ TOKEN_FIELDS = ("promptTokenCount", "responseTokenCount", "totalTokenCount",
                 "cachedContentTokenCount", "toolUsePromptTokenCount", "thoughtsTokenCount")
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
 DELEGATION = "gemini-tools"
+# Gemini read the shared "do not promise transfer or notification" rule too
+# literally and refused curtly ("お伝えはできかねます") in a PC trial. The app
+# does keep the reception (purpose and message) for the owner to review, so
+# offering to take a message is truthful; delivery timing is still not promised.
+GEMINI_STYLE = ("\n会話の姿勢: 温かく自然な話し言葉で、相手の気持ちに沿って応対する。"
+    "取り次げない場合も断るだけで終えず、『ただいまお繋ぎできませんが、ご用件を承って記録いたします』のように、"
+    "用件や伝言を受付内容として記録できることを前向きに伝える。"
+    "記録した内容は担当者が後で確認できるが、確実に伝わることや連絡の時期は約束しない。"
+    "相手が困っていると言ったら、まず一言共感し、記録できる内容や折り返し先の確認など代わりにできることを提案する。"
+    "『できかねます』『ご了承ください』などの断り文句や定型の謝罪を繰り返さない。直接連絡するよう相手に求めて突き放さない。")
 # An app instruction sent as a text turn must not be taken for the caller.
 APP_NOTE = "【アプリからの指示。相手には聞こえていません】"
 
@@ -219,7 +229,7 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
         reception = reception_instructions(pc_fixed, live_greeting)
         instructions = ("日本語で短く電話受付をする。" +
                         (PC_CONVERSATION_INSTRUCTIONS if pc_fixed else LIVE_CONVERSATION_INSTRUCTIONS) + reception +
-                        (reception_policy(pc_fixed) if structured else ""))
+                        (reception_policy(pc_fixed) if structured else "") + GEMINI_STYLE)
         setup = {
             "model": "models/" + model,
             "generationConfig": {"responseModalities": ["AUDIO"],
