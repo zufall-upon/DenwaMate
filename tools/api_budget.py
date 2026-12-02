@@ -90,7 +90,10 @@ def phone_settings_approved(args):
             args.incoming_caller_source == "external-pcm" and args.incoming_external_consent is True and
             args.incoming_local_caller is True and args.incoming_browser_audio is False and
             args.incoming_managed_audio is False and args.personal_browser_grant is False and
-            args.external_cost_confirmed is False and args.incoming_private_proxy is False and
+            args.external_cost_confirmed is False and
+            (args.incoming_private_proxy is False or
+             (args.incoming_private_proxy is True and getattr(args, 'voice_provider', 'openai') == 'openai' and
+              args.allow_backend_charges is True and args.backend_model == 'gpt-6-luna')) and
             args.incoming_technical_short is False and args.incoming_managed_response_stop is False and
             args.incoming_conversation_timed is False and args.incoming_live_capture_directory is None)
 
@@ -1487,10 +1490,12 @@ class BudgetLedger:
                     args.incoming_external_consent is not True or args.incoming_local_caller is not True or
                     args.incoming_browser_audio is not False or args.incoming_managed_audio is not False or
                     args.personal_browser_grant is not False or args.external_cost_confirmed is not False or
-                    args.budget_mode not in (None, PHONE_USER_OPERATION) or args.incoming_private_proxy is not False or
+                    args.budget_mode not in (None, PHONE_USER_OPERATION) or
+                    (args.incoming_private_proxy is not False and args.budget_mode != PHONE_USER_OPERATION) or
                     not self._phone_clear(directory, data, active)):
                 raise ValueError("phone usage reservation unavailable")
-            return self._begin_locked(directory, data, active, args.model, args.backend_model, external=True)
+            return self._begin_locked(directory, data, active, args.model, args.backend_model,
+                                      private_proxy=args.incoming_private_proxy, external=True)
         return self._locked(True, add, external=True)
 
     def admit_browser_user(self, args):

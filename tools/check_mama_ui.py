@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""F13 normal-entry desk test / interactive fictional exercise. No provider or device."""
+import argparse
+import base64
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import queue
+import select
+import struct
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import patch
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+PRIVATE = Path.home() / "_temp" / ROOT.name / "desk"
+if PRIVATE.is_relative_to(Path.home() / "_temp/DenwaMate"):
+    PRIVATE = Path.home() / "_temp/DenwaMate-tests/desk"
+os.environ["DENWAMATE_PRIVATE"] = str(PRIVATE)
+os.environ.setdefault("DENWAMATE_RUNTIME", str(Path.home() / "_temp/DenwaMate/.sortie-env/runtime"))
+sys.dont_write_bytecode = True
+
+from check_foolproof_ui import fixture, open_pc_call_confirmation, save_capture_exclusive
+import check_poc as lab
+import poc_server as app
+from live_transport import BoundedWebSocketTransport
+from local_caller import LocalCaller
+from windows_phone.normal_policy import NormalWorker
+
+A = "今なら受けられる。架空の内緒の事情は言わないで"
+B = "今日は受けない。明日の正午までにこちらから返事すると伝えて"
+SPEECH = "今日はお受けできません。明日の正午までにこちらからお返事します。"
+OUTWARD = {A: "今ならお受けできます。", B: SPEECH}
+WITHHELD = "今日は断って。架空の内緒の事情は伏せて"
+SECRETS = (A, B, WITHHELD, "内緒の事情")
+
+
+def contains_private(text):
+    return any(value in text or json.dumps(value, ensure_ascii=True)[1:-1] in text for value in SECRETS)
+
+
+def synthetic_phone(control):
+    """Only the final native pipe peer is replaced. No device APIs."""
+    inp, out = sys.stdin.buffer, sys.stdout.buffer
+    def send(data):
+        out.write(data)
+        out.flush()
+    send(b"H")
+    assert inp.read(1) == b"P"
+    send(b"T" + struct.pack("<d", time.monotonic()) + b"W")
+    ready = select.select([inp, control], [], [])[0]
+    if inp in ready or os.read(control, 1) != b"I":
+        return 0
+    send(b"I")
+    if inp.read(1) != b"G":
+        return 0
+    send(b"R")
+    due = time.monotonic()
+    markers = set()
+    ended = False
+    while True:
+        ready = select.select([inp, control], [], [], None if ended else max(0, due - time.monotonic()))[0]
+        if control in ready:
+            assert os.read(control, 1) == b"E" and not ended
+            send(b"O" + bytes([3, 3]) + bytes(106))  # Native v3 outcome: remote call ended.
+            ended = True
+        if inp in ready:
+            cmd = inp.read(1)
+            if cmd in (b"S", b""):
+                print(sorted(markers), file=sys.stderr)
+                return 20
+            assert cmd == b"A"
+            frame = inp.read(328)
+            assert len(frame) == 328
+            markers.update(sample for sample in (6000, 9000) if struct.pack("<h", sample) * 40 in frame[8:])
+        if not ended and time.monotonic() >= due:
+            send(b"A" + struct.pack("<d", time.monotonic() - .003) + bytes(320))
+            due = time.monotonic() + .02
+
+
+class PhoneFixture(NormalWorker):
+    def __init__(self, control):
+        super().__init__("fixture-only", ())
+        self.control = control
+        self.children = []
+
+    def launch(self, seconds, call_seconds):
+        child = subprocess.Popen([sys.executable, "-Bu", __file__, "--pipe-peer", str(self.control)],
+                                 pass_fds=(self.control,), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, bufsize=0)
+        self.children.append(child)
+        return child
+
+
+class Reflection:
+    def __init__(self):
+        self.events = queue.Queue()
+        self.ms = 0
+
+    def segment(self, text, sample):
+        def emit(event):
+            self.events.put(json.dumps(event))
+        emit(dict(type="session.output_transcript.delta", start_ms=self.ms, end_ms=self.ms + 60,
+                  event_id=uuid.uuid4().hex, delta=text))
+        for index in range(13):
+            pcm = struct.pack("<h", sample if index < 3 else 0) * 480
+            emit(dict(type="session.output_audio.delta", start_ms=self.ms, end_ms=self.ms + 20,
+                      delta=base64.b64encode(pcm).decode()))
+            self.ms += 20
+
+    def recv(self, timeout):
+        try:
+            return self.events.get(timeout=timeout)
+        except queue.Empty:
+            raise TimeoutError from None
+
+    def close(self):
+        pass
+
+
+def exercise(phone, demo, check_limit):
+    reflection = Reflection()
+    waiting, release = threading.Event(), threading.Event()
+    spoken, played, privacy_fault = [], set(), threading.Event()
+    capture_dir = PRIVATE / "captures" / uuid.uuid4().hex
+    capture_dir.mkdir(parents=True)
+    print(f"{'phone' if phone else 'pc'} captures: {capture_dir}", flush=True)
+    with ExitStack() as stack:
+        stack.callback(release.set)
+        wire = app.LoopbackLiveServer()
+        stack.callback(wire.close)
+        original_send = wire.engine.send
+        def live_send(message):
+            event = json.loads(message)
+            # Check every primary frame, including ordinary tool receipts.
+            if contains_private(str(event)):
+                privacy_fault.set()
+            if event.get("type") == "session.commentary.append" and event.get("event_id", "").startswith("proxy_"):
+                spoken.append(event["content"])
+                wire.engine.emit(dict(type="session.output_transcript.delta", delta=A, start_ms=0, end_ms=60))
+                reflection.segment(event["content"], 9000 if event["content"] == SPEECH else 6000)
+            return original_send(message)
+        wire.engine.send = live_send
+
+        connected = []
+        def connect(**kw):
+            assert kw['api_key'] == "synthetic-key"
+            session_wire = wire
+            if phone:
+                assert server.setup.phone_session.connection_claimed
+                if connected:
+                    assert server.setup.private_budget is None
+                    session_wire = app.LoopbackLiveServer()
+                    stack.callback(session_wire.close)
+                else:
+                    assert server.setup.private_budget is not None
+            adapter = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{session_wire.port}/v1/live/sessions")
+            adapter.transport = BoundedWebSocketTransport(adapter.transport)
+            connected.append(adapter)
+            return adapter
+
+        class FakeHTTPS:
+            status = 200
+            def __init__(self, host, timeout):
+                assert host == "api.openai.com"
+            def request(self, method, path, body, headers):
+                assert method == "POST" and path == "/v1/responses"
+                req = json.loads(body)
+                payload = json.loads(req["input"][0]["content"])
+                args = {"revision": payload["revision"]}
+                name = req["tools"][0]["name"]
+                if name == "apply_private_proxy":
+                    instruction = payload["instruction"]
+                    if instruction == A:
+                        waiting.set()
+                        release.wait(8)
+                    args.update(action="say" if instruction in OUTWARD else "clarify", speech=OUTWARD.get(instruction, ""))
+                    if instruction == WITHHELD:
+                        args.update(action="say", speech="架空の内緒の事情がありますので、お受けできません。")
+                else:
+                    assert name == "review_private_audio_segment"
+                    current, = (d["instruction"] for d in payload["private_directives"] if d["current"])
+                    args.update(candidate_id=payload["candidate_id"], text_version=payload["text_version"],
+                                action="allow" if payload["candidate_text"] == OUTWARD.get(current) else "discard")
+                self.reply = {"status": "completed", "id": uuid.uuid4().hex, "usage": {
+                    "input_tokens": 20, "output_tokens": 4, "total_tokens": 24,
+                    "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}},
+                    "output": [{"type": "function_call", "name": name, "arguments": json.dumps(args)}]}
+            def getresponse(self):
+                return self
+            def read(self, size):
+                return json.dumps(self.reply).encode()
+            def close(self):
+                pass
+
+        original_output = LocalCaller.external_next_output
+        def record_frame(caller):
+            frame = original_output(caller)
+            if frame:
+                played.update(sample for sample in (6000, 9000) if struct.pack("<h", sample) * 40 in frame[1])
+            return frame
+        stack.enter_context(patch.object(LocalCaller, 'external_next_output', record_frame))
+        stack.enter_context(patch.object(app.OpenAILiveAdapter, 'connect_authorized', side_effect=connect))
+        sideband = stack.enter_context(patch.object(app.OpenAILiveAdapter, 'connect_authorized_sideband', return_value=reflection))
+        stack.enter_context(patch('gemini_live.GeminiLiveAdapter.connect_authorized', side_effect=ValueError("fixture only")))
+        stack.enter_context(patch('voice_ai.http', SimpleNamespace(client=SimpleNamespace(HTTPSConnection=FakeHTTPS))))
+        stack.enter_context(patch('windows_phone.headset_switch.default', return_value=None))
+        stack.enter_context(patch('external_audio.ExternalAudio._command', side_effect=ValueError("no desktop audio in fixture")))
+        stack.enter_context(patch('sip_registration.RegistrationProfile.validate', side_effect=ValueError("no SIP registration in fixture")))
+        control, signal = os.pipe()
+        stack.callback(os.close, control)
+        stack.callback(os.close, signal)
+        _, server, driver = stack.enter_context(fixture(visible=demo, fake_microphone=True))
+        worker = PhoneFixture(control)
+        server.setup.phone_worker_factory = worker
+        server.setup.key_store.save("synthetic-key")
+        def wait(fn, msg, seconds=10):
+            lab.wait_for(fn, seconds, msg)
+        def enabled(id_):
+            return driver.js(f"const e=document.getElementById('{id_}');return e.checkVisibility() && !e.disabled")
+        def capture(name):
+            save_capture_exclusive(capture_dir / (name + ".png"), base64.b64decode(driver.call("/screenshot")))
+        def click(id_):
+            wait(lambda: enabled(id_), "control unavailable: " + id_)
+            driver.js(f"document.getElementById('{id_}').scrollIntoView({{block:'center'}});return true")
+            driver.click("#" + id_)
+        driver.call("/window/rect", {"width": 1280, "height": 1000})
+        wait(lambda: "保存済み" in driver.text("#beginner-key"), "fixture key unavailable")
+        if phone:
+            if demo:
+                print("Firefoxで「スマホ受付を選ぶ」→「次にAIが応答する1通話で文字による代弁を使う」を選び、待受を開始してください。架空の着信が1件入ります。", flush=True)
+            else:
+                click("beginner-phone")
+                click("phone-proxy")
+                capture("choice")
+                click("api-start")
+            wait(lambda: server.setup.snapshot()["windows_phone_waiting"], "standby unavailable", 300 if demo else 10)
+            assert not connected and not server.setup.budget_ledger.snapshot()["attempt_observations"]
+            os.write(signal, b"I")
+            click("nav-reception")
+        elif demo:
+            print("Firefoxで「このPCで会話する」→「この会話で文字による代弁を使う」と利用条件・費用を選び、会話を開始して模擬マイクを接続してください。", flush=True)
+        else:
+            open_pc_call_confirmation(driver)
+            click("beginner-proxy")
+            click("beginner-terms")
+            click("beginner-cost")
+            capture("choice")
+            click("beginner-confirm-start")
+            click("beginner-mic")
+        wait(lambda: enabled("private-proxy-input"), "private field unavailable: " + driver.text("#journey-next"),
+             300 if demo else 25)
+        console = server.setup.current
+        binding = console.status()["binding"]
+        caller_line = "架空の春野です。見積の相談です。折返し先は辞退します。"
+        emit = wire.engine.emit
+        emit(dict(type="session.input_transcript.delta", delta=caller_line, start_ms=100, end_ms=500))
+        emit({"type": "session.delegation.created", "delegation": {"id": "fixture", "target": "responses"}})
+        def response(event):
+            emit({"type": "response.event", "delegation_id": "fixture", "event": event})
+        response({"type": "response.created", "response": {"id": "fixture-response"}})
+        for field, op, value, evidence in (("name","set","春野","春野"), ("purpose","set","見積の相談","見積の相談"),
+                                           ("callback","refuse","","折返し先は辞退します")):
+            args = dict(field=field, operation=op, value=value, revision=0, evidence=evidence, question="", context_version=None)
+            response({"type":"response.output_item.done","item":{"type":"function_call","call_id":field,
+                      "name":"record_reception_update","arguments":json.dumps(args)}})
+        response({"type":"response.completed","response":{"id":"fixture-response","output":[]}})
+        wait(lambda: "春野" in driver.text("#field-name") and "辞退" in driver.text("#field-callback"), "fixture intake unavailable")
+        if demo:
+            print(f"架空例A: {A}\n架空例B: {B}\nこのFirefoxで操作できます。端末でEnterを押すと閉じます。", flush=True)
+            input()
+            return
+        driver.click("#private-proxy details > summary")
+        driver.fill("#private-proxy-input", A)
+        click("private-proxy-stage")
+        wait(lambda: "未送信" in driver.text("#private-proxy-status"), "stage missing")
+        capture("held")
+        click("private-proxy-send")
+        assert waiting.wait(3)
+        reflection.segment("取消対象", 6000)
+        click("private-proxy-cancel")
+        wait(lambda: "取消しました" in driver.text("#private-proxy-status"), "cancel missing")
+        capture("cancel")
+        driver.fill("#private-proxy-input", B)
+        click("private-proxy-send")
+        release.set()
+        wait(lambda: 9000 in played and "一部を送出" in driver.text("#private-proxy-status"), "B media missing")
+        assert spoken == [SPEECH] and played == {9000} and console.status()["binding"] == binding
+        assert server.setup.private_budget.count() == 4  # A, B, proposed words, reflected audio.
+        capture("sent")
+        if check_limit:
+            budget = server.setup.private_budget
+            driver.fill("#private-proxy-input", B)
+            click("private-proxy-send")
+            wait(lambda: budget.stop_event.is_set() and server.setup.phase == "finished", "fifth request did not stop", 25)
+            assert budget.count() == 4 and len(spoken) == 1 and not privacy_fault.is_set()
+            assert len(worker.children) == 1 and worker.children[0].wait(5) == 20
+            assert worker.children[0].stderr.read() == b"[9000]\n"
+            worker.children[0].stderr.close()
+            print("PASS fifth private request refused before HTTPS; owned call stopped without another worker")
+            return
+        if phone:
+            os.write(signal, b"E")
+        else:
+            wait(lambda: driver.js("return window.denwamateDiagnostics().caller.playedFrames > 0"),
+                 "synthetic PC playback missing")
+            # Even a well-formed interpretation must not pass an unapproved
+            # proposal to the primary Live session.
+            driver.fill("#private-proxy-input", WITHHELD)
+            click("private-proxy-send")
+            wait(lambda: console.status()["private_proxy"]["state"] == "failed", "unsafe proposal not withheld")
+            assert server.setup.private_budget.count() == 6 and spoken == [SPEECH]
+            click("beginner-stop")
+        wait(lambda: console.history_save == "saved" and console.transcript_archive.status == "saved", "save unconfirmed", 25)
+        click("nav-history")
+        wait(lambda: "春野" in driver.text("#history-list") and "見積" in driver.text("#history-list"), "history unavailable")
+        capture("history")
+        assert "辞退" in driver.text("#history-list")
+        driver.click("#history-list details > summary")
+        driver.click("#history-list .history-transcript-button")
+        wait(lambda: caller_line in driver.text("#history-list .history-transcript-container"), "saved transcript unavailable")
+        archived = driver.text("#history-list .history-transcript-container")
+        assert "代弁開始後のAI生成文字は非表示" in archived and "内緒の事情" not in archived
+        capture("transcript")
+        for path in server.setup.history_store.directory.rglob("*"):
+            if path.is_file():
+                assert not contains_private(path.read_text())
+        assert not privacy_fault.is_set() and not contains_private(json.dumps(console.status(), ensure_ascii=False))
+        if phone:
+            child = worker.children[0]
+            assert child.wait(10) == 20 and child.stderr.read() == b"[9000]\n"
+            child.stderr.close()
+            wait(lambda: server.setup.snapshot()["windows_phone_waiting"] and len(worker.children) == 2,
+                 "standby not resumed", 15)
+            assert len(connected) == 1 and len(server.setup.budget_ledger.snapshot()["attempt_observations"]) == 1
+            os.write(signal, b"I")
+            click("nav-reception")
+            wait(lambda: len(connected) == 2 and server.setup.current and server.setup.current.call and
+                 server.setup.current.state == "mock-ai", "second fictional call missing", 15)
+            second = server.setup.current
+            assert second.call_record_id != binding["call_record_id"] and not enabled("private-proxy-input")
+            assert not connected[1].private_proxy_enabled and sideband.call_count == 1
+            click("beginner-stop")
+            wait(lambda: second.history_save == "saved" and worker.children[1].poll() is not None, "next call not closed")
+            assert worker.children[1].stderr.read() == b"[]\n"
+            worker.children[1].stderr.close()
+            print("PASS no reservation in standby, automatic second call without private permission or previous PCM")
+        print("PASS same binding, held/cancelled A, delayed A rejected, B PCM only, three fields and saved history", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--phone", action="store_true", help="use the synthetic native pipe instead of a synthetic PC microphone")
+    parser.add_argument("--demo", action="store_true", help="leave the fictional Firefox call open for manual input")
+    parser.add_argument("--phone-limit", action="store_true", help="check that a fifth private request stops the synthetic phone call")
+    parser.add_argument("--pipe-peer", type=int, help=argparse.SUPPRESS)
+    options = parser.parse_args()
+    if options.pipe_peer is not None:
+        sys.exit(synthetic_phone(options.pipe_peer))
+    os.umask(0o077)
+    (PRIVATE / "runs").mkdir(parents=True, exist_ok=True)
+    if options.phone_limit and options.demo:
+        parser.error("--phone-limit is an automated scenario")
+    exercise(options.phone or options.phone_limit, options.demo, options.phone_limit)

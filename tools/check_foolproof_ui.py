@@ -81,15 +81,17 @@ def fixture_history(directory):
 
 
 @contextmanager
-def fixture(setup_connector=None):
+def fixture(setup_connector=None, *, visible=False, fake_microphone=False):
     require_firefox_fixture()
     with fixture_directory() as (run, state):
         history = fixture_history(run / "history")
         for name in ("profiles", "tmp", "cache", "config", "data"):
             (run / name).mkdir()
-        env = {**os.environ, "MOZ_HEADLESS": "1", "TMPDIR": str(run / "tmp"),
+        env = {**os.environ, "TMPDIR": str(run / "tmp"),
                "XDG_CACHE_HOME": str(run / "cache"), "XDG_CONFIG_HOME": str(run / "config"),
                "XDG_DATA_HOME": str(run / "data")}
+        if not visible:
+            env["MOZ_HEADLESS"] = "1"
         driver = Driver(lab.reserve_port(socket.SOCK_STREAM))
         console = app.Console(run, mock_transport="websocket")
         process = None
@@ -110,9 +112,11 @@ def fixture(setup_connector=None):
                 lab.wait_for(ready, 10, "owned geckodriver not ready")
                 capabilities = driver.request("/session", {"capabilities": {"alwaysMatch": {
                     "browserName": "firefox", "webSocketUrl": True, "moz:firefoxOptions": {
-                        "binary": "/snap/firefox/current/usr/lib/firefox/firefox", "args": ["-headless"],
+                        "binary": "/snap/firefox/current/usr/lib/firefox/firefox", "args": [] if visible else ["-headless"],
                         "prefs": {"media.volume_scale": "0.0", "datareporting.policy.dataSubmissionEnabled": False,
-                                  "toolkit.telemetry.enabled": False, "network.captive-portal-service.enabled": False}}}}})
+                                  "toolkit.telemetry.enabled": False, "network.captive-portal-service.enabled": False,
+                                  "media.navigator.streams.fake": fake_microphone,
+                                  "media.navigator.permission.disabled": fake_microphone}}}}})
                 driver.session = capabilities["sessionId"]
                 driver.bidi_url = capabilities["capabilities"]["webSocketUrl"]
                 port = lab.reserve_port(socket.SOCK_STREAM)

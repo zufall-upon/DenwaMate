@@ -4853,6 +4853,12 @@ if __name__ == "__main__":
                                         self.assertEqual(before['version'], 6)
                                         self.assertEqual(next(iter(before['private_journals'].values()))['max_calls'], 4)
                                         self.assertTrue(request('reset')['ok'])
+                                    # The old price observation may cover that legacy attempt.
+                                    # It cannot price the later, different normal model.
+                                    ledger.reconcile(self.aggregate_fixture(ledger, period_end='2026-11-18T00:00:00Z',
+                                                                           observed_at='2026-11-18T00:00:00Z'))
+                                # The spent one-off grant above retains its historical model.
+                                values['model'] = 'gpt-live-1.1'
                                 prepared = request('prepare', settings=values)
                                 self.assertTrue(prepared['ok'])
                                 values['private_proxy'] = not selected
@@ -4899,9 +4905,6 @@ if __name__ == "__main__":
                                     invalid['version'] = 6
                                     with self.assertRaises(ValueError):
                                         api_budget._validate(invalid)
-                                    stamp = '2026-11-18T00:00:01Z'
-                                    with patch('api_budget._now', return_value=datetime(2026, 11, 18, 0, 0, 1, tzinfo=timezone.utc)):
-                                        ledger.reconcile(self.aggregate_fixture(ledger, period_end=stamp, observed_at=stamp))
                                     transfer = self.root / 'normal-observations.json'
                                     digest, count = budget_transfer.export_transfer(ledger, transfer)
                                     imported = api_budget.BudgetLedger(self.root / 'normal-import')
@@ -4909,6 +4912,10 @@ if __name__ == "__main__":
                                     reread = json.loads((imported.directory / 'ledger.json').read_text())
                                     self.assertEqual(reread['version'], 7)
                                     self.assertEqual(reread['private_journals'], journals)
+                                    stamp = '2026-11-18T00:00:01Z'
+                                    with patch('api_budget._now', return_value=datetime(2026, 11, 18, 0, 0, 1, tzinfo=timezone.utc)):
+                                        with self.assertRaisesRegex(ValueError, 'aggregate attempts not established'):
+                                            ledger.reconcile(self.aggregate_fixture(ledger, period_end=stamp, observed_at=stamp))
                         finally:
                             server.shutdown()
                             thread.join(3)

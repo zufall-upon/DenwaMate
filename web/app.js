@@ -1719,6 +1719,9 @@ function syncProviderKeyState() { setupKeyState = selectedProvider() === "gemini
 function applyProvider(provider, persist = true) {
   provider = provider === "gemini" ? "gemini" : "openai";
   const d = providerDefaults[provider];
+  if (provider !== selectedProvider() || provider === "gemini") {
+    $("beginner-proxy").checked = $("phone-proxy").checked = $("api-private-proxy").checked = false;
+  }
   $("api-provider").value = provider;
   $("api-model").value = d.model; $("api-voice").value = d.voice; $("api-backend").value = "responses";
   $("api-backend-model").value = d.backendModel || d.model;
@@ -1912,7 +1915,7 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
       status.browser_user_budget : status.budget;
   const oldTrial = setupBudget?.mode === "external-self-confirmation";
   $("beginner-call-conditions").textContent =
-    (oldTrial ? "gpt-live-1" : "gpt-live-1.1") + " / harema、受付処理 gpt-6-luna、出力上限1024。" +
+    (oldTrial ? "gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。" : providerDefaults[selectedProvider()].text) +
     (oldTrial ? "この単回試験は接続後の会話300秒・usage420秒で停止を要求します。" :
       setupBudget?.mode === "browser-user-operation" ? "通常利用では会話時間・応答回数の上限を設けません。" :
       "時間条件は設定を確認してください。") +
@@ -1956,6 +1959,15 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("legacy-elapsed").hidden = $("legacy-usage").hidden = normalPhone;
   document.body.dataset.phoneNormal = String(normalPhone);
   const gemini = selectedProvider() === "gemini";
+  const proxyConsent = "非公開の指示と必要な会話文字をOpenAI Responsesへ送信し、同じLive通話に音声確認用の接続を追加します。別途料金がかかります。";
+  $("beginner-proxy").disabled = gemini || !editable || setupBudget?.mode !== "browser-user-operation";
+  $("beginner-proxy-note").textContent = gemini ? "Geminiには代弁用の音声審査経路がありません。通常の会話は使えます。" :
+    setupBudget?.mode !== "browser-user-operation" ? "この試験モードでは通常受付の代弁を選べません。" : proxyConsent;
+  $("phone-proxy").disabled = !normalPhone || !editable || !phoneAvailable || gemini ||
+    $("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna";
+  $("phone-proxy-note").textContent = gemini ? "Geminiのスマホ受付では代弁を使えません。" :
+    `${proxyConsent} 次の1通話のみ。指示の解釈・審査は合計4回までで、超過時は接続を停止します。`;
+  if ($("phone-proxy").disabled) $("phone-proxy").checked = false;
   const phoneBackend = $("api-backend").value === "responses" ?
     (gemini ? "受付内容の整理：同じGeminiモデル" : `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}`) :
     $("api-backend").value === "client" ? "追加の受付backendなし" : "受付backend未選択";
@@ -2023,7 +2035,7 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   const responses = $("api-backend").value === "responses";
   $("api-backend-model").disabled = !editable || !responses;
   $("api-backend-consent").disabled = !editable || !responses;
-  $("api-private-proxy").disabled = !editable || !responses;
+  $("api-private-proxy").disabled = !editable || !responses || gemini;
   $("api-external-consent").disabled = !editable || !["external-pcm", "browser-pcm"].includes($("api-source").value);
   const pjsip = $("api-source").value === "pjsip", pjsipPrepared = setupPhase === "prepared" && !!setupPjsipBinding;
   $("sip-fields").hidden = !pjsip && !pjsipPrepared;
@@ -2228,7 +2240,8 @@ $("api-check").onclick = () => {
       settings.usage = phoneSeconds("phone-usage");
       settings.spec_reviewed = settings.live_consent = settings.phone_cost_consent;
       settings.backend_consent = settings.phone_cost_consent && settings.backend === "responses";
-      settings.private_proxy = settings.technical_short = settings.managed_response_stop = false;
+      settings.private_proxy = !$("phone-proxy").disabled && $("phone-proxy").checked;
+      settings.technical_short = settings.managed_response_stop = false;
     }
   }
   if (settings.source === "browser-pcm") { settings.source = "external-pcm"; settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = false; settings.browser_audio = true; if (!setupTestBackend) { settings.budget_mode = setupBudget?.mode === "external-self-confirmation" ? "external-self-confirmation" : "browser-user-operation"; settings.external_cost_confirmed = $("api-external-cost-confirmed").checked; } }
@@ -2305,7 +2318,7 @@ $("beginner-phone").onclick = () => {
 $("beginner-start").onclick = () => {
   if ($("beginner-start").disabled) return;
   beginnerCancelled = false; beginnerError = "";
-  $("beginner-terms").checked = $("beginner-cost").checked = false;
+  $("beginner-proxy").checked = $("beginner-terms").checked = $("beginner-cost").checked = false;
   $("beginner-result").hidden = true; $("beginner-confirm").hidden = false;
   renderJourney();
 };
@@ -2337,7 +2350,8 @@ $("beginner-confirm-start").onclick = () => {
   shortTimingPrevious = {};
   // The beginner route never inherits a previous detailed-mode opt-in.
   // Private instructions and their sideband require a separate explicit choice.
-  $("api-private-proxy").checked = false;
+  $("api-private-proxy").checked = selectedProvider() === "openai" && !$("beginner-proxy").disabled && $("beginner-proxy").checked;
+  $("beginner-proxy").checked = false;
   $("api-technical-short").checked = $("api-managed-stop").checked = false;
   $("api-use-saved").checked = setupKeyState === "saved" && !$("api-key").value.trim();
   $("api-spec").checked = $("api-external-consent").checked = $("beginner-terms").checked;

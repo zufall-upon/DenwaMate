@@ -9,6 +9,7 @@ import sys
 sys.dont_write_bytecode = True
 import argparse
 import copy
+import hashlib
 from collections import deque
 from contextlib import ExitStack
 import ipaddress
@@ -372,7 +373,9 @@ class IncomingConsole(app.Console):
                   "recovery_capable": bool(available and getattr(peer, 'reflection_selected', False) and
                                            getattr(peer, 'reflection', None) is not None and
                                            not peer.reflection.stopped.is_set())}
-        if not available or call["bridge"].poll() is not None:
+        if available and peer.ai.review_private_proposals and not result['recovery_capable']:
+            result['available'] = False
+        if not result['available'] or call["bridge"].poll() is not None:
             return result
         try:
             parts = lab.send_control(call["control_port"], "RPROXYSTATUS " + self.reception_identity).split(":")
@@ -410,6 +413,8 @@ class IncomingConsole(app.Console):
             prefix = self.reception_identity + " "
             control = lambda value: lab.send_control(call["control_port"], value)
             if action in {"proxy-stage", "proxy-send"}:
+                if adapter.review_private_proposals and not self.proxy_status(call, peer)['recovery_capable']:
+                    raise ValueError("private review unavailable")
                 if action == "proxy-send" and (adapter._pending_reception or
                         any(state["response"] is not None for state in adapter.delegations.values())):
                     raise ValueError("backend busy; private instruction not sent")
@@ -483,6 +488,27 @@ class IncomingConsole(app.Console):
         try:
             response = adapter._private_response_create(request)
             proposal = voice_ai.private_proxy_result(response, revision)
+            if proposal['action'] == 'say' and adapter.review_private_proposals:
+                # Check the proposed public words before they can become Live
+                # context (and thus input to ordinary reception tools).
+                with self.lock:
+                    if self.call is not call or self.cancel.is_set() or self.reception_identity != identity:
+                        return
+                    state = self.proxy_status(call, call['ai'])
+                    if state['revision'] != revision or state['state'] != 'sent' or not state['recovery_capable']:
+                        return
+                    directives = list(self._proxy_private_context)
+                speech = proposal['speech']
+                if any(d['instruction'].strip() == speech.strip() for d in directives):
+                    raise ValueError('private instruction echoed')
+                version = hashlib.sha256(speech.encode('utf-8')).hexdigest()
+                review = voice_ai.private_audio_review_request(adapter.private_response_model, revision, 1, version,
+                    speech, speech, adapter.visible_transcript_view()['fragments'], directives)
+                review['instructions'] += (' これはLiveに渡す前の発言案です。案自体ではなくcurrentの本人指示を基準に、'
+                                           '意思・条件・期限・約束の欠落や追加、指示文や私的理由の混入があればdiscard。')
+                decision = voice_ai.private_audio_review_result(adapter._private_response_create(review), revision, 1, version)
+                if decision != 'allow':
+                    raise ValueError('private proposal withheld')
             with adapter._pending_lock:
                 if adapter.private_proxy_proposal is not None:
                     adapter.private_proxy_proposal(proposal)
@@ -1368,11 +1394,7 @@ class IncomingConsole(app.Console):
                 dispatching = False
                 reflected = getattr(ai, 'reflection', None)
                 control = lambda command: lab.send_control(control_port, command.split(' ', 1)[0] + ' ' + identity + ' ' + command.split(' ', 1)[1])
-                if reflected is not None:
-                    status = lab.send_control(control_port, f"RPROXYSTATUS {identity}").split(':')
-                    recovering = len(status) in {5, 6} and status[4] == '1'
-                else:
-                    recovering = False
+                recovering = reflected is not None
                 context = ai.ai.visible_transcript_view()['fragments'] if recovering else []
                 private_context = list(self._proxy_private_context) if recovering else []
                 def review(rev, candidate_id, text_version, intent, candidate_text, transcript):
@@ -1394,6 +1416,8 @@ class IncomingConsole(app.Console):
                         if lab.send_control(control_port, f"RPROXYDISPATCH {identity} {revision}") != "proxy:dispatching":
                             raise ValueError("private proxy dispatch rejected")
                         dispatching = True
+                        if ai.ai.review_private_proposals:
+                            ai.ai.private_output_pending = True
                         ai.ai.send({"type": "session.commentary.append", "event_id": "proxy_" + uuid.uuid4().hex,
                                      "delegation_id": None, "content": args["speech"]})
                         if reflected is not None:
@@ -2697,20 +2721,12 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             adapters.append(adapter)
             adapter.managed_response_stop = managed_stop
             if private_budget is not None:
-                adapter.private_response_create = voice_ai.PrivateResponsesTransport(
-                    api_key, reserve=private_budget.reserve, settle=private_budget.settle, managed_stop=managed_stop)
-                if not callable(adapter.private_reflection_connect) and connector_kind != 'injected-test':
-                    sideband_key = [api_key]
-                    def connect_reflection(session_id):
-                        if not sideband_key:
-                            raise RuntimeError('sideband already attempted')
-                        captured_key = sideband_key.pop()
-                        try:
-                            return voice_ai.OpenAILiveAdapter.connect_authorized_sideband(
-                                session_id, api_key=captured_key, allow_network=True)
-                        finally:
-                            del captured_key
-                    adapter.private_reflection_connect = connect_reflection
+                adapter.configure_private_services(api_key, private_budget, managed_stop,
+                                                   allow_sideband=connector_kind != 'injected-test')
+            if (normal_phone or browser_user_operation) and args.incoming_private_proxy:
+                if not callable(adapter.private_reflection_connect) or not callable(adapter.private_response_create):
+                    raise ValueError('private review route unavailable')
+                adapter.review_private_proposals = True
             del api_key
         except Exception as error:
             try:
@@ -2780,7 +2796,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                        on_connected=connected if conversation_timed or unlimited else None,
                        unlimited_conversation=unlimited,
                        reception_audit=getattr(args, "incoming_reception_audit", False) is True,
-                       private_proxy_admitted=(private_budget is not None or
+                       private_proxy_admitted=(private_budget is not None or (normal_phone and args.incoming_private_proxy) or
                            (connector_kind == 'injected-test' and managed_stop is not None)),
                        cleanup_deadline=deadline if short else None)
         if short:

@@ -1921,6 +1921,7 @@ class LiveContractTests(unittest.TestCase):
         console = object.__new__(IncomingConsole)
         console.lock, console.action_lock = threading.RLock(), threading.Lock()
         console.call, console.endpoint = None, None
+        console.closed, console.cancel = False, threading.Event()
         console.resources = {"ai": SimpleNamespace(ai=ai, completion_observation=lambda: {
             'live_input_voiced_frames': 0, 'live_input_last_voiced': None})}
         console.technology, console.live_mode = "Local", True

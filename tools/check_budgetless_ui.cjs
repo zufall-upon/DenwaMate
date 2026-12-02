@@ -21,6 +21,7 @@ class Element {
     this.disabled = /\bdisabled\b/.test(attributes);
     this.hidden = /\bhidden\b/.test(attributes);
     this.dataset = {};
+    this.style = {};
     this.classList = {toggle() {}, add() {}, remove() {}};
     this.listeners = {};
     this.textContent = "";
@@ -33,6 +34,8 @@ class Element {
   setAttribute() {}
   getAttribute() { return ""; }
   scrollIntoView() {}
+  closest() { return this; }
+  querySelector() { return new Element("summary"); }
 }
 function createFixtureDocument() {
   const elements = new Map();
@@ -107,7 +110,7 @@ assert.match(html, /合計最大4回/);
 assert.match(html, /観測用接続を1本追加/);
 const privateGuidance = html.match(/<p class="small">([^<]*合計最大4回[^<]*)<\/p>/);
 assert(privateGuidance, "private instruction guidance must be present");
-assert.match(privateGuidance[1], /通常のブラウザ通話では私的指示の判断と取消後の音声審査に試験用の回数上限を設けません。/);
+assert.match(privateGuidance[1], /通常のブラウザ通話では指示の解釈・発言案と音声の審査に試験用の回数上限を設けません。/);
 assert.match(privateGuidance[1], /旧単回試験ではこれらは合計最大4回です。/);
 for (const notice of ["65,536バイト", "1,024 token", "観測用接続を1本追加", "追加費用", "明示許可", "実APIでの復帰は未検証"]) {
   assert(privateGuidance[1].includes(notice), `missing private instruction notice: ${notice}`);
@@ -120,7 +123,7 @@ assert.match(sourceGuidance[1], /この固定録音では外線・電話機・�
 assert.match(sourceGuidance[1], /ブラウザの発信者マイクを選んだ場合、マイクの取得は選択とは別の明示操作です。/);
 for (const id of ["api-check", "api-start", "api-cancel", "stop", "hangup", "caller-microphone",
                   "history-refresh", "history-list", "conversation-list", "clear-transcript"]) $(id);
-assert.equal($("api-model").value, "gpt-live-1");
+assert.equal($("api-model").value, "gpt-live-1.1");
 assert.equal($("api-voice").value, "harema");
 assert.equal($("api-backend").value, "responses");
 assert.equal($("api-backend-model").value, "gpt-6-luna");
@@ -162,6 +165,7 @@ $("api-source").value = "phone-free";
 $("api-source").onchange();
 $("api-source").value = "browser-pcm";
 $("api-source").onchange();
+$("api-model").value = "gpt-live-1"; // The legacy confirmation grant uses its original model.
 assert.equal(setup.sent.length, beforeSourceSelection, "choosing a source must not prepare or start");
 assert.equal(microphoneRequests, 0, "choosing a source must not request the microphone");
 assert.equal($("api-check").disabled, true);
@@ -1291,6 +1295,13 @@ let normalCapture;
   assert.match(el("beginner-expiry").textContent, /有料.*アプリ外.*金額上限を保証しません/);
   assert.doesNotMatch(el("beginner-expiry").textContent, /期限|2026/);
   assert.doesNotMatch(el("beginner-cost-text").textContent, /30 USD|確認しました/);
+  el("beginner-proxy").checked = el("phone-proxy").checked = true;
+  el("api-provider").value = "gemini"; el("api-provider").onchange();
+  for (const id of ["beginner-proxy", "phone-proxy"]) {
+    assert.equal(el(id).disabled, true);
+    assert.equal(el(id).checked, false);
+  }
+  el("api-provider").value = "openai"; el("api-provider").onchange();
   el("beginner-start").click();
   assert.equal(el("beginner-confirm-start").disabled, true);
   el("beginner-terms").checked = true; el("beginner-terms").dispatch("input");

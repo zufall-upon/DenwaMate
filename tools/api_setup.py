@@ -512,7 +512,8 @@ class TrialSetup:
                     "external_audio_consent" in data or data.get("phone_audio_consent") is not True or
                     data.get("phone_cost_consent") is not True or
                     any(data.get(k) for k in ("budget_mode", "external_cost_confirmed", "managed_audio", "browser_audio", "nonbilling_fixed_greeting",
-                                               "private_proxy", "technical_short", "managed_response_stop", "live_audio_capture"))):
+                                               "technical_short", "managed_response_stop", "live_audio_capture")) or
+                    (data.get("private_proxy") and self.connector is not None)):
                 raise ValueError("phone worker or separate phone consent unavailable")
             data.pop("phone_cost_consent")
             data["external_audio_consent"] = data.pop("phone_audio_consent")
@@ -951,6 +952,9 @@ class TrialSetup:
                     return
             if not self._run(copy.copy(args), KeyInput(armed_key), connector, *options, repeat_phone=True):
                 return
+            # Standing permission to answer again is not permission to open
+            # another private sideband or charge for private instructions.
+            args.incoming_private_proxy = False
 
     def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None, personal=False, captured_mode=None, *, repeat_phone=False):
         managed = getattr(args, "incoming_managed_audio", False) is True
@@ -1062,7 +1066,7 @@ class TrialSetup:
                 if phone_factory is not None:
                     session = self.phone_session
                     def phone_connector(**kw):
-                        nonlocal budget_run_id
+                        nonlocal budget_run_id, private_budget
                         with self.lock:
                             if (connector is not self.connector or session is None or
                                     self.phone_session is not session or self.phone_active_owner is None or
@@ -1071,11 +1075,17 @@ class TrialSetup:
                             session.claim_connection()
                             if phone_ledger is not None:
                                 budget_run_id = phone_ledger.reserve_phone_connection(args)
+                                if args.incoming_private_proxy:
+                                    private_budget = api_budget.PrivateResponsesBudget(phone_ledger, budget_run_id, call_stop)
+                                    self.private_budget = private_budget
                         if connector is None:
                             if getattr(args, "voice_provider", "openai") == "gemini":
                                 from gemini_live import GeminiLiveAdapter
                                 return GeminiLiveAdapter.connect_authorized(**kw)
-                            return live_trial.OpenAILiveAdapter.connect_authorized(**kw)
+                            adapter = live_trial.OpenAILiveAdapter.connect_authorized(**kw)
+                            if private_budget is not None:
+                                adapter.configure_private_services(kw['api_key'], private_budget)
+                            return adapter
                         return connector(**kw)
                     if connector is None:
                         args.incoming_authorized_phone_connector = phone_connector
@@ -1132,12 +1142,16 @@ class TrialSetup:
                        "startup_diagnostic": clean_startup_diagnostic({"failure": "unknown"})}
         finally:
             if private_budget is not None:
-                self.stop_event.set()
+                if not repeat_phone or result is None or result.get('cleanup_running') is True:
+                    call_stop.set()
                 if result is None or result.get('cleanup_running') is not True:
                     try:
                         private_budget.seal()
                     except Exception:
                         pass  # finish atomically seals too; failures retain the pending intent.
+                with self.lock:
+                    if self.private_budget is private_budget:
+                        self.private_budget = None
             key_input.clear()
             if hasattr(args, "incoming_authorized_phone_connector"):
                 del args.incoming_authorized_phone_connector

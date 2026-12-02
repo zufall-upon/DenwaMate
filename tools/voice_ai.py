@@ -854,6 +854,8 @@ class OpenAILiveAdapter:
         self.reception_complete_hook = None
         self.private_proxy_proposal = None
         self.private_proxy_enabled = False
+        self.review_private_proposals = False
+        self.private_output_pending = False
         # Installed only by a separately admitted application-side Responses
         # capability. The ordinary Live connector does not provide one.
         self.private_response_create = None
@@ -1146,6 +1148,18 @@ class OpenAILiveAdapter:
         self.startup_diagnostic.mark("session_start_sent")
         self.state = "starting"
 
+    def configure_private_services(self, key, budget, managed_stop=None, *, allow_sideband=True):
+        self.private_response_create = PrivateResponsesTransport(
+            key, reserve=budget.reserve, settle=budget.settle, managed_stop=managed_stop)
+        if allow_sideband and not callable(self.private_reflection_connect):
+            def attach(session_id):
+                nonlocal key
+                if key is None:
+                    raise RuntimeError('sideband already attempted')
+                captured, key = key, None
+                return self.connect_authorized_sideband(session_id, api_key=captured, allow_network=True)
+            self.private_reflection_connect = attach
+
     def append_instructions(self, content, event_id):
         """Request context repair; neither this send nor its ack proves playback."""
         if self.state != "active" or not isinstance(content, str) or not content.strip() or not isinstance(event_id, str) or not event_id:
@@ -1226,8 +1240,13 @@ class OpenAILiveAdapter:
                 raise ValueError("Live event must be a JSON object")
             kind = event.get("type")
             if kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
+                # Primary output has no binding to released sideband PCM.
+                # Keep arrival/count semantics for history without publishing
+                # discarded, late or otherwise unverified provider text.
+                text = ("［代弁開始後のAI生成文字は非表示］" if
+                        kind == "session.output_transcript.delta" and self.private_output_pending else event["delta"])
                 item = VoiceEvent("caller_text" if "input_transcript" in kind else "assistant_text",
-                                  text=event["delta"], start_ms=event["start_ms"], end_ms=event["end_ms"],
+                                  text=text, start_ms=event["start_ms"], end_ms=event["end_ms"],
                                   received_after_gate=received_after_gate)
                 self.transcript_count += 1
                 item.arrival_sequence = self.transcript_count

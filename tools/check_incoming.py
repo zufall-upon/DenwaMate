@@ -4881,7 +4881,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                                  f"state={console.state}, failures={incoming_failures}") from None
                         lab.wait_for(lambda: console.call["ai"].input_sent > 3, 8, "synthetic caller PCM missing")
                         self.assertEqual(driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)"), number)
-                        self.assertEqual(owner_starts[-1][2:], ("browser-user-operation", "gpt-live-1",
+                        self.assertEqual(owner_starts[-1][2:], ("browser-user-operation", "gpt-live-1.1",
                             "harema", "gpt-6-luna", None, None, False, False, "external-pcm"))
                         return console
 
@@ -5061,7 +5061,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     remote_end(first)
                     lab.wait_for(lambda: "次の会話を始められます" in driver.text("#journey-state"),
                                  30, "normal first call did not rearm in the real UI")
-                    self.assertEqual(server.setup.snapshot()["result"]["reason"], "channel-ended")
+                    self.assertEqual(server.setup.snapshot()["result"]["reason"], "channel-ended", first.media_diagnostic)
                     self.assertEqual(first.summary["end_reason"], "channel-ended")
                     self.assertEqual(first.history_save, "saved")
                     self.assertFalse(first.media_fault_precedes_finish())
@@ -5831,6 +5831,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
         original_fields = dict(console.status()["fields"])
         private = "明日17時までに返事。理由は架空の私的事情なので言わないで"
         lab.wait_for(lambda: not driver.js("return document.querySelector('#private-proxy-input').disabled"), 5, "private controls unavailable")
+        driver.click("#private-proxy details > summary")
         fill(private)
         driver.click("#private-proxy-stage")
         lab.wait_for(lambda: state("pending") and "未送信" in driver.text("#private-proxy-status"), 5, "private stage missing")
@@ -5879,9 +5880,13 @@ class IncomingAcceptanceTests(unittest.TestCase):
         driver.click("#private-proxy-cancel")
         lab.wait_for(lambda: state("cancelled"), 5, "in-flight private cancellation missing")
         self.assertFalse(console.status()["private_proxy"]["uncertain"])
+        if reflection is not None:
+            # End the continuous fixture tone before the first reviewed phrase.
+            reflection.paused = True
+            time.sleep(.3)
         fill("明日17時までに返事")
         driver.click("#private-proxy-send")
-        lab.wait_for(lambda: state("requested") and "発話を要求" in driver.text("#private-proxy-status") and
+        lab.wait_for(lambda: state("reviewing" if reflection else "requested") and "発話を要求" in driver.text("#private-proxy-status") and
                      any(c.get("event_id", "").startswith("proxy_") for c in commands),
                      5, "private proposal not applied")
         utterances = [c["content"] for c in commands if c.get("event_id", "").startswith("proxy_")]
@@ -5893,6 +5898,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.assertNotIn("余分な本文", json.dumps(commands, ensure_ascii=False))
         self.assertNotIn("私的事情", json.dumps(utterances, ensure_ascii=False))
         resumed_frames = console.local_caller.received_frames
+        if reflection is not None:
+            reflection.segment('明日17時までにお返事いたします', 8000)
         lab.wait_for(lambda: console.local_caller.received_frames > resumed_frames, 3,
                      "same-call synthetic output did not resume")
         if reflection is not None:
@@ -6404,7 +6411,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                 first:r('#conversation-list li'), viewport:[innerWidth,innerHeight]};
                     """)
                     self.assertGreaterEqual(layout["conversation"]["y"], layout["state"]["bottom"])
-                    self.assertGreater(layout["reception"]["x"], layout["conversation"]["right"])
+                    self.assertGreater(layout["reception"]["y"], layout["conversation"]["bottom"])
                     self.assertGreater(layout["first"]["width"], 20)
                     self.assertLess(layout["first"]["bottom"], layout["viewport"][1])
                     self.assertNotIn("synthetic-key", driver.js("return document.body.innerText"))

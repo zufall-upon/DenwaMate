@@ -588,9 +588,9 @@ impl Session {
                     self.proxy_dispatched = true;
                     return "proxy:dispatching".into();
                 }
-                ("RPROXYRELEASE", 5) if self.proxy_state == "ready" && self.proxy_dispatched && self.proxy_tainted && self.proxy_reflected => {
-                    // The ordinary queue stays closed; each recovery segment
-                    // must be separately approved for this exact revision.
+                ("RPROXYRELEASE", 5) if self.proxy_state == "ready" && self.proxy_dispatched && self.proxy_reflected => {
+                    // Review even the first proxy utterance. A valid outward
+                    // intent does not identify the audio returned by Live.
                     self.proxy_state = "reviewing";
                     return "proxy:reviewing".into();
                 }
@@ -2070,7 +2070,7 @@ mod tests {
         assert!(s.command(&format!("RPROXYREASON {id} 1")).starts_with("proxy:sent:"));
         assert_eq!(s.command(&format!("RPROXYAPPLY {id} 1 say")), "proxy:ready");
         assert_eq!(s.command(&format!("RPROXYDISPATCH {id} 1")), "proxy:dispatching");
-        assert_eq!(s.command(&format!("RPROXYRELEASE {id} 1")), "proxy:requested");
+        assert_eq!(s.command(&format!("RPROXYRELEASE {id} 1")), "proxy:reviewing");
         assert_eq!(s.command(&format!("RPROXYCANCEL {id} 1")), "proxy:uncertain:2");
         assert_eq!(s.command(&format!("RPROXYSET {id} 2 {}", hex_encode("B"))), "proxy:pending:3");
         assert!(s.command(&format!("RPROXYREASON {id} 3")).starts_with("proxy:sent:"));

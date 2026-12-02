@@ -98,6 +98,8 @@ class GeminiSetupTest(unittest.TestCase):
                 "external_audio_consent": True, "browser_audio": True, "managed_audio": False,
                 "budget_mode": api_budget.BROWSER_USER_OPERATION, "external_cost_confirmed": True,
                 "provider": "gemini", "gemini_paid": False}
+        with self.assertRaises(ValueError):
+            self.setup.prepare("owner", {**data, "private_proxy": True})
         self.setup.prepare("owner", data)
         args, key_input = self.setup.prepared[0], self.setup.prepared[1]
         self.assertEqual(args.voice_provider, "gemini")
@@ -111,6 +113,7 @@ class GeminiSetupTest(unittest.TestCase):
     def test_rejected_gemini_settings(self):
         self.setup.save_key({"key": GEMINI_KEY, "provider": "gemini"})
         cases = {
+            "private review unavailable": phone(private_proxy=True),
             "paid tier not confirmed": phone(gemini_paid=False),
             "different structuring model": phone(backend_model="gpt-6-luna"),
             "outside phone reception": {k: v for k, v in phone(source="phone-free").items()
