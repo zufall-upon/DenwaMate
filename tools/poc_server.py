@@ -1927,7 +1927,12 @@ def _serve_console(console, port, setup=None, history_store=None):
                             with caller.external_lock:
                                 caller.external_counts["output_forwarded"] += 1
                                 caller.last_external_output = time.monotonic()
-                            next_output = max(next_output + 0.02, time.monotonic() + 0.019)
+                            # Keep the 20 ms schedule. Asterisk delivers output at
+                            # exactly 20 ms; resetting to "now + 19 ms" after every
+                            # late iteration discarded that lateness, so sending
+                            # drifted below real time and the 8-frame queue
+                            # overflowed. Catch up at most 100 ms, then resync.
+                            next_output = max(next_output + 0.02, time.monotonic() - 0.1)
                 if caller.external_gated:
                     ws.send(json.dumps({"type": "stopped"}))
             except Exception as error:

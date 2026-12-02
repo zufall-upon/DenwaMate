@@ -250,7 +250,11 @@ exit $code
                                       "end_status":rows[-1].get("end_status"),"launches":len(launches),
                                       "external_failed":caller.external_failed,"fault":caller.first_external_fault is not None,
                                       "session_error":server.setup.snapshot().get("phone_session_error"),
-                                      "phase":server.setup.phase,"attempts":len(attempts)},default=str))
+                                      "phase":server.setup.phase,"attempts":len(attempts),
+                                      "external_counts":dict(caller.external_counts)},default=str))
+                                # The WSL output pacer must keep up with Asterisk's 20 ms
+                                # frames; a drifting schedule overflows the 8-frame queue.
+                                assert caller.external_counts["output_overflow"] <= 1, "WSL output pacing fell behind"
                                 return
                             if selection:
                                 caller=console.local_caller
