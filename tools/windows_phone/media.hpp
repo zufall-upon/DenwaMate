@@ -75,13 +75,14 @@ inline constexpr DWORD PreferredFrame = 640, MaxAlignmentMask = 4095;
 inline constexpr size_t ReadDepth = 8;
 // Render writes kept queued for the same reason; one write advanced only once
 // per driver period, so WSL output backed up and stalled the relay pipe.
-inline constexpr size_t WriteDepth = 8;
-// Observed HFP wideband stream: one 7.5 ms packet (120 samples at 16 kHz)
-// completes each request, but the published framing chose 80 samples, so a
-// third of every packet was dropped. Capture requests are sized to hold whole
-// packets (DataUsed reports what actually arrived); render requests carry
-// exactly one packet of audio.
-inline constexpr DWORD CaptureBytes = 960, RenderBytes = 240;
+// Four 30 ms writes keep about 120 ms queued (eight 10 ms writes kept 80 ms).
+inline constexpr size_t WriteDepth = 4;
+// Keep capture sizing unchanged. A KS PCM request is not a proven SCO/mSBC
+// packet boundary. Real-call aggregates fit "request PCM duration + ~2.5 ms"
+// per completion for render 240 B (10.04 ms), render 320 B (12.54 ms) and
+// capture 960 B (32.7 ms). That is a hypothesis from three runs, not a driver
+// contract. Candidate: render 960 B = 30 ms, predicted ~92% of real time.
+inline constexpr DWORD CaptureBytes = 960, RenderBytes = 960;
 inline constexpr ULONGLONG MediaMs = 30000, ControlMs = 2000, CleanupMs = 4000;
 inline constexpr ULONGLONG ReadStallMs = 2000; // Trial continuity limit, not a service timing assumption.
 inline constexpr uint64_t MaxPcmBytes = 16000ULL * 2 * 30;
@@ -682,8 +683,9 @@ struct Session {
         Packet& packet = slot ? rx : tx;
         packet.Allocate(f);
         if (!packet.Aligned()) return Fail("buffer-alignment-unknown", ERROR_INVALID_DATA);
-        auto& extra = slot ? extra_rx : extra_tx;
-        for (auto& more : extra) {
+        // Read and write queues may differ in depth (distinct array types).
+        for (size_t i = 1; i < (slot ? ReadDepth : WriteDepth); ++i) {
+            Packet& more = slot ? Rx(i) : Tx(i);
             more.Allocate(f);
             if (!more.Aligned()) return Fail("buffer-alignment-unknown", ERROR_INVALID_DATA);
         }
