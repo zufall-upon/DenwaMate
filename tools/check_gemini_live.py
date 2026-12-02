@@ -98,7 +98,6 @@ class GeminiLiveTest(unittest.TestCase):
             ws.send(json.dumps(content, ensure_ascii=False).encode("utf-8"))  # Binary JSON frame.
             ws.send(json.dumps({"toolCall": {"functionCalls": [{"id": "call-1", "name": "record_reception_update", "args": {}}]}}))
             seen["tool"] = recv_json(ws)
-            seen["instructions"] = recv_json(ws)
             ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [
                 {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": b64(pcm(1, 2, 3))}}]}}}))
             ws.send(json.dumps({"goAway": {"timeLeft": "10s"}}))
@@ -144,12 +143,12 @@ class GeminiLiveTest(unittest.TestCase):
             response = server.wait("tool")["toolResponse"]["functionResponses"]
             self.assertEqual([(r["id"], r["response"]) for r in response], [("call-1", {"error": "not available"})])
 
+            # An instruction note is acknowledged locally and never becomes a
+            # Gemini client turn (which would interrupt and restart the reply).
             ai.append_instructions("確認してください", "event-1")
             ack = ai.receive(5)
             self.assertEqual((ack.kind, ack.client_event_id), ("instructions_ack", "event-1"))
-            turn = server.wait("instructions")["clientContent"]
-            self.assertEqual(turn["turns"][0]["parts"][0]["text"], APP_NOTE + "確認してください")
-            self.assertTrue(turn["turnComplete"])
+            self.assertIn("instruction note kept local for Gemini", ai.delegation_diagnostics)
 
             ai.stop_audio()
             self.assertFalse(ai.append_audio(audio_in))

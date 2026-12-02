@@ -155,7 +155,20 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
                 "response": json.loads(item["output"])}]}}
         elif kind == "response.create":
             return  # Gemini resumes the turn itself after the toolResponse.
-        elif kind in {"session.commentary.append", "session.instructions.append"}:
+        elif kind == "session.instructions.append":
+            # OpenAI treats this as an instruction note. In Gemini every client
+            # turn interrupts current speech and starts a new reply (official
+            # reference), which repeated and cut answers in a PC trial. These
+            # reminders target the OpenAI delegation; the Gemini system
+            # instruction already holds the reception policy. Keep them local.
+            content = event.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("instruction content required")
+            self.delegation_diagnostics.append("instruction note kept local for Gemini")
+            self._events.append(VoiceEvent("instructions_ack", client_event_id=event.get("event_id")))
+            return
+        elif kind == "session.commentary.append":
+            # An explicit request to speak now; interrupting is intended.
             content = event.get("content")
             if not isinstance(content, str) or not content.strip():
                 raise ValueError("instruction content required")
@@ -164,9 +177,6 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
         else:
             raise ValueError("unsupported Live command for Gemini")
         self.transport.send(json.dumps(payload, ensure_ascii=False))
-        if kind == "session.instructions.append":
-            # Local send success only; Gemini sends no acknowledgement.
-            self._events.append(VoiceEvent("instructions_ack", client_event_id=event.get("event_id")))
 
     def start(self, *, model=DEFAULT_MODEL, voice=DEFAULT_VOICE, backend_model=None, live_greeting=False,
               private_proxy_enabled=False):
