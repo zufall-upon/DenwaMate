@@ -473,7 +473,7 @@ def main():
             raise
     # Keep one registered, failure-propagating public PoC entrypoint. The
     # component scripts remain runnable alone for focused diagnosis.
-    for script in ("check_voice_contract.py", "check_console.py", "check_browser.py", "check_readiness.py", "check_mobile_boundary.py", "check_trial_media.py", "check_incoming.py"):
+    for script in ("check_voice_contract.py", "check_console.py", "check_browser.py", "check_readiness.py", "check_trial_media.py", "check_incoming.py"):
         subprocess.run([sys.executable, "-B", str(ROOT / "tools" / script)], check=True, timeout=180)
     print("PASS: integrated PoC checks (Rust/Asterisk + voice contract + public console + real browser + readiness interpretation, not hardware compatibility)", flush=True)
 

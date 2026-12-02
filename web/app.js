@@ -781,6 +781,7 @@ function renderJourney(s = lastStatus) {
   };
   $("beginner-start").hidden = stoppable || reviewBeforeStart || problem || !$("beginner-confirm").hidden;
   $("beginner-start").disabled = !connected || !setupToken || !s || stoppable || reviewBeforeStart || problem;
+  $("beginner-phone").disabled = !connected || !setupToken || !s || stoppable || reviewBeforeStart || problem || !$("beginner-confirm").hidden;
   $("settings-pc-start").disabled = $("beginner-start").hidden || $("beginner-start").disabled;
   const detachedIncoming = incoming && ["greeting", "mock-ai", "preparing", "human", "handoff-failed", "incoming-media-lost", "ending", "ended", "fault"].includes(s?.state) && !targetStoppable;
   $("beginner-stop").hidden = !stoppable || foreignPreparation || detachedIncoming;
@@ -850,6 +851,7 @@ function renderJourney(s = lastStatus) {
     !hasKey ? "先にキーの設定が必要です。" : !ready ? "画面と現在の試験状態を確認してください。" :
     "両方を確認してから開始できます。";
   let state = "会話はまだ始まっていません", next = "未対応の用件は受付履歴で確認できます。PCでの確認は設定から始められます。", tone = "neutral";
+  let phoneStandbyDisplayed = false;
   if (!connected || !setupToken) {
     state = "画面との接続を確認できません";
     next = "接続が切れても会話が終わったとは限りません。画面を開き直して状態を確認してください。";
@@ -973,6 +975,10 @@ function renderJourney(s = lastStatus) {
       const startNote = setupTestBackend ? "詳細設定の「非課金のローカル試験を開始」を押すまで接続しません。" :
         "詳細設定の「今回1回だけ実API試験を開始」を押すまで接続しません。マイクの取得はその後の別操作です。";
       next = (canStartPrepared ? startNote + " " : "") + preparedNext();
+    } else if (phoneNormal() && phoneWaiting && setupPhase === "starting" && !setupBusy && !active) {
+      state = "スマホの着信を待っています";
+      next = "着信ごとにPCへの転送可否を確認し、転送できない場合は応答しません。";
+      phoneStandbyDisplayed = true;
     } else {
       state = "接続・準備中です"; next = "準備が終わるまでお待ちください。中止できます。";
     }
@@ -995,13 +1001,16 @@ function renderJourney(s = lastStatus) {
     next = `${warning}別の開始前の準備も保持されています。この模擬通話は「模擬体験を停止する」で停止できます。準備は中止しません。準備の開始・取消は準備した画面で行ってください。`;
   }
   if (endUnconfirmed && $("end-recheck-feedback").textContent) next = "終了は未確認です。";
+  const phoneView = phoneStatusView();
+  if (phoneView) {state = phoneView.title; next = phoneView.next; if (phoneView.warning) tone = "warning";}
   $("journey-state").textContent = state;
   $("journey-next").textContent = next;
   document.body.dataset.journeyTone = tone;
-  $("activity-banner").hidden = !stoppable;
+  $("activity-banner").hidden = !stoppable && !phoneView?.warning;
   $("activity-state").textContent = state;
-  $("activity-detail").textContent = callerDisconnected || mockPreparationOverlap || handoffFailed || mediaProcessesStopped || preparationUnconfirmed || preparationFailed ||
+  $("activity-detail").textContent = phoneView ? phoneView.next : callerDisconnected || mockPreparationOverlap || handoffFailed || mediaProcessesStopped || preparationUnconfirmed || preparationFailed ||
     beginnerCancelRequested || setupPhase === "stopping" || s?.state === "ending" ? next :
+    phoneStandbyDisplayed ? `${next} 画面を切り替えても待受は続きます。` :
     setupPhase === "prepared" ? (active ?
       "準備と別のお試しの状態を確認してください。画面を切り替えても準備は中止されません。" :
       "この準備では会話はまだ始まっていません。画面を切り替えても準備は中止されません。") :
@@ -1087,6 +1096,7 @@ function placeStopControl() {
 }
 function showWorkspace(view) {
   if (!["reception", "history", "settings"].includes(view)) return;
+  if (document.body.dataset.workActive !== "true") document.body.dataset.phoneSetup = "false";
   document.body.dataset.view = view;
   const audioHome = view === "reception" ? $("journey") : $("call-panel");
   const audioBefore = view === "reception" ? $("recent-reception") : document.querySelector("#call-panel .media-details");
@@ -1464,16 +1474,205 @@ function dotsRender() {
 }
 const sipInputs = ["sip-registrar", "sip-registrar-port", "sip-user", "sip-password", "sip-client-host", "sip-bind", "sip-media", "sip-identify", "sip-expiration", "sip-client-user", "sip-client-port", "sip-port", "sip-rtp-port", "sip-consent"];
 const setupInputs = ["api-key", "api-model", "api-voice", "api-backend", "api-backend-model", "api-elapsed", "api-usage", "api-spec", "api-live-consent", "api-backend-consent", "api-private-proxy", "api-technical-short", "api-managed-stop", "api-source", "api-external-consent", "api-external-cost-confirmed", ...sipInputs];
+let phoneAvailable = false;
+let phoneWaiting = false;
+let phoneLastSkip = null;
+let phoneRouteCan = null;
+let phoneLastMedia = null;
+let phoneSessionError = null;
+let phoneLastOutcome = null;
+let phonePackage = "unconfirmed";
+const phoneNormal = () => $("api-source").value === "windows-phone" && !setupTestBackend;
+
+function phoneFailureView(result) {
+  const f = result?.phone_failure;
+  const apis = {1: "登録の照合・接続", 2: "対象回線の取得", 3: "着信一覧の判定",
+    4: "着信方向の確定", 5: "同じ着信の保持", 6: "未応答の受話判断", 7: "同じ呼の状態照合",
+    8: "音声転送可否", 9: "AcceptIncomingAsync", 10: "受話直前の保持呼照合",
+    11: "GetAllActivePhoneCallsAsync の呼出し", 12: "OperationStatus", 13: "AllActivePhoneCalls / Size / GetAt",
+    14: "GetPhoneCallInfo", 15: "PhoneCallInfo.LineId", 16: "PhoneCall.Status", 17: "PhoneCall.CallId",
+    18: "PhoneCallInfo.CallDirection", 19: "AllActivePhoneCalls", 20: "一覧の Size", 21: "一覧の GetAt",
+    22: "GetAllActivePhoneCallsAsync の完了取得"};
+  const conditions = {1: "Windowsが一覧取得の成功を返しませんでした", 2: "一覧に呼の実体がありません",
+    3: "対象と異なる回線の呼を検出しました", 4: "終了していない呼を複数検出しました",
+    5: "呼の識別子を取得できませんでした", 6: "すでに対象外とした呼を再検出しました",
+    7: "呼の状態が着信中ではありませんでした", 8: "呼の方向が着信ではありませんでした",
+    9: "呼の一覧を取得できませんでした"};
+  const states = {0: "Lost（状態喪失）", 1: "Incoming（着信中）", 2: "Dialing（発信中）",
+    3: "Talking（通話中）", 4: "Held（保留中）", 5: "Ended（終了）"};
+  const directions = {0: "Unknown（不明）", 1: "Incoming（着信）", 2: "Outgoing（発信）"};
+  let reason = "停止原因を特定できる情報がありません。";
+  const lines = [];
+  if (f && Object.hasOwn(apis, f.stage)) {
+    lines.push("処理：" + apis[f.stage]);
+    if (f.kind === "condition_rejected" && Object.hasOwn(conditions, f.condition)) {
+      reason = conditions[f.condition] + "。";
+      lines.push("分類：取得結果による停止（Windows例外ではありません）");
+    } else if (f.kind === "winrt_exception" || (!f.version && /^0x[0-9A-F]{8}$/.test(f.hresult || ""))) {
+      reason = apis[f.stage] + "でWindowsがエラーを返しました。";
+      lines.push("分類：Windows API例外");
+    } else if (f.kind === "unknown_exception") {
+      reason = apis[f.stage] + "で種類不明の例外が発生しました。";
+      lines.push("分類：不明な例外（HRESULTなし）");
+    } else {
+      reason = "停止した処理は記録されていますが、停止条件・実際の値は未記録です。";
+      lines.push("分類：未特定。処理名だけでAPI失敗とは断定できません。");
+    }
+    if (/^0x[0-9A-F]{8}$/.test(f.hresult || "")) lines.push("HRESULT：" + f.hresult);
+    for (const [key, label, names] of [["call_status", "最後に取得した呼状態", states],
+      ["direction", "取得した方向", directions], ["row_count", "一覧の全行数", {}],
+      ["nonended_seen", "停止までに確認した未終了の呼数", {}], ["operation_status", "Windows操作結果値", {}]]) {
+      if (Number.isInteger(f[key])) lines.push(`${label}：${Object.hasOwn(names, f[key]) ? names[f[key]] : f[key]}`);
+    }
+  }
+  if (result?.connection_attempts === 0) lines.push("AI接続：0回（AI接続前に停止）");
+  lines.push(result?.phone_cleanup_confirmed === true ? "受付処理の停止：確認済み" : "通話の終了・後片付け：未確認");
+  return {reason, detail: lines.join("\n")};
+}
+function phoneSkipText() {
+  const k = phoneLastSkip;
+  if (!k) return "";
+  const routes = {1: "音声をPCへ回せる（Can）", 2: "音声をPCへ回せない（Cannot）", 3: "判定不明（Unknown）", 4: "判定不能（Unsafe）"};
+  const seens = {1: "着信中", 2: "通話中（本人が応答）", 3: "終了", 4: "別の呼・状態変化", 5: "状態不明"};
+  const reasons = {"route-unavailable": "PCへ音声を回せないと判定したため応答しませんでした",
+    "user-or-end": "応答前に本人の応答または着信終了を検出したため応答しませんでした",
+    "other": "応答条件がそろわなかったため応答しませんでした"};
+  return `直前の着信（${k.at || "時刻不明"}）：${reasons[k.reason] || "応答しませんでした"}。\n音声経路：${routes[k.route] || "未判定"}\n最後の呼状態：${seens[k.seen] || "未取得"}`;
+}
+function phoneMediaText() {
+  const m = phoneLastMedia;
+  if (!m) return "";
+  const steps = {30: "通話中への移行待ち", 31: "通話中にならなかった", 32: "音声経路の確認", 33: "音声経路が想定外",
+    34: "PCへ音声を回せるかの確認", 35: "通話中の再確認", 36: "音声経路のPC切替要求", 37: "PC切替の完了待ち", 38: "音声デバイスの接続"};
+  const seens = {1: "着信中", 2: "通話中", 3: "終了", 4: "別の呼・状態変化", 5: "状態不明"};
+  const audios = {1: "不明（Unknown）", 2: "PC側（Local）", 3: "スマホ側（Remote）"};
+  const lines = ["受話後、音声をPCへつなぐ前に停止しました。", "停止箇所：" + (steps[m.stage] || "番号 " + m.stage)];
+  if (m.hresult) lines.push("Windowsエラー：" + m.hresult);
+  if (Number.isInteger(m.seen)) lines.push("呼の状態：" + (seens[m.seen] || m.seen));
+  if (Number.isInteger(m.audio)) lines.push("音声経路：" + (audios[m.audio] || m.audio));
+  if (m.media_status && m.media_status !== "not-started") lines.push("音声デバイス：" + m.media_step + " / " + m.media_status + (m.media_error ? " (" + m.media_error + ")" : ""));
+  return lines.join("\n");
+}
+function phoneStatusView() {
+  const failed = setupPhase === "finished" && setupResult?.phone_start_failed === true;
+  if (!phoneNormal() && !failed) return null;
+  if (failed) {
+    const failure = phoneFailureView(setupResult);
+    return {title: "スマホ受付が停止しました", next: failure.reason + " 追加発信はせず、この画面の停止情報を確認してください。",
+      detail: failure.detail, warning: true};
+  }
+  if (!setupToken) return {title: "DenwaMateとの接続が切れています", next: "DenwaMateを起動し、この画面を開き直してください。通話の終了は未確認です。", warning: true};
+  if (setupFailure && setupPhase === "idle") return {title: "設定確認に失敗しました", next: "設定が受け付けられていません。待受は開始していません。下の結果詳細を確認してください。", detail: $("api-status").textContent, warning: true};
+  if (setupPhase === "starting" && phoneWaiting && phoneRouteCan === false) return {title: "待受中（音声がつながらない可能性があります）",
+    next: "Windowsが「このスマホの通話音声をPCへ回せない」と判定しています（他のBluetoothヘッドセットのハンズフリー接続などで起きます）。AIは応答しますが、音声がつながらない場合があります。状態が変わるとここが自動で切り替わります。",
+    detail: phoneSkipText(), warning: true};
+  if (setupPhase === "starting" && phoneWaiting) return {title: phoneRouteCan === true ? "スマホの着信を待っています（AI応答可能）" : "スマホの着信を待っています", next: "先に自分で出た通話にはAIは応答しません。停止は下の「取消・待受を停止」から。", detail: phoneSkipText(), warning: !!phoneLastSkip};
+  if (setupPhase === "starting") return {title: "スマホ受付を準備しています", next: "待受表示に変わるまで発信せずお待ちください。", detail: phoneSkipText(), warning: !!phoneLastSkip};
+  if (setupPhase === "running") return {title: "スマホ受付を処理しています", next: "この画面で応対と終了の状態を確認できます。"};
+  if (setupPhase === "stopping") return {title: "停止を確認しています", next: "停止要求を送信しました。まだ停止完了ではありません。"};
+  if (setupPhase === "finished") return {title: setupResult?.finalization === "unconfirmed" ? "終了状態を確認できません" : "受付処理が終了しました",
+    next: "「終了結果を確認して戻る」で結果を確認してください。", detail: [phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
+      (phoneLastOutcome.media_error ? "（エラー " + phoneLastOutcome.media_error + "）" : "") +
+      "\n経過 " + (phoneLastOutcome.elapsed_ms / 1000).toFixed(1) + "秒・受信ブロック " + phoneLastOutcome.reads +
+      "・送信ブロック " + phoneLastOutcome.writes + "・受信サンプル " + phoneLastOutcome.samples : "", phoneSessionError ? "受付処理（PC側）のエラー：" + phoneSessionError.type + " " + (phoneSessionError.message || "") + (phoneSessionError.where ? "（" + phoneSessionError.where + "）" : "") +
+      (phoneSessionError.during ? "\n先に起きたエラー：" + phoneSessionError.during.type + " " + (phoneSessionError.during.message || "") + (phoneSessionError.during.where ? "（" + phoneSessionError.during.where + "）" : "") : "") +
+      (phoneSessionError.trace ? "\n経過（秒）：" + Object.entries(phoneSessionError.trace).map(([k, v]) => k + "=" + v).join(" / ") : "") : "", phoneMediaText(), $("api-status").textContent].filter(Boolean).join("\n\n"), warning: setupResult?.finalization === "unconfirmed"};
+  if (setupBusy) return {title: "設定を確認しています", next: "完了までお待ちください。まだ待受は開始していません。"};
+  if (setupPhase === "prepared") return {title: $("api-start").disabled ? "待受を開始できません" : "設定確認済みです",
+    next: $("api-start").disabled ? $("api-start-reason").textContent : "「スマホ受付の待受を開始」を押してください。"};
+  return {title: "待受はまだ開始していません", next: missingSetup().length ? "必要な入力：" + missingSetup().join("、") : "「スマホ受付の待受を開始」を押してください。"};
+}
+function renderPhoneStatus() {
+  const view = phoneStatusView();
+  $("phone-state-card").hidden = !view;
+  if (!view) return;
+  $("phone-state-title").textContent = view.title;
+  $("phone-state-next").textContent = view.next;
+  $("phone-state-detail").textContent = view.detail || "";
+  $("phone-state-details").hidden = !view.detail;
+  $("phone-state-details").open = !!view.warning && !!view.detail;
+  $("phone-state-card").dataset.warning = String(!!view.warning);
+}
+
+const phoneTimingKey = "denwamate.normal-phone-timing.v1";
+const phoneAnswerKey = "denwamate.phone-answer-wait.v1";
+const validAnswerWait = value => Number.isInteger(value) && value >= 1 && value <= 60;
+const answerWait = () => $("phone-answer-wait").validity.badInput ? NaN : Number($("phone-answer-wait").value);
+try {
+  const saved = localStorage.getItem(phoneAnswerKey);
+  if (saved !== null && validAnswerWait(Number(saved))) $("phone-answer-wait").value = saved;
+} catch (_) { /* The visible default remains usable without browser storage. */ }
+const phoneMaxSeconds = 4294952.295; // Native DWORD milliseconds, less the retirement reserve.
+const validPhoneSeconds = value => Number.isFinite(value) && value >= 0 && value <= phoneMaxSeconds;
+const phoneSeconds = id => $(id).validity.badInput ? NaN : Number($(id).value);
+function phoneLimitText(id) {
+  const seconds = phoneSeconds(id);
+  return !validPhoneSeconds(seconds) ? "入力を確認" : seconds === 0 ? "上限なし" : `${seconds}秒`;
+}
+function restorePhoneTiming() {
+  try {
+    const raw = localStorage.getItem(phoneTimingKey);
+    if (raw === null) {
+      $("phone-timing-feedback").textContent = "保存された時間設定はありません。";
+      return;
+    }
+    const data = JSON.parse(raw);
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        Object.keys(data).sort().join(",") !== "elapsed,usage,version" || data.version !== 1 ||
+        !validPhoneSeconds(data.elapsed) || !validPhoneSeconds(data.usage)) throw new Error("invalid saved timing");
+    $("phone-elapsed").value = data.elapsed === 0 ? "" : String(data.elapsed);
+    $("phone-usage").value = data.usage === 0 ? "" : String(data.usage);
+    $("phone-timing-details").open = false;
+    $("phone-timing-feedback").textContent = "このブラウザに保存した時間を表示しています。同意は毎回必要です。";
+  } catch (_) {
+    $("phone-timing-feedback").textContent = "保存した時間を読み取れません。前の制限は復元されていないので、同意する前に今回の設定を確認してください。";
+  }
+}
+function clearPhoneConsent() {
+  if (phoneNormal() && setupPhase === "idle") $("phone-audio").checked = $("phone-cost").checked = false;
+}
+restorePhoneTiming();
+$("phone-answer-wait").addEventListener("input", () => {
+  clearPhoneConsent();
+  $("phone-answer-feedback").textContent = "変更は未保存です。";
+  setupRender({phase: setupPhase});
+});
+$("phone-answer-save").onclick = () => {
+  if (!phoneNormal() || setupPhase !== "idle" || setupBusy || !phoneAvailable) return;
+  const value = answerWait();
+  if (!validAnswerWait(value)) { $("phone-answer-feedback").textContent = "1〜60の整数を入力してください。"; return; }
+  try {
+    localStorage.setItem(phoneAnswerKey, String(value));
+    $("phone-answer-feedback").textContent = `${value}秒をこのブラウザに保存しました。`;
+  } catch (_) { $("phone-answer-feedback").textContent = "保存できませんでした。今回の設定は使えます。"; }
+};
+// Normal phone reception: the two consent boxes and "use saved key" are
+// owner defaults (always on, not shown) instead of per-start checkboxes.
+function applyPhoneDefaults() {
+  const normal = phoneNormal();
+  if (normal) {
+    $("phone-audio").checked = $("phone-cost").checked = true;
+    if (setupKeyState === "saved" && !$("api-key").value.trim()) $("api-use-saved").checked = true;
+  }
+  for (const id of ["phone-audio", "phone-cost"]) $(id).closest("label").style.display = normal ? "none" : "";
+  $("api-use-saved").closest("label").style.display = normal && setupKeyState === "saved" ? "none" : "";
+}
 function missingSetup() {
+  applyPhoneDefaults();
   const missing = [];
+  if ($("api-source").value === "windows-phone") {
+    if (!phoneAvailable) missing.push("使用可能なWindowsスマホ受付接続");
+    if (phoneNormal() && !validAnswerWait(answerWait())) missing.push("応答までの秒数（1〜60の整数）");
+    if (!$("phone-audio").checked || !$("phone-cost").checked) missing.push("スマホ通話専用の音声・料金の同意");
+  }
   if (!$("api-key").value.trim() && !($("api-use-saved").checked && setupKeyState === "saved")) missing.push("利用キー");
   if (!$("api-model").value.trim()) missing.push("AIモデル");
   if (!$("api-voice").value.trim()) missing.push("音声");
   if (!$("api-backend").value) missing.push("受付backendの選択");
   if ($("api-backend").value === "responses" && !$("api-backend-model").value.trim()) missing.push("Responsesモデル");
-  if ($("api-private-proxy").checked && ($("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna")) missing.push("私的指示用のgpt-6-luna");
-  if ($("api-technical-short").checked && ($("api-source").value !== "browser-pcm" || !$("api-private-proxy").checked || Number($("api-elapsed").value) !== 120 || Number($("api-usage").value) !== 120)) missing.push("短い試験のブラウザ発信者・私的指示・120秒設定");
-  if ($("api-managed-stop").checked && !$("api-technical-short").checked) missing.push("観測停止に対応した短い試験設定");
+  if (!phoneNormal() && $("api-private-proxy").checked && ($("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna")) missing.push("私的指示用のgpt-6-luna");
+  if (!phoneNormal() && $("api-technical-short").checked && ($("api-source").value !== "browser-pcm" || !$("api-private-proxy").checked || Number($("api-elapsed").value) !== 120 || Number($("api-usage").value) !== 120)) missing.push("短い試験のブラウザ発信者・私的指示・120秒設定");
+  if (!phoneNormal() && $("api-managed-stop").checked && !$("api-technical-short").checked) missing.push("観測停止に対応した短い試験設定");
   const normalBrowser = $("api-mode").value === "live" && $("api-source").value === "browser-pcm" &&
     !setupTestBackend && setupBudget?.mode !== "external-self-confirmation";
   if (normalBrowser && (Number($("api-elapsed").value) !== 0 || Number($("api-usage").value) !== 0))
@@ -1482,14 +1681,20 @@ function missingSetup() {
       setupBudget?.mode === "external-self-confirmation" &&
       (Number($("api-elapsed").value) !== 300 || Number($("api-usage").value) !== 420))
     missing.push("単回試験に必要な経過300秒・usage420秒");
-  for (const id of ["api-elapsed", "api-usage"]) {
+  for (const id of phoneNormal() ? ["phone-elapsed", "phone-usage"] : ["api-elapsed", "api-usage"]) {
     const value = Number($(id).value);
+    if (phoneNormal()) {
+      if (!validPhoneSeconds(phoneSeconds(id))) missing.push("スマホ受付の時間設定（上限を指定するときは最大4294952.295秒）");
+      continue;
+    }
     if (!Number.isFinite(value) || (normalBrowser ? value !== 0 : value <= 0 || value > 420))
       missing.push(normalBrowser ? "通常通話の時間設定" : id === "api-elapsed" ? "停止までの経過時間（420秒以内）" : "usage停止時間（420秒以内）");
   }
-  if (!$("api-spec").checked) missing.push("試験条件の確認");
-  if (!$("api-live-consent").checked) missing.push("Live利用の確認");
-  if ($("api-backend").value === "responses" && !$("api-backend-consent").checked) missing.push("Responses利用の確認");
+  if (!phoneNormal()) {
+    if (!$("api-spec").checked) missing.push("試験条件の確認");
+    if (!$("api-live-consent").checked) missing.push("Live利用の確認");
+    if ($("api-backend").value === "responses" && !$("api-backend-consent").checked) missing.push("Responses利用の確認");
+  }
   if ($("api-source").value === "browser-pcm" && !setupTestBackend && !$("api-external-cost-confirmed").checked) missing.push("費用の外部本人確認");
   if (["external-pcm", "browser-pcm"].includes($("api-source").value) && !$("api-external-consent").checked) missing.push("発信者音声の利用確認");
   if ($("api-source").value === "pjsip") {
@@ -1501,6 +1706,74 @@ function missingSetup() {
   return missing;
 }
 function setupRender(status, ok = true) {
+  if (typeof status.phone_release === "string") {
+    const release = status.phone_release;
+    const descriptions = {
+      available: "12月1日14:50の受付について、Windowsの確認画面を開きます。対象を確認して「解除する」を選ぶまで登録は変更されません。",
+      confirming: "Windows側で対象と現在の条件を確認しています。中止するにはWindowsでキャンセルするか、この画面を閉じてください。",
+      cancelled: "キャンセルしました。登録は変更していません。",
+      refused: "対象・所有・無通話などの条件を確認できませんでした。登録は変更していません。",
+      unconfirmed: "解除の完了は確認できません。自動で再試行しません。",
+      empty: "今回の操作で登録解除と空の状態を確認しました。待受は開始していません。"
+    };
+    const checks = {
+      handshake: "解除処理との開始通信",
+      "owner-binding": "所有履歴の照合情報の受信",
+      "refused-binding": "拒否履歴の照合情報の受信",
+      directory: "保護記録フォルダーの取得と所有確認",
+      "fixed-lock": "固定記録の読取・排他・所有確認",
+      history: "保護記録の構成照合",
+      peer: "ほかの受付処理が動いていないことの確認",
+      "record-open": "履歴・日誌の読取・排他・所有確認",
+      "record-owner": "履歴の所有者とアクセス権の照合",
+      journal: "所有日誌の読取と内容照合",
+      "record-binding": "アプリと保護履歴の照合",
+      current: "通信相手・期限・記録フォルダーの継続確認",
+      target: "対象のスマホの列挙と照合",
+      transport: "対象の電話接続情報の取得と照合",
+      registered: "Windowsのアプリ登録確認",
+      registration: "現在の登録の所有照合",
+      line: "現在の電話回線の取得",
+      "calls-check": "現在の呼一覧と対象・所有の確認",
+      "calls-present": "現在の呼一覧が空であることの確認",
+      "calls-not-ended": "すべての呼の対象回線一致・終了状態の確認",
+      confirmation: "Windowsの最終確認画面",
+      recheck: "最終確認後の条件再照合",
+      retention: "変更前の記録確定通信",
+      receipt: "Windows側の変更前記録の作成",
+      "final-recheck": "変更直前の条件再照合",
+      unregister: "Windowsの登録解除",
+      "release-check": "登録解除後の空状態確認と記録",
+      "recheck-line": "最終確認後の現在回線の取得・照合",
+      "recheck-calls": "最終確認後の無呼条件の再照合",
+      records: "製品側の保護記録の照合・確定",
+      launch: "解除処理の起動",
+      entry: "Windows側の解除処理の起動条件",
+      relay: "Windows中継処理の起動・通信・終了確認",
+      protocol: "解除処理との結果通信",
+      result: "解除処理の終了結果",
+      save: "解除結果の保存",
+      legacy: "旧版の一括条件確認"
+    };
+    const reason = typeof status.phone_reason === "string" && status.phone_reason.startsWith("release-")
+      ? status.phone_reason.slice(8) : "";
+    const operation = reason.endsWith("-operation");
+    const check = checks[operation ? reason.slice(0, -10) : reason];
+    const detail = ["refused", "unconfirmed"].includes(release) && check
+      ? ` 確認できなかった${operation ? "操作" : "項目"}：${check}。` : "";
+    const savedError = status.phone_release_error;
+    const errorOperation = typeof savedError?.operation === "string" &&
+      /^release-[a-z-]+-operation$/.test(savedError.operation)
+      ? checks[savedError.operation.slice(8, -10)] : null;
+    const errorDetail = ["refused", "unconfirmed"].includes(release) && errorOperation &&
+      typeof savedError.hresult === "string" && /^0x[0-9A-F]{8}$/.test(savedError.hresult)
+      ? ` 解除例外：${errorOperation}／HRESULT ${savedError.hresult}（${savedError.saved === true ? "保存済み" : "保存未確認"}）。` : "";
+    $("phone-release-panel").hidden = !Object.hasOwn(descriptions, release);
+    $("phone-release-status").textContent = status.action === "confirm-phone-release" && !ok
+      ? "現在は確認画面を開けません。他の受付や準備がない状態で確認してください。" : (descriptions[release] || "") + detail + errorDetail;
+    $("phone-release").disabled = !setupToken || setupBusy || status.phone_release_available !== true;
+  }
+  if (!setupToken) $("phone-release").disabled = true;
   const previousPhase = setupPhase;
   const previousBrowserCallerSelected = browserCallerSelected;
   setupPhase = status.phase;
@@ -1528,13 +1801,22 @@ function setupRender(status, ok = true) {
     else if (status.action && status.action !== "status") setupFailure = false;
   }
   if (typeof status.test_backend === "boolean") setupTestBackend = status.test_backend;
+  if (typeof status.windows_phone_available === "boolean") phoneAvailable = status.windows_phone_available;
+  if (typeof status.windows_phone_package === "string") phonePackage = status.windows_phone_package;
+  if (typeof status.windows_phone_waiting === "boolean") phoneWaiting = status.windows_phone_waiting;
+  phoneLastSkip = status.phone_last_skip && typeof status.phone_last_skip === "object" ? status.phone_last_skip : null;
+  phoneRouteCan = typeof status.phone_route_can === "boolean" ? status.phone_route_can : null;
+  phoneLastMedia = status.phone_last_media && typeof status.phone_last_media === "object" ? status.phone_last_media : null;
+  phoneSessionError = status.phone_session_error && typeof status.phone_session_error === "object" ? status.phone_session_error : null;
+  phoneLastOutcome = status.phone_last_outcome && typeof status.phone_last_outcome === "object" ? status.phone_last_outcome : null;
+  if (previousPhase !== "idle" && setupPhase === "idle") $("phone-audio").checked = $("phone-cost").checked = false;
   if (typeof status.key_state === "string") setupKeyState = status.key_state;
   if (status.budget && typeof status.budget === "object")
     setupBudget = status.phase === "idle" && !personalBrowserCapability && status.browser_user_budget ?
       status.browser_user_budget : status.budget;
   const oldTrial = setupBudget?.mode === "external-self-confirmation";
   $("beginner-call-conditions").textContent =
-    "gpt-live-1 / harema、受付処理 gpt-6-luna、出力上限1024。" +
+    (oldTrial ? "gpt-live-1" : "gpt-live-1.1") + " / harema、受付処理 gpt-6-luna、出力上限1024。" +
     (oldTrial ? "この単回試験は接続後の会話300秒・usage420秒で停止を要求します。" :
       setupBudget?.mode === "browser-user-operation" ? "通常利用では会話時間・応答回数の上限を設けません。" :
       "時間条件は設定を確認してください。") +
@@ -1563,8 +1845,69 @@ function setupRender(status, ok = true) {
       ...dotsCandidates.map(c => new Option(`${c.application} · ${c.name}${c.binary ? ` · ${c.binary} (PID ${c.pid})` : ""}`, c.serial)));
   }
   if (setupPhase !== "idle") { $("api-mode").value = "live"; $("api-fields").hidden = false; }
-  if (["starting", "running", "stopping", "finished"].includes(setupPhase) && ["idle", "prepared"].includes(previousPhase)) $("api-panel").open = false;
+  if ($("api-source").value !== "windows-phone" && ["starting", "running", "stopping", "finished"].includes(setupPhase) && ["idle", "prepared"].includes(previousPhase)) $("api-panel").open = false;
   const live = $("api-mode").value === "live", editable = setupPhase === "idle" && !setupBusy;
+  const phoneSelected = $("api-source").value === "windows-phone";
+  const normalPhone = phoneNormal();
+  applyPhoneDefaults();
+  // An old incoming result or an active control status must not be replaced
+  // by a stale setup-side waiting projection.
+  const displayPhoneWaiting = phoneSelected && phoneWaiting && setupPhase === "starting" &&
+    !setupBusy && !beginnerCancelRequested && !setupFailure && !beginnerError && connected && !!setupToken &&
+    (!lastStatus || (lastStatus.entrypoint !== "incoming" && ["idle", "ended", "fault"].includes(lastStatus.state)));
+  $("phone-timing").hidden = !normalPhone;
+  $("api-trial-consents").hidden = normalPhone;
+  $("legacy-elapsed").hidden = $("legacy-usage").hidden = normalPhone;
+  document.body.dataset.phoneNormal = String(normalPhone);
+  const phoneBackend = $("api-backend").value === "responses" ?
+    `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}` :
+    $("api-backend").value === "client" ? "追加の受付backendなし" : "受付backend未選択";
+  $("phone-selection").textContent = normalPhone ?
+    `今回の設定：OpenAI Live ${$("api-model").value.trim() || "未入力"} / 音声 ${$("api-voice").value.trim() || "未入力"} / ${phoneBackend} / 応答まで：${validAnswerWait(answerWait()) ? answerWait() + "秒" : "入力を確認"} / AI受付の経過時間：${phoneLimitText("phone-elapsed")} / Live利用時間：${phoneLimitText("phone-usage")}` : "";
+  $("api-spec-text").textContent = normalPhone ? "今回のスマホ受付のモデル・音声と接続条件を確認しました" : "この試験のモデル・音声と接続条件を確認しました";
+  $("api-live-consent-text").textContent = normalPhone ? "今回の待受で受付する各通話のLive課金利用を許可する" : "Liveの課金利用を今回1回だけ許可する";
+  $("api-backend-consent-text").textContent = normalPhone ? "今回の待受で受付する各通話のResponses課金利用を許可する" : "Responsesの別途課金利用も今回1回だけ許可する";
+  document.body.dataset.phoneUnavailable = String(phoneSelected && !phoneAvailable && setupPhase === "idle");
+  $("phone-permission").hidden = !phoneSelected;
+  $("phone-permission").disabled = !editable || !phoneAvailable;
+  $("phone-availability").textContent = phoneAvailable ? "試験用接続が利用可能です。実通話・課金は行いません。" : "この起動環境ではスマホ受付を開始できません。電話登録・AI接続・課金は行いません。";
+  if (phoneAvailable && !setupTestBackend) $("phone-availability").textContent = "待受開始後、未応答の通話を受付した場合だけ外部AIに接続します。利用料が発生します。";
+  if (!phoneAvailable && phoneSelected) {
+    const why = {"absent":"Windowsにスマホ受付ワーカーが登録されていません。",
+      "normal-release-unverified":"通常電話用ワーカーの承認済みビルドがまだありません。登録状態は未確認で、旧診断版には接続しません。",
+      "normal-unsupported":"ワーカーの登録状態は未確認です。通常利用向けのスマホ受付はまだ対応していません。旧診断版を通常受付には使用しません。",
+      "conflict":"既存のWindows登録と一致しません。上書きせず停止しています。",
+      "identity-only":"登録名は一致しますが、この版のワーカー一式と一致しません。起動しません。",
+      "build-match":"この版のワーカー一式を確認しました。実通話の開始はまだ有効ではありません。"};
+    if (Object.hasOwn(why, phonePackage)) $("phone-availability").textContent = why[phonePackage] + " 電話登録・AI接続・課金は行いません。";
+  }
+  if (displayPhoneWaiting) $("phone-availability").textContent = "着信待受中。受話の直前にPCへの転送可否を確認します。";
+  if (phoneSelected && setupPhase === "running") $("phone-availability").textContent =
+    setupTestBackend ? "非課金fixtureの受付処理中です。実通話の成立を示すものではありません。" :
+      "同意した設定で受付処理中です。外部AIの利用料が発生し得ます。終了・保存は別々に確認します。";
+  if (phoneSelected && setupPhase === "stopping") $("phone-availability").textContent =
+    "停止と所有資源の回収を確認中です。電話自体の終話や費用確定を示すものではありません。";
+  if (phoneSelected && setupPhase === "finished" && setupResult?.reason === "phone-route-unavailable")
+    $("phone-availability").textContent = "Windowsで通話音声をPCへ転送できることを確認できず、待受を終了しました。発信は不要です。";
+  // A retained result belongs to the completed attempt, not this page's form selection.
+  const phoneStartFailed = setupPhase === "finished" && setupResult?.phone_start_failed === true;
+  const phoneCleanupConfirmed = phoneStartFailed && setupResult?.reason === "phone-start-failed" &&
+    setupResult?.finalization === "not-started" && setupResult?.phone_cleanup_confirmed === true;
+  const phoneRefusals = {
+    "exclusive-access-unconfirmed": "ほかの受付処理と競合しないことを確認できず、待受を開始しませんでした。",
+    "registration-present": "対象のスマホに既存の電話登録があるため、待受を開始しませんでした。その登録は変更していません。",
+    "registration-unconfirmed": "対象のスマホの電話登録が空、または同じユーザーのDenwaMate所有であることを確認できず、待受を開始しませんでした。",
+  };
+  const phoneRefusal = phoneStartFailed && setupResult.reason === "cleanup-unconfirmed" &&
+    setupResult.finalization === "unconfirmed" && setupResult.phone_cleanup_confirmed === false &&
+    Object.hasOwn(phoneRefusals, setupResult.phone_start_reason) ?
+    phoneRefusals[setupResult.phone_start_reason] + " 所有資源の回収は未確認です。" : "";
+  if (phoneStartFailed) $("phone-availability").textContent = phoneRefusal || (phoneCleanupConfirmed ?
+    "スマホ受付の待受を開始または継続できませんでした。今回の所有登録の解除と回収は確認しました。通話受付は行っていません。" :
+    "スマホ受付の待受を開始または継続できず、停止や所有資源の回収も確認できません。終了したとは限りません。");
+  if (phoneSelected && setupPhase === "finished" && setupResult?.finalization === "unconfirmed" && !phoneStartFailed)
+    $("phone-availability").textContent = "停止や所有資源の回収を確認できません。終了したとは限りません。";
+  if (phoneStartFailed) $("phone-availability").textContent = "受付が停止しました。開始ボタン付近の停止情報を確認してください。";
   const shortUnsupported = live && $("api-source").value === "browser-pcm" && !setupTestBackend;
   if (editable && shortUnsupported) {
     $("api-technical-short").checked = false;
@@ -1576,6 +1919,7 @@ function setupRender(status, ok = true) {
   $("api-external-confirmation").hidden = $("api-source").value !== "browser-pcm" || setupTestBackend;
   $("api-mode").disabled = !editable;
   for (const id of setupInputs) $(id).disabled = !editable;
+  for (const id of ["phone-elapsed", "phone-usage", "phone-answer-wait", "phone-answer-save"]) $(id).disabled = !editable || !phoneAvailable;
   for (const id of ["api-elapsed", "api-usage"]) $(id).disabled = !editable || normalBrowser;
   $("api-technical-short").disabled = $("api-managed-stop").disabled = !editable || shortUnsupported;
   $("api-technical-unavailable").hidden = !shortUnsupported;
@@ -1609,16 +1953,22 @@ function setupRender(status, ok = true) {
   const dotsReady = !setupManaged || (dotsAudio?.phase === "routed" && dotsAudio?.manual_confirmed);
   const browserPriceBlocked = setupBudget?.mode === "external-self-confirmation" && beginnerPriceState() !== "valid";
   $("api-start").disabled = !setupToken || setupPhase !== "prepared" || !setupOwnsPreparation || setupBusy || setupTestBackend || setupBudget?.allowed !== true || !dotsReady ||
-    (["external-self-confirmation", "browser-user-operation"].includes(setupBudget?.mode) && (!setupPreparationNonce || browserPriceBlocked));
+    (["external-self-confirmation", "browser-user-operation", "phone-user-operation"].includes(setupBudget?.mode) && (!setupPreparationNonce || browserPriceBlocked));
   $("api-start").classList.toggle("primary", !setupTestBackend);
+  $("api-start").textContent = normalPhone ? "スマホ受付の待受を開始" : "今回1回だけ実API試験を開始";
+  // One step for the normal phone: from idle, the start button sends the
+  // settings check and then starts automatically (same server checks).
+  if (normalPhone && setupPhase === "idle") $("api-start").disabled = $("api-check").disabled;
   $("api-start-test").classList.toggle("primary", setupTestBackend);
   $("api-start-test").hidden = !setupTestBackend;
-  $("api-start-test").disabled = setupPhase !== "prepared" || !setupOwnsPreparation || setupBusy || !setupTestBackend || !dotsReady;
-  $("api-capability").textContent = setupTestBackend ? "テスト用設定・実API開始不可。非課金操作で同じrunnerを検査します。" : "実API試験は本人の明示許可が必要です。";
+  $("api-start-test").disabled = setupPhase !== "prepared" || !setupOwnsPreparation || setupBusy || !setupTestBackend || !dotsReady ||
+    (phoneSelected && !setupPreparationNonce);
+  $("api-capability").textContent = setupTestBackend ? "テスト用設定・実API開始不可。非課金操作で同じrunnerを検査します。" : normalPhone ? "設定の確認だけでは接続しません。待受開始には本人の明示同意が必要です。" : "実API試験は本人の明示許可が必要です。";
+  $("api-cancel").textContent = normalPhone ? "取消・待受を停止" : "取消・試験停止";
   $("api-cancel").disabled = !["prepared", "starting", "running", "stopping"].includes(setupPhase) || setupBusy ||
     (setupPhase === "prepared" && !setupOwnsPreparation);
   $("api-reset").disabled = setupPhase !== "finished" || setupBusy;
-  $("api-check-reason").textContent = !setupToken ? "画面との設定接続を確認してください。" : !editable ? "確認中・試験中は設定を変更できません。取消・停止または結果確認のあとに戻れます。" : missing.length ? `設定を確認する前に必要です：${missing.join("、")}。上の設定欄から補ってください。` : "入力がそろいました。設定の確認だけではAPIに通信しません。";
+  $("api-check-reason").textContent = !setupToken ? "画面との設定接続を確認してください。" : !editable ? (normalPhone ? "確認中・待受中は設定を変更できません。取消・停止または結果確認のあとに戻れます。" : "確認中・試験中は設定を変更できません。取消・停止または結果確認のあとに戻れます。") : missing.length ? `設定を確認する前に必要です：${missing.join("、")}。上の設定欄から補ってください。` : "入力がそろいました。設定の確認だけではAPIに通信しません。";
   const refusal = setupBudget?.allowed === false ? setupBudget.reason : null;
   $("api-start-reason").textContent = !setupToken ? "設定接続を確認できないため開始できません。" :
     setupTestBackend ? "テスト用設定です。実APIには接続できません。非課金のローカル試験は、この画面の準備と開始条件がそろった場合に使えます。" :
@@ -1640,11 +1990,32 @@ function setupRender(status, ok = true) {
     setupBudget?.allowed !== true ? "開始条件を確認できないため、実API試験は開始できません。キーや設定の再入力で解消するとは限りません。" :
     setupPhase !== "prepared" ? "先に「設定を確認（通信なし）」を完了してください。" :
     "実APIの開始には料金が生じます。この開始ボタンを押すまで接続しません。";
-  const text = {idle: live ? "未確認。入力だけでは通信しません。" : "模擬モード。実APIには接続していません。",
+  if (normalPhone) $("api-start-reason").textContent = !setupToken ? "設定接続を確認できないため開始できません。" :
+    refusal ? "待受の開始条件を確認できません。前の利用・終了状態や設定を確認してください。" :
+    setupPhase === "idle" && setupBusy ? "操作を処理中です。完了までお待ちください。" :
+    setupPhase === "idle" && setupFailure ? "直前の操作は拒否されました。設定と同意を確認してください。" :
+    setupPhase === "idle" && missing.length ? "必要な設定と同意を確認してください。設定確認や表示だけでは接続しません。" :
+    setupPhase === "idle" ? "「設定を確認（通信なし）」を押してください。待受開始を押すまで接続しません。" :
+    setupPhase === "prepared" && !setupOwnsPreparation ? "別の画面の準備は開始できません。準備した画面で確認してください。" :
+    setupPhase === "prepared" && (!setupPreparationNonce || setupBudget?.allowed !== true) ? "この画面の開始条件を確認できません。" :
+    setupPhase === "prepared" ? "待受開始を押すまで接続しません。受付時は利用料が生じます。" :
+    "待受の状態と停止・終了の確認をお待ちください。";
+  const text = normalPhone ? {idle: "未確認。入力だけでは通信しません。",
+    prepared: "設定の形式を確認しました。待受開始まで接続しません。",
+    starting: displayPhoneWaiting ?
+      "スマホの着信を待っています。受話の直前にPCへの転送可否を確認します。" :
+      "スマホ受付の待受を準備中。停止できます。", running: "スマホ受付を処理中です。",
+    stopping: "停止を要求しました。終了・回収の確認を待っています。", finished: "待受を終了しました。通話・保存・回収の確認状態を確認してください。"} :
+    {idle: live ? "未確認。入力だけでは通信しません。" : "模擬モード。実APIには接続していません。",
     prepared: "形式を確認しました。認証・通信はしていません。開始するまで接続しません。",
     starting: "単回試験を準備中。停止できます。", running: "単回runnerを実行中。通話状態は下の画面を確認してください。",
     stopping: "停止を要求しました。終了・回収の確認を待っています。", finished: "試験終了。終了結果と対象channel・sessionの確認状態を確認してください。"};
   let output = text[setupPhase] || "状態を確認できません。";
+  if (normalPhone && setupPhase === "finished" && setupResult?.finalization === "unconfirmed")
+    output = "停止や所有資源の回収を確認できません。終了したとは限りません。";
+  if (phoneStartFailed)
+    output = phoneRefusal || (phoneCleanupConfirmed ? "待受の開始または継続に失敗しました。今回の所有登録の解除と回収は確認しました。" :
+      "待受の開始または継続に失敗し、停止や所有資源の回収も未確認です。");
   if (!ok) output = "操作を拒否しました。入力・許可・現在の試験状態を確認してください。 " + output;
   if (status.result) {
     const r = status.result;
@@ -1672,6 +2043,10 @@ function setupRender(status, ok = true) {
     }
   }
   $("api-status").textContent = output;
+  $("api-result-details").open = !normalPhone && !phoneStartFailed;
+  $("api-check").textContent = "設定を確認（通信なし）";
+  $("api-check").hidden = normalPhone;
+  renderPhoneStatus();
   dotsRender();
   // Setup and control can arrive in either order after a reload.
   if (lastStatus && previousBrowserCallerSelected !== browserCallerSelected) render(lastStatus);
@@ -1685,8 +2060,9 @@ function setupSend(action, settings, fields = {}) {
   return true;
 }
 $("api-mode").onchange = () => { $("api-fields").hidden = $("api-mode").value !== "live"; $("api-key").value = ""; $("sip-password").value = ""; setupRender({phase: setupPhase}); };
-$("api-backend").onchange = () => { if ($("api-backend").value !== "responses") { $("api-backend-model").value = ""; $("api-backend-consent").checked = false; $("api-private-proxy").checked = false; } setupRender({phase: setupPhase}); };
-$("api-source").onchange = () => { if (!["external-pcm", "browser-pcm"].includes($("api-source").value)) $("api-external-consent").checked = false; if ($("api-source").value !== "browser-pcm") $("api-external-cost-confirmed").checked = false; if ($("api-source").value !== "pjsip") { $("sip-password").value = ""; $("sip-consent").checked = false; } setupRender({phase: setupPhase}); };
+$("api-backend").onchange = () => { clearPhoneConsent(); if ($("api-backend").value !== "responses") { $("api-backend-model").value = ""; $("api-backend-consent").checked = false; $("api-private-proxy").checked = false; } setupRender({phase: setupPhase}); };
+$("phone-audio").onchange = $("phone-cost").onchange = () => setupRender({phase: setupPhase});
+$("api-source").onchange = () => { $("phone-audio").checked = $("phone-cost").checked = false; if (!["external-pcm", "browser-pcm"].includes($("api-source").value)) $("api-external-consent").checked = false; if ($("api-source").value !== "browser-pcm") $("api-external-cost-confirmed").checked = false; if ($("api-source").value !== "pjsip") { $("sip-password").value = ""; $("sip-consent").checked = false; } setupRender({phase: setupPhase}); };
 $("api-technical-short").onchange = () => {
   if ($("api-technical-short").checked) {
     for (const id of ["api-elapsed", "api-usage"]) { shortTimingPrevious[id] = $(id).value; $(id).value = "120"; }
@@ -1694,9 +2070,29 @@ $("api-technical-short").onchange = () => {
   setupRender({phase: setupPhase});
 };
 for (const id of [...setupInputs, "api-use-saved"]) $(id).addEventListener("input", () => {
+  if (["api-model", "api-voice", "api-backend", "api-backend-model"].includes(id)) clearPhoneConsent();
   if (id === "api-elapsed" || id === "api-usage") delete shortTimingPrevious[id];
   setupRender({phase: setupPhase});
 });
+for (const id of ["phone-elapsed", "phone-usage"]) $(id).addEventListener("input", () => {
+  clearPhoneConsent();
+  $("phone-timing-feedback").textContent = "表示中の時間はまだ保存されていません。以前の保存値は変更されません。";
+  setupRender({phase: setupPhase});
+});
+$("phone-timing-save").onclick = () => {
+  if (!phoneNormal() || setupPhase !== "idle" || setupBusy || !phoneAvailable) return;
+  const elapsed = phoneSeconds("phone-elapsed"), usage = phoneSeconds("phone-usage");
+  if (!validPhoneSeconds(elapsed) || !validPhoneSeconds(usage)) {
+    $("phone-timing-feedback").textContent = "制限する項目には有効な秒数を入力してください。以前の保存値は変更されません。";
+    return;
+  }
+  try {
+    localStorage.setItem(phoneTimingKey, JSON.stringify({version: 1, elapsed, usage}));
+    $("phone-timing-feedback").textContent = "2つの時間をこのブラウザに保存しました。同意は保存していません。";
+  } catch (_) {
+    $("phone-timing-feedback").textContent = "時間を保存できません。現在の表示値は使えますが、次回の復元は確認できません。";
+  }
+};
 $("api-save-key").onclick = () => {
   const settings = {key: $("api-key").value}; $("api-key").value = "";
   $("customer-key-feedback").textContent = "保存を確認中です。";
@@ -1712,6 +2108,7 @@ $("api-delete-key").onclick = () => {
   setupRender({phase: setupPhase});
 };
 $("api-check").onclick = () => {
+  if (phoneNormal() && missingSetup().length) return;
   browserCallerSelected = $("api-source").value === "browser-pcm";
   const settings = {key: $("api-key").value, model: $("api-model").value.trim(), voice: $("api-voice").value.trim(),
     backend: $("api-backend").value, backend_model: $("api-backend-model").value.trim(), source: $("api-source").value,
@@ -1720,6 +2117,19 @@ $("api-check").onclick = () => {
     private_proxy: $("api-private-proxy").checked, technical_short: $("api-technical-short").checked,
     managed_response_stop: $("api-managed-stop").checked, use_saved_key: $("api-use-saved").checked};
   if (settings.source === "external-pcm") { settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = true; }
+  if (settings.source === "windows-phone") {
+    if (!phoneAvailable || !$("phone-audio").checked || !$("phone-cost").checked) return;
+    settings.phone_audio_consent = $("phone-audio").checked;
+    settings.phone_cost_consent = $("phone-cost").checked;
+    if (phoneNormal()) {
+      settings.phone_answer_wait = answerWait();
+      settings.elapsed = phoneSeconds("phone-elapsed");
+      settings.usage = phoneSeconds("phone-usage");
+      settings.spec_reviewed = settings.live_consent = settings.phone_cost_consent;
+      settings.backend_consent = settings.phone_cost_consent && settings.backend === "responses";
+      settings.private_proxy = settings.technical_short = settings.managed_response_stop = false;
+    }
+  }
   if (settings.source === "browser-pcm") { settings.source = "external-pcm"; settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = false; settings.browser_audio = true; if (!setupTestBackend) { settings.budget_mode = setupBudget?.mode === "external-self-confirmation" ? "external-self-confirmation" : "browser-user-operation"; settings.external_cost_confirmed = $("api-external-cost-confirmed").checked; } }
   if (settings.source === "pjsip") {
     settings.sip_profile = {registrar_host: $("sip-registrar").value.trim(), registrar_port: Number($("sip-registrar-port").value),
@@ -1743,8 +2153,15 @@ $("api-check").onclick = () => {
   }
   setupRender({phase: setupPhase});
 };
-$("api-start").onclick = () => { releaseAudio(); setupRunNonce = setupPreparationNonce; setupSend("start", null, ["external-self-confirmation", "browser-user-operation"].includes(setupBudget?.mode) ? {nonce: setupPreparationNonce} : {}); setupRender({phase: setupPhase}); };
-$("api-start-test").onclick = () => { releaseAudio(); setupSend("start-test"); setupRender({phase: setupPhase}); };
+$("api-start").onclick = () => {
+  if (phoneNormal() && setupPhase === "idle") {
+    if ($("api-check").disabled) return;
+    beginnerAutoStart = true; beginnerError = "";
+    $("api-check").onclick();
+    return;
+  }
+  releaseAudio(); setupRunNonce = setupPreparationNonce; setupSend("start", null, ["external-self-confirmation", "browser-user-operation", "phone-user-operation"].includes(setupBudget?.mode) ? {nonce: setupPreparationNonce} : {}); setupRender({phase: setupPhase}); };
+$("api-start-test").onclick = () => { releaseAudio(); setupRunNonce = setupPreparationNonce; setupSend("start-test", null, $("api-source").value === "windows-phone" ? {nonce: setupPreparationNonce} : {}); setupRender({phase: setupPhase}); };
 $("api-cancel").onclick = () => { if (!$("api-cancel").disabled) { $("api-key").value = ""; $("sip-password").value = ""; setupSend("cancel", null, {nonce: setupRunNonce}); setupRender({phase: setupPhase}); } };
 $("api-reset").onclick = () => { renderJourney(); if (!$("api-reset").disabled) { setupSend("reset"); setupRender({phase: setupPhase}); } };
 $("beginner-key-settings").onclick = () => {
@@ -1752,6 +2169,21 @@ $("beginner-key-settings").onclick = () => {
   $("other-features").open = true; $("api-panel").open = true;
   if (setupPhase === "idle" && !setupBusy) { $("api-mode").value = "live"; $("api-fields").hidden = false; setupRender({phase: setupPhase}); }
   $("api-panel").scrollIntoView();
+};
+$("phone-release").onclick = () => {
+  if (!$("phone-release").disabled && setupSend("confirm-phone-release")) $("phone-release").disabled = true;
+};
+$("beginner-phone").onclick = () => {
+  // Opening the explanation is not a preparation, consent, or connection.
+  if (setupPhase !== "idle" || setupBusy) return;
+  showWorkspace("settings");
+  document.body.dataset.phoneSetup = "true";
+  $("other-features").open = true; $("api-panel").open = true;
+  $("api-mode").value = "live"; $("api-fields").hidden = false;
+  $("api-technical").open = true;
+  $("api-source").value = "windows-phone";
+  $("api-source").onchange();
+  $("phone-permission").scrollIntoView();
 };
 $("beginner-start").onclick = () => {
   if ($("beginner-start").disabled) return;
@@ -1772,7 +2204,7 @@ $("beginner-confirm-start").onclick = () => {
   // These fixed values and confirmations describe this explicit browser-caller
   // request. The server still validates the captured settings and nonce.
   $("api-mode").value = "live"; $("api-fields").hidden = false;
-  $("api-source").value = "browser-pcm"; $("api-model").value = "gpt-live-1"; $("api-voice").value = "harema";
+  $("api-source").value = "browser-pcm"; $("api-model").value = setupBudget?.mode === "external-self-confirmation" ? "gpt-live-1" : "gpt-live-1.1"; $("api-voice").value = "harema";
   $("api-backend").value = "responses"; $("api-backend-model").value = "gpt-6-luna";
   // The injected test backend still requires bounded fixture timing. The
   // ordinary browser-user-operation route remains unbounded by trial limits.
@@ -1924,7 +2356,7 @@ setupSocket.onmessage = ({data}) => {
   renderJourney();
   if (lastStatus) renderConversation(lastStatus);
 };
-setupSocket.onclose = () => { $("customer-key-feedback").textContent = "設定との接続が切れました。保存状態を確認できません。"; personalBrowserAuthorized = false; personalBrowserCapability = null; setupToken = null; setupPreparationNonce = null; setupOwnsPreparation = false; pendingProxySelection = false; setupBusy = false; beginnerAutoStart = false; beginnerCancelRequested = false; $("api-key").value = ""; $("sip-password").value = ""; $("api-external-cost-confirmed").checked = $("api-private-proxy").checked = false; releaseCaller(); setupRender({phase: setupPhase}); $("api-status").textContent = "設定接続が切断されました。準備中のキーは破棄されます。実行中なら再読込して終了を確認してください。"; };
+setupSocket.onclose = () => { $("customer-key-feedback").textContent = "設定との接続が切れました。保存状態を確認できません。"; personalBrowserAuthorized = false; personalBrowserCapability = null; setupToken = null; setupPreparationNonce = null; setupOwnsPreparation = false; pendingProxySelection = false; setupBusy = false; beginnerAutoStart = false; beginnerCancelRequested = false; $("api-key").value = ""; $("sip-password").value = ""; $("phone-audio").checked = $("phone-cost").checked = false; $("api-external-cost-confirmed").checked = $("api-private-proxy").checked = false; releaseCaller(); setupRender({phase: setupPhase}); $("api-status").textContent = "設定接続が切断されました。準備中のキーは破棄されます。実行中なら再読込して終了を確認してください。"; };
 setInterval(() => { if (!setupBusy) setupSend("status"); }, 1000);
 control = new WebSocket(`ws://${location.host}/control`);
 control.onopen = () => { connected = true; $("connection").textContent = "Python console 接続済み"; };

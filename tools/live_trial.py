@@ -75,9 +75,12 @@ def validate(args):
         return
     if not all(isinstance(x, str) and x.strip() for x in (args.model, args.voice, args.budget_condition)):
         raise ValueError("live requires an explicit model, voice and budget condition")
-    from api_budget import browser_user_settings_approved
-    normal_untimed = args.media == 'incoming' and browser_user_settings_approved(args)
-    if not normal_untimed and not all(isinstance(x, (int, float)) and math.isfinite(x) and x > 0
+    from api_budget import PHONE_USER_OPERATION, browser_user_settings_approved, phone_settings_approved
+    if getattr(args, "budget_mode", None) == PHONE_USER_OPERATION:
+        if (not phone_settings_approved(args) or type(args.incoming_wait) not in (int, float) or
+                not 1 <= args.incoming_wait <= 60 or int(args.incoming_wait) != args.incoming_wait):
+            raise ValueError("normal phone preparation required")
+    elif not browser_user_settings_approved(args) and not all(type(x) in (int, float) and math.isfinite(x) and x > 0
                for x in (args.max_elapsed, args.max_usage_seconds)):
         raise ValueError("live requires positive finite elapsed and cumulative usage limits")
     if not (args.key_stdin or args.key_file):
@@ -110,8 +113,11 @@ def run(args, *, connector=None, stdin=None, stop_event=None, observer=None, his
         raise ValueError('private Responses require incoming media')
     if args.media == "incoming":
         from incoming_trial import run_authorized
+        phone_connector = getattr(args, "incoming_authorized_phone_connector", None)
+        if getattr(args, "incoming_phone_factory", None) is not None and connector is None and not callable(phone_connector):
+            raise ValueError("phone connection reservation required")
         result = run_authorized(args, read_key(args, stdin or sys.stdin),
-                                connector or OpenAILiveAdapter.connect_authorized,
+                                connector or phone_connector or OpenAILiveAdapter.connect_authorized,
                                 stop_event=stop_event, observer=observer, history_store=history_store,
                                 private_budget=private_budget, managed_stop=managed_stop,
                                 personal_browser_grant=personal_browser_grant, browser_user_operation=browser_user_operation,

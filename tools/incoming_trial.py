@@ -659,7 +659,8 @@ class IncomingConsole(app.Console):
     def pc_fixed_reception(self):
         return bool(getattr(self, "local_caller_enabled", False) and
                     getattr(self, "caller_source", None) == "external-pcm" and
-                    getattr(self, "unlimited_conversation", False))
+                    ((getattr(self, "unlimited_conversation", False) and not getattr(self, "normal_phone", False)) or
+                     getattr(getattr(self,"local_caller",None),"phone_closing_ack",False)))
 
     def reception_ready(self, port):
         try:
@@ -1596,6 +1597,8 @@ class IncomingConsole(app.Console):
                                     if valid:
                                         peer.gate()
                                         self.reception_closing = "announcement-sent"
+                                        if getattr(caller,"phone_closing_ack",False):
+                                            self.phone_finish_receipt = (self.call_record_id,self.generation,token)
                                 if valid:
                                     self.request_finish("reception-complete", "reception-worker")
                                     outcome = "ended" if self.ending == "reception-complete" else "unconfirmed"
@@ -2379,9 +2382,16 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
         caller_source="phone-free", fixed_test_greeting=False, history_store=None,
         conversation_seconds=None, on_connected=None, reception_audit=False, private_proxy_admitted=False,
         cleanup_deadline=None, unlimited_conversation=False):
+    phone_settings = getattr(args, "normal_phone_settings", None)
+    normal_phone = phone_settings is not None
+    if normal_phone and (not api_budget.phone_settings_approved(phone_settings) or
+                         connector_kind != "authorized-live-request" or
+                         (args.wait_seconds, args.max_elapsed, max_usage_seconds) !=
+                         (30, phone_settings.max_elapsed, phone_settings.max_usage_seconds)):
+        raise ValueError("phone timing differs from preparation")
     if (not math.isfinite(args.wait_seconds) or args.wait_seconds <= 0 or
             (unlimited_conversation and (args.max_elapsed is not None or conversation_seconds is not None or
-                                         max_usage_seconds is not None or media_deadline is None)) or
+                                         (max_usage_seconds is not None and not normal_phone) or media_deadline is None)) or
             (not unlimited_conversation and
              (type(args.max_elapsed) not in (int, float) or not math.isfinite(args.max_elapsed) or args.max_elapsed <= 0))):
         raise ValueError("finite positive bounds required")
@@ -2420,9 +2430,11 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                                   sip_profile=sip_profile, backend_model=backend_model,
                                   human_factory=human_factory, connector_kind=connector_kind, local_caller=local_caller,
                                   caller_source=caller_source, fixed_test_greeting=fixed_test_greeting,
-                                  history_store=history_store, conversation_seconds=conversation_seconds,
+                                   history_store=history_store,
+                                   conversation_seconds=args.max_elapsed if normal_phone else conversation_seconds,
                                   unlimited_conversation=unlimited_conversation,
-                                  reception_audit=reception_audit, private_proxy_admitted=private_proxy_admitted)
+                                   reception_audit=reception_audit, private_proxy_admitted=private_proxy_admitted)
+        console.normal_phone = normal_phone
         try:
             host = browser_server_factory or app.run_incoming_server
             browser_server = host(console, browser_port) if browser_port is not None else None
@@ -2569,6 +2581,9 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
     return result
 
 
+# Post-admission wait for the phone media path (the previous fixed value).
+NORMAL_PHONE_MEDIA_WAIT_SECONDS = 30
+
 def run_authorized(args, key, connector, *, observer=None, stop_event=None, connector_kind="authorized-live-request", history_store=None, private_budget=None, managed_stop=None, personal_browser_grant=False, browser_user_operation=False):
     """Only called after live_trial validates all explicit Live conditions.
 
@@ -2586,7 +2601,18 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         raise ValueError("fixed diagnostic greeting requires an injected test connector")
     if browser_user_operation and not api_budget.browser_user_settings_approved(args):
         raise ValueError('normal browser settings unavailable')
-    unlimited = browser_user_operation
+    normal_phone = captured_mode == api_budget.PHONE_USER_OPERATION
+    if normal_phone:
+        # incoming_wait is the user's unanswered delay (whole seconds 1-60), applied natively.
+        if (not api_budget.phone_settings_approved(args) or type(args.incoming_wait) not in (int, float) or
+                not 1 <= args.incoming_wait <= 60 or int(args.incoming_wait) != args.incoming_wait or
+                connector_kind != "authorized-live-request" or not callable(connector) or
+                connector is not getattr(args, "incoming_authorized_phone_connector", None)):
+            raise ValueError("bound normal phone connector required")
+    elif not browser_user_operation and not all(type(value) in (int, float) and
+            math.isfinite(value) and value > 0 for value in (args.max_elapsed, args.max_usage_seconds)):
+        raise ValueError("positive finite incoming Live limits required")
+    unlimited = browser_user_operation or (normal_phone and args.max_elapsed is None)
     short = getattr(args, 'incoming_technical_short', False) is True
     entered = time.monotonic()
     started = getattr(args, 'incoming_started_at', entered) if short else entered
@@ -2734,7 +2760,11 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             if time.monotonic() >= media_deadline:
                 stop_short_media()
         options = SimpleNamespace(accept=True, technology=args.incoming_technology,
-                                  wait_seconds=args.incoming_wait if unlimited else min(args.incoming_wait, args.max_elapsed),
+                                  # Normal phone: the answer delay is enforced by the native worker; the
+                                  # post-admission media connection keeps its original 30-second bound.
+                                  wait_seconds=NORMAL_PHONE_MEDIA_WAIT_SECONDS if normal_phone else
+                                      args.incoming_wait if unlimited else min(args.incoming_wait, args.max_elapsed),
+                                  normal_phone_settings=args if normal_phone else None,
                                   max_elapsed=args.max_elapsed, mobile_profile=args.incoming_profile,
                                   sip_profile=args.incoming_sip_profile,
                                   browser_port=getattr(args, "incoming_browser_port", None))

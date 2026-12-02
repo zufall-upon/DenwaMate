@@ -147,6 +147,18 @@ body[data-view=settings] #api-mode,
 body[data-view=settings] #api-fields,
 body[data-view=settings] #api-status { display:none; }
 body[data-view=settings] #goal-nav { grid-template-columns:minmax(0,1fr); }
+body[data-view="settings"][data-phone-setup="true"] #api-fields:not([hidden]) { display:block; }
+body[data-view="settings"][data-phone-setup="true"] #api-status { display:block; }
+body[data-phone-normal="true"] #api-fields > p.small:not(#api-check-reason):not(#api-start-reason):not(#api-reset-reason):not(#api-capability),
+body[data-phone-normal="true"] #api-fields > label:has(#api-private-proxy),
+body[data-phone-normal="true"] #api-fields > label:has(#api-technical-short),
+body[data-phone-normal="true"] #api-fields > label:has(#api-managed-stop) { display:none; }
+body[data-phone-normal="true"] #legacy-elapsed,
+body[data-phone-normal="true"] #legacy-usage { display:none; }
+body[data-phone-normal="true"] #api-technical > p.small,
+body[data-phone-normal="true"] #api-technical > label:has(#api-external-consent) { display:none; }
+body[data-view="settings"][data-phone-setup="true"][data-phone-unavailable="true"] #api-fields > :not(#api-technical),
+body[data-view="settings"][data-phone-setup="true"][data-phone-unavailable="true"] #api-technical > :not(#phone-permission) { display:none; }
 #customer-key-feedback:empty { display:none; }
 body[data-view="settings"] #settings-intro { margin-bottom:0; border-bottom:0; border-radius:12px 12px 0 0; }
 body[data-view="settings"] #api-panel { border-top:0; border-radius:0 0 12px 12px; }
@@ -236,3 +248,10 @@ body[data-journey-tone="success"] #mode-tag { background:#e9f4ee; border-color:#
   .call-actions button { height:48px; }
   body[data-view="reception"] .conversation-and-intake:has(.private-proxy:not([hidden])) .reception-panel { order:0; }
 }
+
+.phone-state-card { border:2px solid var(--teal); border-radius:10px; padding:16px; margin:16px 0; background:#eff8f4; }
+.phone-state-card[hidden] { display:none; }
+.phone-state-card[data-warning="true"] { border-color:#b84b32; background:#fff3ee; }
+.phone-state-card strong { display:block; font-size:20px; }
+.phone-state-card p { margin:8px 0; }
+.phone-state-card pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; font-size:14px; }

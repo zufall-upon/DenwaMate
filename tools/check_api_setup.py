@@ -1922,11 +1922,12 @@ if __name__ == "__main__":
             self.assertFalse((self.root / 'budget-private').exists())
 
         def test_pjsip_public_firefox_prepares_without_registration_or_secret_display(self):
-            from check_foolproof_ui import fixture
+            from check_foolproof_ui import fixture, fixture_development_controls
             connector = lambda **_kwargs: self.fail('preparing must not connect')
             with fixture(setup_connector=connector) as (_, server, driver):
                 driver.click('#nav-settings')
-                driver.click('#api-panel summary')
+                fixture_development_controls(driver)
+                if not driver.js("return document.querySelector('#api-panel').open"): driver.click('#api-panel summary')
                 driver.js("const e=document.querySelector('#api-mode');e.value='live';e.dispatchEvent(new Event('change'));return true")
                 driver.click('#api-technical summary')
                 driver.js("const e=document.querySelector('#api-source');e.value='pjsip';e.dispatchEvent(new Event('change'));return true")
@@ -2666,7 +2667,9 @@ if __name__ == "__main__":
                         self.assertFalse(json.loads(ws.recv(timeout=3))['ok'])
                 self.assertFalse(ledger.snapshot()['allowed'])
                 driver.click('#nav-settings')
-                driver.click('#api-panel summary')
+                from check_foolproof_ui import fixture_development_controls
+                fixture_development_controls(driver)
+                if not driver.js("return document.querySelector('#api-panel').open"): driver.click('#api-panel summary')
                 driver.js("const e=document.querySelector('#api-mode');e.value='live';e.dispatchEvent(new Event('change'));return true")
                 driver.fill('#api-key', 'synthetic-recovery-key')
                 for ident in ('api-spec', 'api-live-consent', 'api-backend-consent'): driver.click('#' + ident)
@@ -3836,7 +3839,9 @@ if __name__ == "__main__":
                             driver.viewport(1360, 1000)
                             driver.call('/url', {'url': f'http://127.0.0.1:{port}/'})
                             driver.click('#nav-settings')
-                            driver.click('#api-panel summary')
+                            from check_foolproof_ui import fixture_development_controls
+                            fixture_development_controls(driver)
+                            if not driver.js("return document.querySelector('#api-panel').open"): driver.click('#api-panel summary')
                             driver.js("const e=document.querySelector('#api-mode');e.value='live';e.dispatchEvent(new Event('change'));return true")
                             app.lab.wait_for(lambda: driver.js("return document.querySelector('#api-start').disabled"), 8, 'start refusal unavailable')
                             self.assertTrue(driver.js("return !document.querySelector('#api-budget,#budget-panel,[id^=budget-]')"))
@@ -3867,6 +3872,7 @@ if __name__ == "__main__":
                             capture('budget-form-desktop.png', 'budget-form-390.png')
                             driver.click('#api-technical summary')
                             driver.js("const e=document.querySelector('#api-source');e.value='browser-pcm';e.dispatchEvent(new Event('change'));return true")
+                            if not driver.js("return document.querySelector('#customer-key-edit').open"): driver.click('#customer-key-edit summary')
                             driver.fill('#api-key', 'synthetic-key')
                             for ident in ('api-spec', 'api-live-consent', 'api-backend-consent', 'api-external-consent',
                                           'api-external-cost-confirmed'): driver.click('#' + ident)
@@ -4289,6 +4295,8 @@ if __name__ == "__main__":
                 def mark_external_ready(self):
                     self.external_ready.set()
                 def external_next_output(self):
+                    return None
+                def fixed_closing_message(self):
                     return None
                 def detach_external(self, *_):
                     pass
@@ -4765,9 +4773,10 @@ if __name__ == "__main__":
                     with patch('api_budget._now', return_value=datetime(2026, 11, 16, 14, 0, tzinfo=timezone.utc)):
                         self.assertEqual(ledger.external_snapshot()['reason'], 'already_used')
                         self.assertEqual(ledger.personal_browser_snapshot()['reason'], 'already_used')
-                    subprocess.run([node, 'tools/check_budgetless_ui.cjs', '--unit-only'], cwd=root,
-                                   env={**os.environ, 'DENWAMATE_UI_NORMAL_PROJECTIONS': json.dumps(projections)},
-                                   capture_output=True, text=True, timeout=20, check=True)
+                    ui_check = subprocess.run([node, 'tools/check_budgetless_ui.cjs', '--unit-only'], cwd=root,
+                                              env={**os.environ, 'DENWAMATE_UI_NORMAL_PROJECTIONS': json.dumps(projections)},
+                                              capture_output=True, text=True, timeout=20)
+                    self.assertEqual(ui_check.returncode, 0, ui_check.stderr)
                 finally:
                     release.set()
                     for server in servers: server.shutdown()

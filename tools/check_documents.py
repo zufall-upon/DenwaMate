@@ -225,7 +225,7 @@ allowed = EXPECTED | {
     "tools/make_speech_fixtures.py", "tools/speech_media.py", "tools/check_speech_scenario.py",
     "tools/probe_readiness.py", "tools/check_readiness.py",
     "tools/live_trial.py", "tools/sip_registration.py", "tools/check_registration.py", "tools/mobile_adapter.py",
-    "tools/setup_mobile.py", "tools/mobile_profile.py", "tools/check_mobile_boundary.py",
+    "tools/setup_mobile.py", "tools/mobile_profile.py",
     "tools/asterisk_ami.py", "tools/incoming_trial.py", "tools/check_incoming.py",
     "tools/api_setup.py", "tools/check_api_setup.py", "tools/private_store.py", "tools/api_budget.py", "tools/reception_history.py", "tools/local_caller.py", "tools/external_pcm_bridge.py", "tools/external_audio.py", "docs/images/poc-api-setup-local.png", "docs/images/poc-api-setup-phone-free.png",
     "fixtures/speech/manifest.json", "fixtures/speech/caller.wav", "fixtures/speech/prompt.wav", "fixtures/speech/operator.wav",

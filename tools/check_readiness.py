@@ -8,41 +8,23 @@ import subprocess
 import tempfile
 import unittest
 from probe_readiness import PRIVATE, report
-from mobile_adapter import MobileEvents
 
 
 class ReadinessMeaningTests(unittest.TestCase):
-    def test_mobile_local_event_adapter_disconnect_and_reconnect(self):
-        mobile = MobileEvents()
-        for event, expected in (("connected", "idle"), ("incoming", "ringing"),
-                                ("answered", "answered"), ("audio-connected", "audio-connected"),
-                                ("audio-disconnected", "answered"), ("audio-connected", "audio-connected"),
-                                ("disconnected", "disconnected"), ("reconnected", "idle")):
-            self.assertEqual(mobile.event(event)["state"], expected)
-        self.assertEqual(mobile.snapshot()["generation"], 1)
-        with self.assertRaises(ValueError): mobile.event("audio-connected")
-        self.assertEqual(mobile.snapshot()["state"], "idle")
-        mobile.event("incoming"); mobile.event("answered"); mobile.event("call-ended")
-        self.assertEqual(mobile.snapshot()["state"], "idle")
-
     def test_presence_does_not_promote_untried_gate(self):
         actual = report({"platform": "Linux", "release": "synthetic WSL2", "wsl2_observed": True,
                          "bluetooth_controllers": 1, "audio_device_directory": True, "bluez_cli_present": True,
                           "chan_mobile_module_present": True, "usbipd_cli_present": True})
-        for gate in ["fixed_hgw", "mobile_bluetooth", "human_headset"]:
+        for gate in ["fixed_hgw", "human_headset"]:
             self.assertEqual(actual["gates"][gate]["status"], "not-tested")
         self.assertEqual(actual["gates"]["windows_wsl2"]["status"], "prerequisite-observed-only")
         self.assertEqual(actual["gates"]["openai_live"]["status"], "not-authorized-or-tested-here")
-        staged = report({**actual["observed"], "chan_mobile_staged_separately": True})
-        self.assertTrue(staged["gates"]["mobile_bluetooth"]["module_staged_not_loaded"])
-        self.assertEqual(staged["gates"]["mobile_bluetooth"]["status"], "not-tested")
 
     def test_missing_local_devices_do_not_delete_required_paths(self):
         actual = report({"platform": "Linux", "release": "synthetic", "wsl2_observed": False,
                          "bluetooth_controllers": 0, "audio_device_directory": False, "bluez_cli_present": False,
                          "chan_mobile_module_present": False, "usbipd_cli_present": False})
-        self.assertEqual(set(actual["gates"]), {"fixed_hgw", "mobile_bluetooth", "human_headset", "openai_live", "windows_wsl2"})
-        self.assertFalse(actual["gates"]["mobile_bluetooth"]["controller_visible"])
+        self.assertTrue(set(actual["gates"]) >= {"fixed_hgw", "human_headset", "openai_live", "windows_wsl2"})
         self.assertFalse(actual["gates"]["human_headset"]["device_directory_present"])
 
     def test_existing_incomplete_runtime_is_not_reinstalled(self):

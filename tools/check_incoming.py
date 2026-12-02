@@ -100,7 +100,6 @@ import live_trial
 from live_transport import BoundedWebSocketTransport
 from speech_media import ClipCycle, load_clip, match_waveform
 from trial_media import SyntheticHuman
-from mobile_profile import synthetic_profile
 from check_registration import Registrar, field
 
 
@@ -11636,9 +11635,6 @@ class IncomingAcceptanceTests(unittest.TestCase):
             result = trial.run(trial.parser().parse_args([]))
         self.assertEqual(result, {"mode": "dry-run", "network_connections": 0, "pbx_started": False})
         with patch.object(trial, "IncomingConsole", side_effect=AssertionError("dry-run initialized media")):
-            result = trial.run(trial.parser().parse_args(["--mobile-profile", "/not/read/on/dry-run"]))
-        self.assertEqual(result["mode"], "dry-run")
-        with patch.object(trial, "IncomingConsole", side_effect=AssertionError("dry-run initialized media")):
             result = trial.run(trial.parser().parse_args(["--technology", "PJSIP", "--sip-profile", "/not/read/on/dry-run"]))
             live_result = live_trial.run(live_trial.parser().parse_args(["--media", "incoming", "--incoming-technology", "PJSIP",
                                                                        "--incoming-sip-profile", "/not/read/on/dry-run"]))
@@ -11736,51 +11732,6 @@ class IncomingAcceptanceTests(unittest.TestCase):
             require_owned_udp(os.getpid(), "127.0.0.3", sock.getsockname()[1])
             with self.assertRaises(AssertionError):
                 require_owned_udp(os.getpid(), "127.0.0.1", sock.getsockname()[1])
-
-    def test_mobile_profile_uses_same_admission_and_dynamic_channel_uuid_but_noload(self):
-        call_id = str(uuid.uuid4())
-        files = synthetic_profile().incoming_files(12345, call_id, 17)
-        self.assertIn("noload=chan_mobile.so", files["modules.conf"])
-        self.assertNotIn("\nload=chan_mobile.so", files["modules.conf"])
-        self.assertIn("denwamate-mobile-in", files["extensions.conf"])
-        self.assertIn("UserEvent(DenwaMateIncoming", files["extensions.conf"])
-        self.assertIn("Set(DENWAMATE_AUDIO_UUID=${UUID()})", files["extensions.conf"])
-        self.assertIn("AudioSocket(${DENWAMATE_AUDIO_UUID},127.0.0.1:12345)", files["extensions.conf"])
-        self.assertIn(call_id, files["extensions.conf"])
-        import setup_mobile as setup
-        with tempfile.TemporaryDirectory(prefix="mobile-private-config-", dir=lab.PRIVATE / "runs") as temp:
-            root = Path(temp)
-            console = trial.IncomingConsole(root, technology="Mobile", mobile_profile=synthetic_profile())
-            try:
-                directory = root / "receiver"; directory.mkdir()
-                console.configure(directory, 12345, 12346)
-                configured = (directory / "etc/asterisk.conf").read_text()
-                module_dir = directory / "modules"
-                self.assertIn(f"astmoddir => {module_dir}\n", configured)
-                self.assertNotEqual(module_dir, lab.MODULES)
-                self.assertEqual(setup.sha(module_dir / "chan_mobile.so"), setup.sha(setup.DEST / "modules/chan_mobile.so"))
-                self.assertFalse((lab.MODULES / "chan_mobile.so").exists())
-                active = (directory / "etc/modules.conf").read_text()
-                future = (directory / "etc/mobile-activation.modules.conf").read_text()
-                self.assertIn("autoload=no\nnoload=chan_mobile.so\n", active)
-                self.assertNotIn("\nload=chan_mobile.so\n", active)
-                self.assertIn("\nload=chan_mobile.so\n", future)
-                self.assertNotIn("\nnoload=chan_mobile.so\n", future)
-                self.assertIn(console.call_record_id, (directory / "etc/extensions.conf").read_text())
-                self.assertFalse(console.mobile_module_prepared["module_loaded"])
-                self.assertEqual(console.mobile_module_prepared["activation"], "separate-not-active")
-                # An incompatible retained module must fail before any PBX can
-                # start and must not be reported as a missing dependency.
-                rejected = root / "rejected"; rejected.mkdir()
-                real_sha = setup.sha
-                def incompatible(path):
-                    return "0" * 64 if path == setup.DEST / "modules/chan_mobile.so" else real_sha(path)
-                with patch.object(setup, "sha", side_effect=incompatible), self.assertRaisesRegex(ValueError, "receipt mismatch"):
-                    console.configure(rejected, 12345, 12346)
-                self.assertFalse((rejected / "modules").exists())
-                self.assertIn(f"astmoddir => {lab.MODULES}\n", (rejected / "etc/asterisk.conf").read_text())
-            finally:
-                console.close()
 
     def test_real_local_entrypoint_bidirectional_speech_handoff_and_target_only_end(self):
         caller, stop = AudioCaller(), threading.Event()

@@ -45,6 +45,7 @@ PRIVATE_RESPONSE_CONDITIONS = {'private_response_calls': PRIVATE_RESPONSE_CALLS,
                                'private_sideband_reserve_usd': '1'}
 EXTERNAL_SELF_CONFIRMATION = 'external-self-confirmation'
 BROWSER_USER_OPERATION = 'browser-user-operation'
+PHONE_USER_OPERATION = 'phone-user-operation'
 EXTERNAL_PRICE_EXPIRES_AT = '2026-11-16T14:59:59Z'
 EXTERNAL_RESPONSE_STOP = 10
 CONVERSATION_SECONDS = 300
@@ -79,6 +80,21 @@ RISK_CONDITIONS = ('model', 'voice', 'backend', 'backend_model', 'media', 'sourc
                    'output_multiplier', 'live_multiplier')
 
 
+def phone_settings_approved(args):
+    from windows_phone.normal_policy import MODE, NormalWorker, valid_seconds
+    return (getattr(args, "budget_mode", None) == MODE and
+            isinstance(getattr(args, "incoming_phone_factory", None), NormalWorker) and
+            valid_seconds(args.max_elapsed) and valid_seconds(args.max_usage_seconds) and
+            args.phone_audio_consent is True and args.phone_cost_consent is True and
+            args.media == "incoming" and args.incoming_technology == "Local" and
+            args.incoming_caller_source == "external-pcm" and args.incoming_external_consent is True and
+            args.incoming_local_caller is True and args.incoming_browser_audio is False and
+            args.incoming_managed_audio is False and args.personal_browser_grant is False and
+            args.external_cost_confirmed is False and args.incoming_private_proxy is False and
+            args.incoming_technical_short is False and args.incoming_managed_response_stop is False and
+            args.incoming_conversation_timed is False and args.incoming_live_capture_directory is None)
+
+
 def _runtime_fingerprint():
     """Bind plans to the actual runner/adapter/budget source, not just model names."""
     directory = Path(__file__).parent
@@ -86,8 +102,12 @@ def _runtime_fingerprint():
     for name in ('api_budget.py', 'api_setup.py', 'poc_server.py', 'live_trial.py', 'incoming_trial.py',
                  'voice_ai.py', 'private_audio.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
                  'external_audio.py', 'external_pcm_bridge.py', 'desktop_dots_trial.py',
-                 'dots_nonbilling_probe.py', 'private_browser_short_trial.py'):
+                 'dots_nonbilling_probe.py', 'private_browser_short_trial.py',
+                 'windows_phone/normal_policy.py', 'windows_phone/normal_release.py',
+                 'windows_phone/package_status.py', 'windows_phone/worker.cpp'):
         digest.update(name.encode('ascii') + b'\0' + (directory / name).read_bytes() + b'\0')
+    for path in sorted((directory / "windows_phone").glob("*.hpp")):
+        digest.update(path.name.encode('ascii') + b'\0' + path.read_bytes() + b'\0')
     # IncomingConsole compiles this source for each call. A plan bound only to
     # Python could otherwise silently admit different reception/media code.
     digest.update(b'../src/main.rs\0' + (directory.parent / 'src' / 'main.rs').read_bytes() + b'\0')
@@ -190,7 +210,7 @@ def _browser_settings_approved(args, mode):
         getattr(args, 'budget_mode', None) == mode and
         getattr(args, 'external_cost_confirmed', None) is True and
         (args.model, args.voice, args.backend_model, args.max_elapsed, args.max_usage_seconds) ==
-            ('gpt-live-1', 'harema', 'gpt-6-luna', *timing) and
+            ('gpt-live-1.1' if normal else 'gpt-live-1', 'harema', 'gpt-6-luna', *timing) and
         (args.media, args.incoming_caller_source, args.incoming_managed_audio, args.incoming_wait,
          args.incoming_technology, args.incoming_local_caller, args.incoming_external_consent,
          args.incoming_profile, args.incoming_sip_profile, args.allow_backend_charges,
@@ -1435,6 +1455,35 @@ class BudgetLedger:
         return {'mode': BROWSER_USER_OPERATION, 'allowed': reason == 'user_confirmation',
                 'reason': reason, 'monetary_cap_guaranteed': False}
 
+    def phone_standby_allowed(self):
+        """Read-only health check. Never consume a ledger attempt for ringing."""
+        try:
+            return self._locked(False, self._phone_clear, external=True)
+        except (OSError, ValueError, TypeError, RecursionError):
+            return False
+
+    def _phone_clear(self, directory, data, active):
+        # Historical billing plans and reconciliation are external to phone
+        # reception. Keep the shared active/pending connection exclusion.
+        return self._browser_user_reason(directory, data, active) == 'user_confirmation'
+
+    def reserve_phone_connection(self, args):
+        """Caller must first claim its admitted worker; no browser grant or monetary cap."""
+        def add(directory, data, active):
+            if ((args.budget_mode == PHONE_USER_OPERATION and not phone_settings_approved(args)) or
+                    getattr(args, 'phone_audio_consent', False) is not True or
+                    getattr(args, 'phone_cost_consent', False) is not True or
+                    getattr(args, 'incoming_phone_factory', None) is None or
+                    args.media != 'incoming' or args.incoming_caller_source != 'external-pcm' or
+                    args.incoming_external_consent is not True or args.incoming_local_caller is not True or
+                    args.incoming_browser_audio is not False or args.incoming_managed_audio is not False or
+                    args.personal_browser_grant is not False or args.external_cost_confirmed is not False or
+                    args.budget_mode not in (None, PHONE_USER_OPERATION) or args.incoming_private_proxy is not False or
+                    not self._phone_clear(directory, data, active)):
+                raise ValueError("phone usage reservation unavailable")
+            return self._begin_locked(directory, data, active, args.model, args.backend_model, external=True)
+        return self._locked(True, add, external=True)
+
     def admit_browser_user(self, args):
         def add(directory, data, active):
             if (self._browser_user_reason(directory, data, active) != 'user_confirmation' or
@@ -1782,6 +1831,31 @@ class BudgetLedger:
             os.unlink('active', dir_fd=directory)
             os.fsync(directory)
         self._locked(False, finish_record, allow_unknown=True)
+
+    def finish_stale_pending(self):
+        """Server start only: an earlier process's pending intent can never be
+        finished by that process. Record it as unconfirmed instead of blocking
+        every later start. Nothing is deleted."""
+        def resolve(directory, data, active):
+            stale = [record for record in data['attempts'] if record['status'] == 'pending']
+            if not stale and active is None:
+                return 0
+            for record in stale:
+                journal = data.get('private_journals', {}).get(record['id'])
+                if journal:
+                    journal['sealed'] = True
+                record.update(status='finished', result=_safe_result({}))
+                if record['id'] in data['times']:
+                    data['times'][record['id']]['finished'] = _stamp()
+            self._write(directory, data)
+            if active is not None:
+                os.unlink('active', dir_fd=directory)
+                os.fsync(directory)
+            return len(stale)
+        try:
+            return self._locked(False, resolve, allow_unknown=True)
+        except (OSError, ValueError, UnicodeError, TypeError, json.JSONDecodeError, RecursionError):
+            return None
 
     def snapshot(self):
         try:

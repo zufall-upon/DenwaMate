@@ -44,7 +44,10 @@ class LocalCaller:
         self.external_gated_at_ns = None
         self.synthetic_guard = None
         self.external_failed = False
+        self.remote_ended = False
+        self.remote_hangup_sent = False
         self.fixed_closing = None
+        self.phone_closing_ack = False
         self.first_external_fault = None
         self.last_external_input = None
         self.last_external_output = None
@@ -86,9 +89,17 @@ class LocalCaller:
                     'last_input_sent_ms': md.millis(self.last_external_input),
                     'last_output_sent_ms': md.millis(self.last_external_output)}
 
+    def remote_hangup(self):
+        """The external phone call ended remotely: hang up like a caller would."""
+        with self.external_lock:
+            if self.source != "external-pcm" or not self.external_attached or self.external_failed:
+                raise ValueError("external caller unavailable")
+            self.remote_ended = True
+
     def detach_external(self, error=None):
         with self.external_lock:
-            if self.external_attached and not self.external_gated and not self.stop.is_set():
+            if (self.external_attached and not self.external_gated and not self.stop.is_set() and
+                    not self.remote_ended):
                 self.external_failed = True
                 if self.first_external_fault is None:
                     self.first_external_fault = {**md.fault('external-pcm', 'external-disconnected', error),
@@ -141,6 +152,10 @@ class LocalCaller:
             if not closing or token != closing["token"]:
                 return False
             previous = closing["state"]
+            if (self.phone_closing_ack and previous == "interrupted" and state == "interrupted"
+                    and closing["cancel_sent"]):
+                closing["cancel_confirmed"] = True
+                return True
             if state == "playing" and previous == "sent":
                 closing["state"] = "playing"
             elif state == "played" and previous == "playing":
@@ -155,6 +170,10 @@ class LocalCaller:
         with self.external_lock:
             closing = self.fixed_closing
             if closing and closing["token"] == token and closing["state"] not in {"interrupted", "failed"}:
+                if self.phone_closing_ack and closing["state"] == "requested":
+                    # Nothing was dispatched: do not send a cancel for a token
+                    # that the Windows worker cannot have seen.
+                    closing["cancel_sent"] = closing["cancel_confirmed"] = True
                 closing["state"] = "interrupted"
 
     def fixed_closing_state(self, token):
@@ -165,6 +184,9 @@ class LocalCaller:
     def clear_fixed_closing(self, token):
         with self.external_lock:
             if self.fixed_closing and self.fixed_closing["token"] == token:
+                if (self.phone_closing_ack and self.fixed_closing["state"] == "interrupted"
+                        and not self.fixed_closing.get("cancel_confirmed")):
+                    return False
                 if (self.fixed_closing["state"] == "interrupted" and
                         self.external_attached and not self.fixed_closing["cancel_sent"]):
                     return False
@@ -239,10 +261,16 @@ class LocalCaller:
             clip = load_clip("caller") if self.source == "phone-free" else None
             position, buffer, next_frame, identified = 0, b"", time.monotonic(), False
             while not self.stop.is_set():
+                if self.remote_ended and not self.remote_hangup_sent:
+                    # AudioSocket hangup (kind 0): Asterisk ends this caller leg,
+                    # and the reception observes an ordinary channel end.
+                    connection.settimeout(0.5)
+                    connection.sendall(b"\x00\x00\x00")
+                    self.remote_hangup_sent = True
                 # This owned fixture has no caller speech to preserve before
                 # admission. Send no PCM (including silence) until AI readiness;
                 # real incoming callers retain the common bounded capture rule.
-                if time.monotonic() >= next_frame and identified and self.console.state in {
+                if not self.remote_hangup_sent and time.monotonic() >= next_frame and identified and self.console.state in {
                         "greeting", "mock-ai", "preparing", "human", "handoff-failed"}:
                     guard = self.synthetic_guard() if self.synthetic_guard is not None else nullcontext()
                     with guard:
@@ -316,7 +344,8 @@ class LocalCaller:
                                 except queue.Empty: pass
                                 self.playback.put_nowait(payload)
         except (OSError, ValueError) as error:
-            if not self.stop.is_set():
+            # After our own AudioSocket hangup, the PBX closing this leg is expected.
+            if not self.stop.is_set() and not (self.remote_hangup_sent and isinstance(error, OSError)):
                 self.error = type(error).__name__
                 with self.external_lock:
                     if not self.external_gated and self.first_external_fault is None:

@@ -1,0 +1,340 @@
+"""Private pipes of one already-owned Windows process; no device discovery.
+
+WSL sends P (ping), A+little-endian expiry/PCM, F/C+32-byte closing token,
+S (stop). A normal worker also receives a private run binding and a V
+acknowledgment after the parent has rechecked its retained record.
+Windows returns H (started), T+little-endian monotonic seconds, I (accepted),
+R (both pins running), X (operation unconfirmed), A+native timestamp/PCM,
+K+state byte+closing token.
+Exit 21 confirms cleanup after a pre-admission X; neither alone is sufficient.
+An end-of-file is not a confirmed stop. No raw bytes are logged.
+"""
+import os
+import re
+import select
+import struct
+import time
+import subprocess
+
+if __package__:
+    from .phone_peer import Clock, PhonePeer
+    from .package_status import PROXY_FAILURE_EXITS
+else:
+    from phone_peer import Clock, PhonePeer
+    from package_status import PROXY_FAILURE_EXITS
+
+
+class StandbyStopped(Exception):
+    """Owner requested stop before receiving an admission decision."""
+
+
+class StandbyStartFailed(RuntimeError):
+    """The worker reported X before admitting a call."""
+
+
+# Native cleanup has one 30s budget, plus cancellation, media retirement and
+# finish-handshake bounds. Allow additional time for process/pipe propagation.
+CLEANUP_WAIT_SECONDS = 50
+
+
+def decode_failure_detail(packet):
+    """Decode authenticated native numbers; no call identifiers or exception text."""
+    version, stage, kind, reason, flags, hr, status, rows, seen, direction, operation = struct.unpack("<5BIiIIii", packet)
+    if (version != 1 or not 1 <= stage <= 22 or kind not in (0, 1, 2, 3) or flags & ~63 or
+            (kind == 2 and not 1 <= reason <= 9) or (kind != 2 and reason != 0) or
+            bool(flags & 1) != (kind == 1)):
+        raise ValueError("invalid native failure classification")
+    values = (hr, status, rows, seen, direction, operation)
+    if any(not flags & (1 << i) and value != 0 for i, value in enumerate(values)):
+        raise ValueError("unexpected native observation")
+    if flags & 12 == 12 and seen > rows:
+        raise ValueError("inconsistent native observation counts")
+    detail = {"version": 1, "stage": stage,
+              "kind": ("unspecified", "winrt_exception", "condition_rejected", "unknown_exception")[kind]}
+    if kind == 2:
+        detail["condition"] = reason
+    for i, name in enumerate(("hresult", "call_status", "row_count", "nonended_seen", "direction", "operation_status")):
+        if flags & (1 << i):
+            detail[name] = f"0x{hr:08X}" if i == 0 else values[i]
+    return detail
+
+
+def decode_media_detail(packet):
+    """Post-acceptance, pre-output native detail: numbers and fixed code literals only."""
+    version, stage, flags, hr, seen, audio, error = struct.unpack("<BBBIBBI", packet[:13])
+    step, status = (packet[13:37].rstrip(b"\0"), packet[37:61].rstrip(b"\0"))
+    if (version != 1 or flags & ~7 or (not flags & 1 and hr) or (not flags & 2 and seen) or
+            (not flags & 4 and audio) or seen > 5 or audio > 3 or
+            any(re.fullmatch(rb"[A-Za-z0-9_-]*", s) is None for s in (step, status))):
+        raise ValueError("invalid native media detail")
+    detail = {"version": 1, "stage": stage, "media_step": step.decode(), "media_status": status.decode(),
+              "media_error": error}
+    if flags & 1:
+        detail["hresult"] = f"0x{hr:08X}"
+    if flags & 2:
+        detail["seen"] = seen
+    if flags & 4:
+        detail["audio"] = audio
+    return detail
+
+
+def decode_media_outcome(packet):
+    """Post-readiness native media end: numbers and fixed code literals only."""
+    version, seen, audio, reserved, error, reads, writes, samples, elapsed = struct.unpack("<BBBBIIIII", packet[:24])
+    step, status = packet[24:48].rstrip(b"\0"), packet[48:72].rstrip(b"\0")
+    loops, wait_ms, auth_ms, receive_ms, render_ms = struct.unpack("<IIIII", packet[72:92])
+    if (version != 2 or reserved or seen > 5 or audio > 3 or
+            any(re.fullmatch(rb"[A-Za-z0-9_-]*", s) is None for s in (step, status))):
+        raise ValueError("invalid native media outcome")
+    return {"version": 2, "media_step": step.decode(), "media_status": status.decode(), "media_error": error,
+            "reads": reads, "writes": writes, "samples": samples, "elapsed_ms": elapsed,
+            "loops": loops, "wait_ms": wait_ms, "auth_ms": auth_ms, "receive_ms": receive_ms, "render_ms": render_ms,
+            **({"seen": seen} if seen else {}), **({"audio": audio} if audio else {})}
+
+
+def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds=None, retention=None,
+             on_start_failed=None):
+    """Does not own the process. Caller must reap it before admitting another."""
+    rd, wr = reader.fileno(), writer.fileno()
+    os.set_blocking(rd, False)
+    os.set_blocking(wr, False)
+    pending = bytearray()
+
+    def check():
+        peer.live()
+        if now() >= deadline:
+            raise TimeoutError("owned worker deadline exceeded")
+
+    def send(packet):
+        check()
+        # Largest message < POSIX PIPE_BUF: all-or-nothing on a nonblocking pipe.
+        if os.write(wr, packet) != len(packet):
+            raise OSError("short worker pipe write")
+
+    def read(n, until):
+        while len(pending) < n:
+            check()
+            remaining = until - now()
+            if remaining <= 0:
+                raise TimeoutError("incomplete worker message")
+            if select.select([rd], [], [], min(.02, remaining))[0]:
+                chunk = os.read(rd, n-len(pending))
+                if not chunk:
+                    raise EOFError("worker disconnected")
+                pending.extend(chunk)
+        packet = bytes(pending[:n])
+        del pending[:n]
+        return packet
+
+    def enqueue(expiry, pcm):
+        send(b"A" + struct.pack("<d", expiry) + pcm)
+        return True
+
+    def closing(kind, token):
+        send((b"F" if kind == "fixed-closing" else b"C") + token.encode("ascii"))
+
+    stopped_by_peer = False
+    try:
+        hello_timeout = 30 if retention is not None else 5
+        if read(1, min(deadline, now()+hello_timeout)) != b"H":
+            raise ValueError("worker handshake missing")
+        sent = now()
+        send(b"P")
+        reply = read(9, min(deadline, sent+.05))
+        if reply[:1] != b"T":
+            raise ValueError("worker clock missing")
+        clock = Clock(sent, struct.unpack("<d", reply[1:])[0], now())
+        if retention is not None:
+            send(b"J" + retention.binding.encode("ascii"))
+        try:
+            decision = read(1, deadline)
+            if retention is not None:
+                if decision != b"V":
+                    raise ValueError("phone record confirmation missing")
+                retention.confirm()
+                send(b"V")
+                decision = read(1, deadline)
+            elif decision == b"V":
+                raise ValueError("unexpected phone record confirmation")
+            if decision == b"Q":
+                return "route-unavailable"
+            if decision in (b"W", b"B"):
+                notify=getattr(peer,"idle_route_observed",None)
+                if callable(notify): notify()
+                state=getattr(peer,"idle_route_state",None)
+                try:
+                    if callable(state): state(decision == b"W")
+                    decision=read(1,deadline)
+                    # Idle route changes (another headset connected/disconnected).
+                    while decision in (b"W", b"B"):
+                        if callable(state): state(decision == b"W")
+                        decision=read(1,deadline)
+                finally:
+                    notify=getattr(peer,"idle_route_ended",None)
+                    if callable(notify): notify()
+        except StandbyStopped:
+            return "standby-stopped"
+        if decision == b"Y" and retention is not None:
+            reason, route, seen = read(3, min(deadline, now()+2))
+            if not 1 <= reason <= 3 or route > 4 or seen > 5:
+                raise ValueError("invalid native skip detail")
+            decision = read(1, min(deadline, now()+2))
+            if decision != b"N":
+                raise ValueError("native skip terminal marker missing")
+            retention.pending_skip = {"reason": ("route-unavailable", "user-or-end", "other")[reason-1],
+                                      "route": route, "seen": seen}
+        if decision == b"Z" and retention is not None:
+            detail = decode_failure_detail(read(29, min(deadline, now()+2)))
+            decision = read(1, min(deadline, now()+2))
+            if decision != b"X":
+                raise ValueError("native failure terminal marker missing")
+            retention.pending_failure = detail
+        if decision == b"L" and retention is not None:
+            stage, has_hresult, value = struct.unpack("<BBI", read(6, min(deadline, now()+2)))
+            if not 1 <= stage <= 18 or has_hresult not in (0, 1) or (not has_hresult and value):
+                raise ValueError("invalid native failure detail")
+            retention.pending_failure = {"stage": stage}
+            if has_hresult:
+                retention.pending_failure["hresult"] = f"0x{value:08X}"
+            decision = read(1, min(deadline, now()+2))
+            if decision != b"X":
+                retention.pending_failure = None
+                raise ValueError("native failure terminal marker missing")
+        if decision == b"X":
+            if on_start_failed is not None:
+                on_start_failed()
+            raise StandbyStartFailed("phone worker operation unconfirmed")
+        if decision == b"N":
+            return "not-admitted"
+        if decision != b"I":
+            raise ValueError("no accepted phone call")
+        if call_seconds is not None:
+            deadline=min(deadline,now()+call_seconds)
+        peer.attach()
+        send(b"G")
+        ready = read(1, min(deadline, now()+8))
+        if ready == b"M" and retention is not None:
+            retention.pending_media = decode_media_detail(read(61, min(deadline, now()+2)))
+            ready = read(1, min(deadline, now()+2))
+        if ready == b"X":
+            raise RuntimeError("phone worker operation unconfirmed")
+        if ready != b"R":
+            raise ValueError("worker output unavailable")
+        peer.output_opened()
+        remote_end_at = None
+        while not peer.stopped:
+            check()
+            if remote_end_at is not None and now() - remote_end_at > 20:
+                raise RuntimeError("reception did not finish after caller hang-up")
+            if select.select([rd], [], [], .002)[0]:
+                until = min(deadline, now()+.05)
+                kind = read(1, until)
+                if kind == b"A":
+                    data = read(328, until)
+                    peer.capture(clock, struct.unpack("<d", data[:8])[0], data[8:])
+                elif kind == b"O":
+                    # Native media ended after output readiness. The worker now
+                    # waits for S. A positively ended call is the caller hanging
+                    # up: let the reception finish normally instead of a fault.
+                    outcome = decode_media_outcome(read(92, min(deadline, now()+2)))
+                    if retention is not None:
+                        retention.pending_outcome = outcome
+                    if outcome.get("seen") != 3 or remote_end_at is not None:
+                        raise RuntimeError("phone media ended")
+                    remote_end_at = now()
+                    peer.remote_ended()
+                elif kind == b"K":
+                    data = read(33, until)
+                    states = {b"B":"playing", b"D":"played", b"I":"interrupted", b"E":"failed"}
+                    peer.closing_result(data[1:].decode("ascii"), states[data[:1]])
+                else:
+                    raise ValueError("invalid worker message")
+            peer.receive(clock, enqueue, closing, timeout=.002)
+        stopped_by_peer = True
+        return "stopped"
+    finally:
+        try:
+            # Sending S releases this worker only; never a phone hang-up.
+            if os.write(wr, b"S") != 1:
+                raise OSError("worker stop not delivered")
+            decide=getattr(peer,"finish_packet",None)
+            if stopped_by_peer and callable(decide):
+                packet=decide()
+                if packet and os.write(wr,packet)!=len(packet):
+                    raise OSError("worker finish not delivered")
+        finally:
+            peer.close()
+
+
+class OwnedWorker:
+    """Never replace a worker whose exit is unknown. One session, no retries."""
+    def __init__(self, child):
+        self.retention = getattr(child, "phone_retention", None)
+        try:
+            code = child.poll()
+            if child.stdin is None or child.stdout is None or code is not None:
+                if self.retention is not None:
+                    self.retention.finish(code is not None, code, False, None)
+                raise ValueError("no running private pipe worker")
+        except BaseException:
+            if self.retention is not None:
+                self.retention.close()
+            raise
+        self.child = child
+        self.used = self.exit_confirmed = self.completed = False
+        self.proxy_failure = False
+        self.outcome = None
+        self.phone_ended = False
+
+    def run(self, peer, deadline, *, call_seconds=None):
+        if self.used:
+            raise ValueError("phone worker already consumed")
+        self.used = True
+        stopped = False
+        start_failed = False
+        code = None
+        try:
+            try:
+                def note_start_failed():
+                    self.outcome = "startup-failed"
+
+                self.outcome = exchange(peer, self.child.stdout, self.child.stdin, deadline,
+                                        call_seconds=call_seconds, retention=self.retention,
+                                        on_start_failed=note_start_failed)
+                stopped = True
+            except StandbyStartFailed:
+                start_failed = True
+                self.outcome = "startup-failed"
+        finally:
+            try:
+                self.child.stdin.close()
+                # In-flight capture can precede the native stop. Drain and discard
+                # until exit rather than breaking its pipe before it sees S.
+                end = time.monotonic()+CLEANUP_WAIT_SECONDS
+                try:
+                    fd = self.child.stdout.fileno()
+                    while self.child.poll() is None and time.monotonic()<end:
+                        if select.select([fd], [], [], .02)[0] and not os.read(fd,4096):
+                            break
+                    code = self.child.wait(timeout=max(0,end-time.monotonic()))
+                    self.exit_confirmed = True
+                    self.proxy_failure = code in PROXY_FAILURE_EXITS
+                    self.phone_ended = stopped and self.outcome == "stopped" and code == 20
+                    self.completed = ((stopped and (code == 0 or self.phone_ended)) or
+                                      (start_failed and code == 21))
+                except subprocess.TimeoutExpired as error:
+                    # Remain the owner. Do not kill/relaunch or declare standby.
+                    raise RuntimeError("phone worker exit unconfirmed") from error
+                finally:
+                    self.child.stdout.close()
+            finally:
+                if self.retention is not None:
+                    try:
+                        self.retention.finish(self.exit_confirmed, code, self.completed, self.outcome)
+                    except Exception:
+                        self.completed = False
+                        raise RuntimeError("phone worker result retention unconfirmed") from None
+                    finally:
+                        self.retention.close()
+        if not self.completed:
+            raise RuntimeError("phone worker cleanup unconfirmed")

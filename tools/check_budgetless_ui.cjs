@@ -113,7 +113,7 @@ for (const notice of ["65,536バイト", "1,024 token", "観測用接続を1本�
   assert(privateGuidance[1].includes(notice), `missing private instruction notice: ${notice}`);
 }
 // This text is shown for every source, so scope each statement to its source.
-const sourceGuidance = html.match(/<select id="api-source">[\s\S]*?<\/select><\/label>\s*<p class="small">([^<]+)<\/p>/);
+const sourceGuidance = html.match(/<select id="api-source">[\s\S]*?<\/select><\/label>\s*<fieldset id="phone-permission"[\s\S]*?<\/fieldset>\s*<p class="small">([^<]+)<\/p>/);
 assert(sourceGuidance, "source guidance must follow the source selector");
 assert.match(sourceGuidance[1], /^「電話なしの日本語音声試験（固定録音）」を選んだ場合は、/);
 assert.match(sourceGuidance[1], /この固定録音では外線・電話機・マイクは使いません。/);
@@ -1460,6 +1460,12 @@ let normalCapture;
     }
     assert.equal(setupPage.sent.filter(x => x.action === "start").length, starts);
     assert.equal(microphoneRequests, 0);
+    // The public projections end in finished state and belong to another
+    // synthetic run. Restore this fixture's own rearmed setup before testing
+    // its result-collapse and next-confirmation controls below.
+    setupPage.receive({type:"setup",action:"status",ok:true,phase:"idle",key_state:"saved",
+      budget:normal,browser_user_budget:normal,
+      rearmed_binding:{call_record_id:"fixture-private-call",connection_generation:7}});
   }
   el("beginner-result-collapse").click();
   el("beginner-start").click();
@@ -1765,9 +1771,11 @@ const makeStatus = () => ({type:"status",state:"idle",entrypoint:"mock",incoming
   fields:{name:"未取得",purpose:"未取得",callback:"未取得"},handoff:"未要求",ai:"fixture",events:[],binding:null,summary:null,asterisk:false,rust:false,ai_packets:0});
 window.fixture = {now:Date.parse("2026-11-16T14:59:59Z"), phase:"idle", status:makeStatus(), actions:[], microphoneRequests:0, tracksStopped:0,
   holdPrepare:false, queuedCancel:false, failPrepare:false, throwPrepare:false, holdMic:false,
+  keyState:"saved",
   budget:{mode:"external-self-confirmation",allowed:true,reason:"external_confirmation"},
   reply(action, ok, extra={}) { if (Object.hasOwn(extra,"budget")) this.budget=extra.budget;
-    this.setup.onmessage({data:JSON.stringify({type:"setup",action,ok,phase:this.phase,key_state:"saved",
+    if (Object.hasOwn(extra,"key_state")) this.keyState=extra.key_state;
+    this.setup.onmessage({data:JSON.stringify({type:"setup",action,ok,phase:this.phase,key_state:this.keyState,
       test_backend:false,budget:this.budget,...extra})}); },
   prepareReply() {
     if (this.failPrepare) { this.failPrepare=false; this.phase="idle"; this.reply("prepare",false); }
@@ -1910,8 +1918,49 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     };
     await cdp("Page.enable");
     await cdp("Runtime.enable");
+    // A separate synthetic page holds the prepare reply so the explicit
+    // settings entry and consents can be checked before any start action.
     await cdp("Page.navigate", {url: `http://127.0.0.1:${port}/`});
-    await waitFor("!!window.fixture?.control && !document.querySelector('#beginner-start').disabled", "initial screen unavailable");
+    await waitFor("!!window.fixture?.control && !document.querySelector('#beginner-start').disabled", "consent fixture unavailable");
+    await evaluate(`fixture.isolatedConsentCase=true;fixture.now=Date.parse("2026-11-16T14:00:00Z");
+      fixture.holdPrepare=true;renderJourney();true`);
+    await click("#nav-settings");
+    assert.equal(await evaluate("document.querySelector('#settings-pc-start').getClientRects().length > 0"), true);
+    assert.equal(await evaluate("document.querySelector('#settings-pc-start').disabled"), false);
+    assert.equal(await evaluate("document.querySelector('#api-mode').value"), "mock");
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length"), 0);
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='start').length"), 0);
+    assert.equal(await evaluate("fixture.microphoneRequests"), 0);
+    await click("#settings-pc-start");
+    for (const selector of ["#beginner-terms", "#beginner-cost", "#beginner-confirm-start"])
+      assert.equal(await evaluate("document.querySelector(" + JSON.stringify(selector) + ").getClientRects().length > 0"), true, selector);
+    assert.equal(await checked("#beginner-terms"), false);
+    assert.equal(await checked("#beginner-cost"), false);
+    assert.equal(await evaluate("document.querySelector('#beginner-confirm-start').disabled"), true);
+    await click("#beginner-terms");
+    assert.equal(await checked("#beginner-terms"), true);
+    assert.equal(await checked("#beginner-cost"), false);
+    assert.equal(await evaluate("document.querySelector('#beginner-confirm-start').disabled"), true);
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length"), 0);
+    await click("#beginner-cost");
+    assert.equal(await checked("#beginner-cost"), true);
+    assert.equal(await evaluate("document.querySelector('#beginner-confirm-start').disabled"), false);
+    assert.equal(await evaluate("document.querySelector('#api-mode').value"), "mock");
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length"), 0);
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='start').length"), 0);
+    assert.equal(await evaluate("fixture.microphoneRequests"), 0);
+    await click("#beginner-confirm-start");
+    assert.equal(await evaluate("document.querySelector('#api-mode').value"), "live");
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='prepare').length"), 1);
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='start').length"), 0);
+    assert.equal(await evaluate("fixture.microphoneRequests"), 0);
+    const consentSettings = await evaluate("fixture.actions.find(x=>x.message.action==='prepare').message.settings");
+    assert.deepEqual([consentSettings.spec_reviewed, consentSettings.live_consent, consentSettings.backend_consent,
+      consentSettings.external_audio_consent, consentSettings.external_cost_confirmed], [true, true, true, true, true]);
+
+    // Start the original regression with a fresh synthetic document and fixture.
+    await cdp("Page.navigate", {url: `http://127.0.0.1:${port}/`});
+    await waitFor("!!window.fixture?.control && !window.fixture.isolatedConsentCase && !document.querySelector('#beginner-start').disabled", "initial screen unavailable");
     await assertHeaderState("connected idle");
     assert.equal(await text("#journey-state"), "会話は未開始です", "expired idle state must not imply disconnection");
     assert.match(await text("#journey-next"), /期限.*開始できません/);
@@ -1956,7 +2005,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
           assert.match(await text("#journey-state"), /交代未成立・AI停止中/);
           const notice = await text("#journey-next");
           assert.match(notice, entrypoint === "incoming" ?
-            /自動復帰しません.*終話.*安全停止を要求.*終了を要求できます/ :
+            /自動復帰しません.*会話を終える.*終了を要求.*通常の終話ができない時.*安全停止を要求.*終了は別に確認/ :
             /自動復帰しません.*終話.*試験停止/);
           if (entrypoint === "incoming") assert.doesNotMatch(notice, /試験停止/);
           assert.equal(await text("#activity-state"), await text("#journey-state"));
@@ -1975,7 +2024,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
         assert.match(await text("#activity-state"), /交代未成立・AI停止中/);
         const notice = await text("#activity-detail");
         assert.match(notice, entrypoint === "incoming" ?
-          /自動復帰しません.*終話.*安全停止を要求.*終了を要求できます/ :
+          /自動復帰しません.*会話を終える.*終了を要求.*通常の終話ができない時.*安全停止を要求.*終了は別に確認/ :
           /自動復帰しません.*終話.*試験停止/);
         if (entrypoint === "incoming") assert.doesNotMatch(notice, /試験停止/);
         assert.equal(await evaluate("document.querySelector('#beginner-stop').getClientRects().length > 0"), true);
@@ -2112,6 +2161,8 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     // Missing keys are handled in settings without sending a key, starting a
     // call or acquiring a microphone.
     await evaluate(`fixture.reply("status",true,{key_state:"not_saved"});true`);
+    await evaluate(`fixture.reply("status",true);true`);
+    assert.equal(await evaluate("setupKeyState"), "not_saved", "fixture polling lost the simulated key state");
     assert.equal(await evaluate("document.querySelector('#beginner-key-settings').getClientRects().length"), 0);
     await click("#nav-settings");
     assert.equal(await evaluate("document.body.dataset.view"), "settings");
@@ -2121,6 +2172,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     for (const selector of ["#goal-phone", "#goal-try", "#goal-reception", "#dots-try", "#technical-info", "#api-mode", "#api-fields"]) {
       assert.equal(await evaluate("document.querySelector(" + JSON.stringify(selector) + " ).getClientRects().length"), 0, selector);
     }
+    assert.equal(await evaluate("document.querySelector('#api-panel details:has(> #customer-model-voice) > summary').getClientRects().length > 0"), true);
+    assert.equal(await evaluate("document.querySelector('#customer-model-voice').parentElement.open"), false);
+    await click("#api-panel details:has(> #customer-model-voice) > summary");
+    assert.equal(await evaluate("document.querySelector('#customer-model-voice').parentElement.open"), true);
+    assert.equal(await evaluate("document.querySelector('#customer-model-voice').getClientRects().length > 0"), true);
     assert.match(await text("#customer-model-voice"), /gpt-live-1.*harema.*gpt-6-luna.*1024/);
     assert.doesNotMatch(await text("#other-features"), /試験|診断|模擬|財務/);
     await capture("settings-desktop.png", 1360, "#settings-intro");
@@ -2128,7 +2184,7 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await evaluate(`fixture.reply("status",true,{key_state:"saved"});true`);
     await click("#nav-reception");
     assert.equal(await evaluate("document.querySelector('#beginner-key').getClientRects().length"), 0);
-    assert.equal(await evaluate("document.querySelector('#api-mode').value"), "live");
+    assert.equal(await evaluate("document.querySelector('#api-mode').value"), "mock");
     assert.equal(await evaluate("document.querySelector('#start').disabled"), false,
       "viewing detailed settings must not make the separate mock exercise unavailable");
     assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action!=='status').length"), beforeOpen);
@@ -2417,7 +2473,11 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await click("#beginner-acknowledge");
     await evaluate("fixture.throwPrepare=true;true");
     await click("#beginner-start"); await click("#beginner-terms"); await click("#beginner-cost"); await click("#beginner-confirm-start");
-    assert.match(await text("#journey-next"), /送信できませんでした/);
+    assert.equal(await evaluate("fixture.throwPrepare"), false);
+    assert.equal(await evaluate("document.querySelector('#journey-state').getClientRects().length > 0"), true);
+    assert.match(await text("#journey-state"), /開始の準備を送信できませんでした/);
+    assert.equal(await evaluate("document.querySelector('#journey-next').getClientRects().length > 0"), true);
+    assert.match(await text("#journey-next"), /画面との接続を確認してください/);
     assert.equal(await evaluate("setupBusy"), false);
     await evaluate(`fixture.phase="prepared";fixture.reply("prepare",true,{preparation_nonce:"other-nonce",
       budget:{mode:"external-self-confirmation",allowed:true,reason:"external_confirmation"}});true`);

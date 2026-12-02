@@ -1745,6 +1745,10 @@ def _serve_console(console, port, setup=None, history_store=None):
                         candidates = None
                         if action in {"audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"}:
                             candidates = setup.audio_action(token, action, command.get("settings"))
+                        elif action == "confirm-phone-release":
+                            if set(command) != {"token", "action"}:
+                                raise ValueError("unexpected recovery parameters")
+                            setup.request_phone_release(token)
                         elif action == "claim-personal-browser":
                             setup.claim_personal_browser(token, command.get("capability"))
                         elif action == "prepare":
@@ -1771,11 +1775,19 @@ def _serve_console(console, port, setup=None, history_store=None):
                             raise ValueError("invalid action")
                         ws.send(json.dumps({"type": "setup", "action": action, "ok": True,
                                             **({"candidates": candidates} if candidates is not None else {}), **setup.snapshot(owner=token)}))
-                    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError, RuntimeError):
+                    except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError, RuntimeError) as error:
                         name = command.get("action") if isinstance(command, dict) else None
-                        if name not in ("claim-personal-browser", "prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
+                        if name not in ("confirm-phone-release", "claim-personal-browser", "prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
                             name = None
-                        ws.send(json.dumps({"type": "setup", "action": name, "ok": False, **setup.snapshot(owner=token)}))
+                        phone_reason = None
+                        settings = command.get("settings") if isinstance(command, dict) else None
+                        if name == "prepare" and isinstance(settings, dict) and settings.get("source") == "windows-phone":
+                            phone_reason = {"separate phone consent unavailable": "phone-consent-required",
+                                            "phone worker unavailable": "phone-worker-unavailable",
+                                            "normal phone reception is not yet supported": "normal-phone-unsupported"}.get(str(error))
+                        ws.send(json.dumps({"type": "setup", "action": name, "ok": False,
+                                            **setup.snapshot(owner=token),
+                                            **({"phone_reason": phone_reason} if phone_reason else {})}))
                     finally:
                         # In particular do not retain a submitted key in the loop.
                         command = None
@@ -1810,6 +1822,13 @@ def _serve_console(console, port, setup=None, history_store=None):
                         (hello.get("clock") == "browser-v1") != setup.browser_audio):
                     raise ValueError("external caller unavailable")
                 synthetic = setup.synthetic_authorization
+                if setup.phone_capability is not None or "phone_capability" in hello:
+                    import secrets
+                    supplied = hello.pop("phone_capability", None)
+                    if (setup.phone_capability is None or not isinstance(supplied,str) or
+                            re.fullmatch(r"[A-Za-z0-9_-]{43}",supplied) is None or
+                            not secrets.compare_digest(supplied,setup.phone_capability)):
+                        raise ValueError("phone caller unavailable")
                 if setup.personal_browser_active:
                     import secrets
                     capability = hello.get("personal_browser_capability")
@@ -1820,6 +1839,8 @@ def _serve_console(console, port, setup=None, history_store=None):
                         raise ValueError("personal browser caller unavailable")
                 if synthetic is None:
                     caller.attach_external(hello)
+                    if setup.phone_capability is not None:
+                        caller.phone_closing_ack = True
                 else:
                     with target.lock:
                         synthetic.attach(setup, target, caller, hello)
@@ -1842,7 +1863,10 @@ def _serve_console(console, port, setup=None, history_store=None):
                     now = time.monotonic()
                     if target.call is not None and not admitted:
                         admitted, last_input = True, now
-                    if admitted and now - last_input > 1.0:
+                    # A phone worker stops capture at a far-side hang-up and reports
+                    # it only after releasing its audio pins (a few seconds).
+                    input_gap = 10.0 if caller.phone_closing_ack else 1.0
+                    if admitted and not caller.remote_ended and now - last_input > input_gap:
                         raise ValueError("external input stopped")
                     try:
                         message = ws.recv(timeout=0.005)
@@ -1850,6 +1874,8 @@ def _serve_console(console, port, setup=None, history_store=None):
                             control = json.loads(message)
                             if control == {"type": "duplex-ready"} and not output_ready:
                                 output_ready = True
+                            elif control == {"type": "remote-ended"} and output_ready and synthetic is None:
+                                caller.remote_hangup()
                             elif (output_ready and isinstance(control, dict) and
                                   set(control) == {"type", "token", "state"} and
                                   control["type"] == "fixed-closing-result" and
@@ -2034,6 +2060,9 @@ def main():
         console = Console(Path(temp), mock_transport=args.mock_transport)
         try:
             with run_server(console, args.port, personal_browser_capability=personal_browser_capability) as server:
+                if not args.adopt_prepared_desktop and personal_browser_capability is None:
+                    from windows_phone.normal_policy import configure
+                    configure(server.setup)
                 if args.adopt_prepared_desktop:
                     if server.setup.audio.phase != "prepared" or server.setup.phase != "idle":
                         raise RuntimeError("verified prepared audio required")

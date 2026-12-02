@@ -79,6 +79,8 @@ class TrialSetup:
         self.browser_user_active_owner = None
         self.browser_user_active_nonce = None
         self.rearmed_binding = None
+        self.phone_last_skip = None
+        self.phone_last_session = None
         self.owner = None
         self.current = None
         self.result = None
@@ -88,9 +90,24 @@ class TrialSetup:
         self.mock_actions = 0
         self.active_test_backend = None
         self.browser_audio = False
+        self.phone_worker_factory = None  # Only a trusted local supervisor can supply this; never a UI path.
+        self.phone_package_status = "unconfirmed"
+        self.phone_session = None
+        self.phone_test_ledger = None  # Explicit isolated nonbilling integration tests only.
+        self.phone_capability = None
+        self.phone_active_owner = None
+        self.phone_active_nonce = None
+        self.phone_operation_mode = None
+        self.release_status = "unavailable"
+        self.release_reason = None
+        self.release_error = None
+        self.release_owner = None
         self.audio, self.port, self.audio_owner = audio, port, None
         self.key_store = key_store if key_store is not None else PrivateKeyStore()
         self.budget_ledger = budget_ledger if budget_ledger is not None else api_budget.BudgetLedger()
+        if budget_ledger is None:
+            # No earlier server process can still finish its own pending intent.
+            self.budget_ledger.finish_stale_pending()
         self.history_store = history_store
         # Only an in-process synthetic runner may install this capability.
         self.synthetic_authorization = None
@@ -165,6 +182,7 @@ class TrialSetup:
 
     def snapshot(self, owner=None):
         with self.lock:
+            from windows_phone.normal_policy import NormalWorker
             self._rearm_saved_normal_call()
             test_backend = (self.prepared[2] is not None if self.prepared else
                             self.active_test_backend if self.active_test_backend is not None else self.connector is not None)
@@ -237,11 +255,39 @@ class TrialSetup:
             browser_audio_selected = (bool(getattr(self.prepared[0], 'incoming_browser_audio', False))
                                       if self.phase == 'prepared' and self.prepared else
                                       bool(self.browser_audio) if self.phase in {'starting', 'running', 'stopping'} else False)
+            # The preparation is consumed by start(), but its normal policy
+            # still governs standby and the retained result until reset().
+            phone_operation = (self.phone_operation_mode == api_budget.PHONE_USER_OPERATION or
+                (self.prepared and self.prepared[2] is None and
+                 getattr(self.prepared[0], "incoming_phone_factory", None)))
+            if phone_operation:
+                allowed = self.budget_ledger.phone_standby_allowed()
+                budget = dict(mode=api_budget.PHONE_USER_OPERATION,allowed=allowed,
+                              reason="user_confirmation" if allowed else "unavailable",monetary_cap_guaranteed=False)
             return {"phase": self.phase, "result": self.result, "test_backend": test_backend,
+                    "phone_release": self.release_status, "phone_release_available": self._can_request_phone_release(),
+                    **({"phone_reason": self.release_reason} if self.release_reason else {}),
+                    **({"phone_release_error": dict(self.release_error)} if self.release_error else {}),
+                    "windows_phone_available": self.phone_worker_factory is not None and
+                        (self.connector is not None or isinstance(self.phone_worker_factory, NormalWorker)),
+                    "windows_phone_package": self.phone_package_status,
+                    "windows_phone_waiting": bool(self.phone_session and self.phone_session.idle_route.is_set() and
+                                                  not self.phone_session.admitted.is_set() and not self.phone_session.finished.is_set()
+                                                  and self.phase=="starting" and not self.stop_event.is_set()),
                     "rearmed_binding": self.rearmed_binding if self.phase == "idle" else None,
-                    **({"run_nonce": self.browser_user_active_nonce}
+                    "phone_last_skip": self.phone_last_skip,
+                    "phone_route_can": (getattr(self.phone_session, "route_can", None)
+                                        if self.phone_session is not None and self.phase == "starting" else None),
+                    "phone_session_error": getattr(self.phone_last_session, "error", None),
+                    "phone_last_outcome": getattr(getattr(getattr(self.phone_last_session, "owner", None),
+                                                          "retention", None), "outcome", None),
+                    "phone_last_media": getattr(getattr(getattr(self.phone_last_session, "owner", None),
+                                                        "retention", None), "media", None),
+                     **({"run_nonce": self.browser_user_active_nonce}
                        if owner is not None and owner == self.browser_user_active_owner and
-                       self.browser_user_active_nonce is not None else {}),
+                        self.browser_user_active_nonce is not None else {}),
+                    **({"run_nonce": self.phone_active_nonce} if owner is not None and
+                       owner == self.phone_active_owner and self.phone_active_nonce is not None else {}),
                     **({"preparation_nonce": self.preparation_nonce} if external and owner == self.owner else {}),
                     "key_state": key_state, "budget": budget, "browser_user_budget": normal_budget,
                      "managed_audio": bool(self.prepared and self.prepared[0].incoming_managed_audio),
@@ -252,6 +298,47 @@ class TrialSetup:
                      "live_audio_capture": bool(self.prepared and getattr(self.prepared[0], "incoming_live_capture_directory", None)),
                     "reception_audit": bool(self.prepared and getattr(self.prepared[0], "incoming_reception_audit", False)),
                     "external_audio": audio}
+
+    def _can_request_phone_release(self):
+        from windows_phone.normal_policy import NormalWorker, release_availability
+        return (self.release_status in {"available", "cancelled", "refused"} and self.phase == "idle" and
+                self.release_owner is None and self.prepared is None and self.phone_session is None and
+                self.current is None and self.owner is None and self.phone_active_owner is None and self.audio_owner is None and
+                not self.mock_actions and self.mock.call is None and self.mock.state == "idle" and
+                (self.audio is None or self.audio.phase == "idle") and self.port == 8765 and self.connector is None and
+                self.personal_browser_capability is None and self.synthetic_authorization is None and
+                isinstance(self.phone_worker_factory, NormalWorker) and self.budget_ledger.phone_standby_allowed() and
+                release_availability() == "available")
+
+    def request_phone_release(self, owner):
+        from windows_phone.normal_policy import request_release, RELEASE_REASONS
+        with self.lock:
+            if not owner or not self._can_request_phone_release():
+                raise ValueError("phone release unavailable")
+            worker = self.phone_worker_factory
+            cancelled = threading.Event()
+            def run():
+                outcome = "unconfirmed"
+                try: outcome = request_release(worker, cancelled)
+                except Exception: pass  # Only a confirmed native result may be projected to a browser.
+                finally:
+                    with self.lock:
+                        self.release_status, self.release_owner = outcome, None
+                        reason = worker.release_reason
+                        self.release_reason = reason if reason in RELEASE_REASONS else None
+                        self.release_error = (dict(worker.release_error, saved=worker.release_error_saved)
+                                              if worker.release_error else None)
+                        self.phase, self.thread, self.stop_event = "idle", None, None
+            self.release_owner, self.release_status = owner, "confirming"
+            self.release_reason = None
+            self.release_error = None
+            self.phase, self.stop_event = "phone-recovery", cancelled
+            self.thread = threading.Thread(target=run, name="phone-release", daemon=True)
+            try: self.thread.start()
+            except BaseException:
+                self.release_status, self.release_owner = "unconfirmed", None
+                self.phase, self.thread, self.stop_event = "idle", None, None
+                raise
 
     def audio_action(self, owner, action, settings=None):
         with self.lock:
@@ -379,6 +466,30 @@ class TrialSetup:
             self._prepare_locked(owner, data)
 
     def _prepare_locked(self, owner, data):
+        phone = isinstance(data, dict) and data.get("source") == "windows-phone"
+        phone_wait = 30
+        if phone:
+            phone_wait = data.pop("phone_answer_wait", 30)
+            if type(phone_wait) is not int or not 1 <= phone_wait <= 60:
+                raise ValueError("phone answer wait must be 1 to 60 whole seconds")
+            if (data.get("phone_audio_consent") is not True or
+                    data.get("phone_cost_consent") is not True):
+                raise ValueError("separate phone consent unavailable")
+            if self.phone_worker_factory is None:
+                raise ValueError("phone worker unavailable")
+            from windows_phone.normal_policy import NormalWorker
+            if self.connector is None and not isinstance(self.phone_worker_factory, NormalWorker):
+                raise ValueError("normal phone reception is not yet supported")
+            if (self.phone_session is not None or
+                    self.synthetic_authorization is not None or self.personal_browser_capability is not None or
+                    "external_audio_consent" in data or data.get("phone_audio_consent") is not True or
+                    data.get("phone_cost_consent") is not True or
+                    any(data.get(k) for k in ("budget_mode", "external_cost_confirmed", "managed_audio", "browser_audio", "nonbilling_fixed_greeting",
+                                               "private_proxy", "technical_short", "managed_response_stop", "live_audio_capture"))):
+                raise ValueError("phone worker or separate phone consent unavailable")
+            data.pop("phone_cost_consent")
+            data["external_audio_consent"] = data.pop("phone_audio_consent")
+            data["source"] = "external-pcm"
         # Reject unexpected fields rather than retaining or reflecting them.
         expected = {"key", "model", "voice", "backend", "backend_model", "elapsed", "usage",
                     "live_consent", "backend_consent", "spec_reviewed"}
@@ -386,9 +497,15 @@ class TrialSetup:
                 set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy", "technical_short", "managed_response_stop", "budget_mode", "external_cost_confirmed"}):
             raise ValueError("invalid settings")
         budget_mode = data.pop("budget_mode", None)
+        if phone and self.connector is None:
+            from windows_phone.normal_policy import MODE
+            budget_mode = MODE
         cost_confirmed = data.pop("external_cost_confirmed", False)
-        if budget_mode not in (None, api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION):
+        if budget_mode not in (None, api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION,
+                               api_budget.PHONE_USER_OPERATION):
             raise ValueError("unapproved budget mode")
+        if budget_mode == api_budget.PHONE_USER_OPERATION and not phone:
+            raise ValueError("phone settings required")
         if budget_mode == api_budget.BROWSER_USER_OPERATION and (
                 self.personal_browser_capability is not None or self.synthetic_authorization is not None):
             raise ValueError("user browser mode unavailable on trial server")
@@ -474,9 +591,17 @@ class TrialSetup:
         if data["live_consent"] is not True or data["spec_reviewed"] is not True:
             raise ValueError("explicit confirmation required")
         normal_user = budget_mode == api_budget.BROWSER_USER_OPERATION
+        normal_phone = phone and self.connector is None
         if normal_user and (data["elapsed"], data["usage"]) != (0, 0):
             raise ValueError("normal browser calls require user-controlled timing")
         for field in ("elapsed", "usage"):
+            if normal_phone:
+                from windows_phone.normal_policy import valid_seconds
+                if type(data[field]) in (int, float) and data[field] == 0:
+                    data[field] = None
+                if not valid_seconds(data[field]):
+                    raise ValueError("invalid stop limit")
+                continue
             try:
                 valid = (type(data[field]) in (int, float) and math.isfinite(data[field]) and
                          (data[field] == 0 if normal_user else 0 < data[field] <= api_budget.CONVERSATION_USAGE_SECONDS))
@@ -486,9 +611,11 @@ class TrialSetup:
                 raise ValueError("invalid stop limit")
         argv = ["--live", "--media", "incoming", "--model", data["model"], "--voice", data["voice"],
                 "--budget-condition", "External self-confirmation includes past, pending and expected usage; not an app-enforced cap",
-                "--key-stdin", "--incoming-wait", str(30 if normal_user else min(data["elapsed"], 30))]
+                "--key-stdin", "--incoming-wait", str(phone_wait if normal_phone else 30 if normal_user else min(data["elapsed"], 30))]
         if not normal_user:
-            argv += ["--max-elapsed", str(data["elapsed"]), "--max-usage-seconds", str(data["usage"])]
+            for field, option in (("elapsed", "--max-elapsed"), ("usage", "--max-usage-seconds")):
+                if data[field] is not None:
+                    argv += [option, str(data[field])]
         if backend == "responses":
             argv += ["--backend-model", backend_model, "--allow-backend-charges"]
         args = live_trial.parser().parse_args(argv)
@@ -496,6 +623,9 @@ class TrialSetup:
         args.incoming_caller_source = source
         args.incoming_external_consent = external_consent
         args.incoming_managed_audio = managed_audio
+        args.incoming_phone_factory = self.phone_worker_factory if phone else None
+        if phone:
+            args.phone_audio_consent = args.phone_cost_consent = True  # Both checked above.
         args.incoming_browser_audio = browser_audio
         if source == 'pjsip':
             args.incoming_technology = 'PJSIP'
@@ -504,7 +634,7 @@ class TrialSetup:
             # exposing a hash of the SIP credentials or retaining them in it.
             args.incoming_sip_profile_binding = secrets.token_hex(16)
         # Capture the timing mode with the prepared call, not later UI edits.
-        args.incoming_conversation_timed = (not normal_user and data['elapsed'] == api_budget.CONVERSATION_SECONDS and
+        args.incoming_conversation_timed = (not phone and not normal_user and data['elapsed'] == api_budget.CONVERSATION_SECONDS and
             data['usage'] == api_budget.CONVERSATION_USAGE_SECONDS and
             (source == 'external-pcm' or source == 'pjsip'))
         args.incoming_live_capture_directory = capture
@@ -531,6 +661,8 @@ class TrialSetup:
             self.preparation_mode = budget_mode
             self.preparation_nonce = secrets.token_urlsafe(32) if budget_mode in (
                 api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION) else None
+            if phone:
+                self.preparation_nonce = secrets.token_urlsafe(32)
             self.owner = owner
             self.phase = "prepared"
 
@@ -541,6 +673,12 @@ class TrialSetup:
                 raise ValueError("no owned preparation")
             connector = self.prepared[2]
             args = self.prepared[0]
+            phone_factory = getattr(args, "incoming_phone_factory", None)
+            if phone_factory is not None and (self.phone_worker_factory is not phone_factory or
+                                              self.phone_session is not None):
+                raise ValueError("phone preparation is no longer current")
+            if connector is None and phone_factory is not None and not api_budget.phone_settings_approved(args):
+                raise ValueError("phone preparation policy mismatch")
             external = self.preparation_nonce is not None
             personal = self.personal_browser_prepared
             captured_mode = self.preparation_mode
@@ -561,7 +699,10 @@ class TrialSetup:
                 if owner == self.audio_owner:
                     self._release_audio_on_failure()
                 raise ValueError("external route or manual steps unconfirmed")
-            if not nonbilling:
+            if not nonbilling and phone_factory is not None:
+                if not external or not self.budget_ledger.phone_standby_allowed():
+                    raise ValueError("phone ledger unavailable")
+            elif not nonbilling:
                 if not external:
                     raise ValueError("paid trial budget is unresolved")
                 budget_snapshot = (self.budget_ledger.browser_user_snapshot if normal else self.budget_ledger.personal_browser_snapshot if personal else self.budget_ledger.external_snapshot)
@@ -575,13 +716,15 @@ class TrialSetup:
                 if self.mock.call is not None or self.mock.state not in {"idle", "ended", "fault"}:
                     raise ValueError("mock call in progress")
                 args, key_input, connector = self.prepared
+                if phone_factory and nonbilling and key_input.key != "synthetic-key":
+                    raise ValueError("phone connector requires a nonbilling test key")
                 budget_run_id = None
                 response_stop_limit = (dict(api_budget.MANAGED_STOP_CONDITIONS)
                                        if nonbilling and args.incoming_managed_response_stop else None)
                 synthetic = self.synthetic_authorization
                 if synthetic is not None:
                     synthetic.begin_start(self, owner, nonce, args)
-                if not nonbilling:
+                if not nonbilling and phone_factory is None:
                     try:
                         # Persist before entering the runner. A crash or concurrent
                         # server cannot silently turn an uncertain attempt into zero.
@@ -615,6 +758,8 @@ class TrialSetup:
                 if synthetic is not None:
                     synthetic.activate(self)
                 self.browser_user_active_nonce = self.preparation_nonce if normal else None
+                self.phone_active_nonce = self.preparation_nonce if phone_factory else None
+                self.phone_operation_mode = captured_mode if phone_factory else None
                 self.prepared, self.owner = None, None
                 self.preparation_nonce = None
                 self.preparation_mode = None
@@ -627,6 +772,8 @@ class TrialSetup:
                 self.current = self.result = None
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
+                self.phone_capability = secrets.token_urlsafe(32) if phone_factory else None
+                self.phone_active_owner = owner if phone_factory else None
                 self.stop_event = threading.Event()
                 if args.incoming_technical_short:
                     # Includes lock/admission/thread scheduling, not just connection.
@@ -635,7 +782,8 @@ class TrialSetup:
                                        if budget_run_id is not None and args.incoming_private_proxy else None)
                 self.phase = "starting"
                 try:
-                    self.thread = threading.Thread(target=self._run, args=(args, key_input, connector, budget_run_id,
+                    runner = self._run_phone_standby if phone_factory else self._run
+                    self.thread = threading.Thread(target=runner, args=(args, key_input, connector, budget_run_id,
                                                                           response_stop_limit, self.private_budget, personal, captured_mode), daemon=True)
                     self.thread.start()
                 except BaseException as error:
@@ -655,6 +803,7 @@ class TrialSetup:
                         except (OSError, ValueError, UnicodeError, TypeError):
                             self.result["budget_recorded"] = False
                     self.phase, self.thread, self.stop_event = "finished", None, None
+                    self.phone_active_owner = self.phone_active_nonce = self.phone_capability = None
                     if args.incoming_managed_audio:
                         self._release_audio_on_failure()
                     if isinstance(error, Exception):
@@ -663,12 +812,95 @@ class TrialSetup:
             finally:
                 self.mock.action_lock.release()
 
-    def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None, personal=False, captured_mode=None):
+    def _run_phone_standby(self, args, key_input, connector, *options):
+        # Only the active owner's thread retains the submitted key until standby ends.
+        # Each call gets a disposable reader and a fresh usage reservation.
+        armed_key = key_input.key
+        key_input.clear()
+        ledger = self.budget_ledger if connector is None else self.phone_test_ledger
+        from windows_phone.supervisor import Session
+        while True:
+            with self.lock:
+                stop = self.stop_event
+                from windows_phone.package_status import RegisteredWorker
+                from windows_phone.normal_policy import NormalWorker
+                factory = args.incoming_phone_factory
+                if ledger is not None and not ledger.phone_standby_allowed():
+                    key_input.clear()
+                    self.phone_active_owner = self.phone_active_nonce = self.phone_capability = None
+                    self.result = {"reason":"price-or-settings-unavailable","finalization":"not-started",
+                                   "connection_attempts":0}
+                    self.phase = "finished"
+                    return
+                seconds = None if args.max_elapsed is None else args.max_elapsed + 15
+                if args.incoming_conversation_timed:
+                    seconds+=api_budget.STARTUP_GRACE_SECONDS+api_budget.CLOSE_GRACE_SECONDS
+                launch = ((lambda: factory.launch(args.incoming_wait, seconds))
+                          if isinstance(factory, (NormalWorker, RegisteredWorker)) else factory)
+                session = Session(launch, seconds, stop)
+                self.phone_session = session
+                self.phone_last_session = session
+            while not session.admitted.wait(.02):
+                if stop.is_set() or session.finished.is_set():
+                    break
+            if stop.is_set() or not session.admitted.is_set():
+                released = session.finalize()
+                with self.lock:
+                    if released:
+                        self.phone_session = None
+                    if released and session.owner.outcome == "not-admitted":
+                        skip = getattr(getattr(session.owner, "retention", None), "skip", None)
+                        self.phone_last_skip = ({**skip, "at": time.strftime("%H:%M:%S")}
+                                                if isinstance(skip, dict) else None)
+                    if (released and session.owner.outcome == "not-admitted" and not stop.is_set() and
+                            self.phone_active_owner is not None and self.phone_worker_factory is args.incoming_phone_factory):
+                        self.phone_capability = secrets.token_urlsafe(32)
+                        continue
+                    key_input.clear()
+                    self.phone_active_owner = self.phone_active_nonce = self.phone_capability = None
+                    phone_start_reason = None
+                    if (isinstance(factory, NormalWorker) and not released and not session.admitted.is_set()
+                            and session.finished.is_set() and session.owner is not None and session.owner.exit_confirmed):
+                        # Only the authenticated normal relay forwards these native
+                        # pre-registration refusals. None attests cleanup.
+                        phone_start_reason = {
+                            22: "exclusive-access-unconfirmed",
+                            23: "registration-present",
+                            24: "registration-unconfirmed",
+                        }.get(session.owner.child.returncode)
+                    start_failed = bool(phone_start_reason or getattr(session, "start_failed", False) or
+                                        (session.owner and session.owner.outcome == "startup-failed") or
+                                        (not stop.is_set() and not session.admitted.is_set() and
+                                         session.owner and getattr(session.owner, "proxy_failure", False)))
+                    reason = ("phone-route-unavailable" if released and session.owner.outcome=="route-unavailable"
+                              else "phone-start-failed" if released and start_failed
+                              else "interrupted" if released else "cleanup-unconfirmed")
+                    self.result = {"reason":reason,
+                                   "finalization":"not-started" if released else "unconfirmed",
+                                   "connection_attempts":0}
+                    if start_failed:
+                        self.result.update(phone_start_failed=True, phone_cleanup_confirmed=released)
+                    if phone_start_reason:
+                        self.result["phone_start_reason"] = phone_start_reason
+                    if isinstance(factory, NormalWorker) and session.owner is not None:
+                        detail = getattr(getattr(session.owner, "retention", None), "failure", None)
+                        if detail is not None:
+                            self.result["phone_failure"] = detail
+                    self.phase = "finished"
+                    return
+            if not self._run(copy.copy(args), KeyInput(armed_key), connector, *options, repeat_phone=True):
+                return
+
+    def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None, personal=False, captured_mode=None, *, repeat_phone=False):
         managed = getattr(args, "incoming_managed_audio", False) is True
         retain_audit = getattr(args, "incoming_reception_audit", False) is True
         reception_audit = None
         reception_diagnostics = None
         adapter_started = False
+        phone_factory = getattr(args, "incoming_phone_factory", None)
+        call_stop = self.stop_event
+        confirmed_phone = False
+        phone_ledger = (self.budget_ledger if connector is None else self.phone_test_ledger) if repeat_phone else None
         response_stop_requested = False
         response_observation_failed = False
         managed_stop = (ManagedResponseStop(response_stop_limit['managed_stop_observed_responses'], self.stop_event)
@@ -692,7 +924,7 @@ class TrialSetup:
             with self.lock:
                 # A timed-out short runner may still be unwinding in its owned
                 # reaper. Its late callbacks cannot revive public trial state.
-                if self.phase == 'finished':
+                if self.phase == 'finished' or self.stop_event is not call_stop:
                     return
                 self.current = console
                 stopping = self.stop_event.is_set()
@@ -733,6 +965,16 @@ class TrialSetup:
                     managed_failure(console, 'adapter-start-or-check', error)
             if self.observer:
                 self.observer(stage, console)
+            if phone_factory is not None and stage == "poll" and not stopping and not self.stop_event.is_set():
+                if (self.phone_session is not None and self.phone_session.peer is None and
+                        getattr(console, "local_caller", None) is not None):
+                    self.phone_session.bind(self.phone_capability, self.port, console)
+                elif self.phone_session is not None and self.phone_session.finished.is_set():
+                    if self.phone_session.failed:
+                        managed_failure(console, "phone-worker-failed")
+                    elif self.phone_session.owner and self.phone_session.owner.outcome == "not-admitted":
+                        self.stop_event.set()
+                        console.cancel.set()
         result = None
         try:
             mode = getattr(args, 'budget_mode', None)
@@ -742,6 +984,9 @@ class TrialSetup:
                     (mode == api_budget.BROWSER_USER_OPERATION and
                      (captured_mode != api_budget.BROWSER_USER_OPERATION or
                       not api_budget.browser_user_settings_approved(args) or
+                       api_budget._runtime_fingerprint() != api_budget._LOADED_FINGERPRINT)) or
+                    (mode == api_budget.PHONE_USER_OPERATION and
+                     (not api_budget.phone_settings_approved(args) or
                       api_budget._runtime_fingerprint() != api_budget._LOADED_FINGERPRINT)) or
                     (mode == api_budget.EXTERNAL_SELF_CONFIRMATION and
                      (api_budget.external_price_status() != 'valid' or not api_budget.external_settings_approved(args) or
@@ -753,6 +998,25 @@ class TrialSetup:
             else:
                 options = {'connector': connector, 'stdin': key_input, 'stop_event': self.stop_event,
                            'observer': observe, 'history_store': self.history_store}
+                if phone_factory is not None:
+                    session = self.phone_session
+                    def phone_connector(**kw):
+                        nonlocal budget_run_id
+                        with self.lock:
+                            if (connector is not self.connector or session is None or
+                                    self.phone_session is not session or self.phone_active_owner is None or
+                                    self.stop_event is not call_stop or self.phone_worker_factory is not phone_factory):
+                                raise ValueError("stale phone connection")
+                            session.claim_connection()
+                            if phone_ledger is not None:
+                                budget_run_id = phone_ledger.reserve_phone_connection(args)
+                        if connector is None:
+                            return live_trial.OpenAILiveAdapter.connect_authorized(**kw)
+                        return connector(**kw)
+                    if connector is None:
+                        args.incoming_authorized_phone_connector = phone_connector
+                    else:
+                        options['connector'] = phone_connector
                 if personal:
                     options['personal_browser_grant'] = True
                 if captured_mode == api_budget.BROWSER_USER_OPERATION:
@@ -811,6 +1075,8 @@ class TrialSetup:
                     except Exception:
                         pass  # finish atomically seals too; failures retain the pending intent.
             key_input.clear()
+            if hasattr(args, "incoming_authorized_phone_connector"):
+                del args.incoming_authorized_phone_connector
             if hasattr(args, 'incoming_sip_profile_binding'):
                 args.incoming_sip_profile = None
             # Also cover runner exceptions or early returns that never notified
@@ -826,6 +1092,25 @@ class TrialSetup:
                 with self.lock:
                     if self.audio.phase == "idle":
                         self.audio_owner = None
+            if phone_factory is not None and self.phone_session is not None:
+                session = self.phone_session
+                saved = False
+                if session.binding:
+                    try:
+                        saved = sum(row["call_record_id"] == session.binding["call_record_id"]
+                                    for row in self.history_store.read()) == 1
+                    except (OSError, KeyError, ValueError, TypeError):
+                        pass
+                released = session.finalize(end_saved=(saved and not call_stop.is_set() and
+                    visible.get("reason")=="reception-complete" and visible.get("finalization")=="closed" and
+                    visible.get("channel_end_confirmed") is True and visible.get("owned_pbx_stopped") is True))
+                if released and (session.owner.outcome == "not-admitted" or
+                                 (session.owner.phone_ended and saved and visible.get("finalization") == "closed")):
+                    confirmed_phone = session.owner.phone_ended and saved
+                    self.phone_session = None
+                else:
+                    visible["finalization"] = "unconfirmed"
+                    visible["reason"] = "cleanup-unconfirmed"
         if retain_audit:
             visible["reception_audit"] = reception_audit
             visible["reception_diagnostics"] = reception_diagnostics
@@ -834,9 +1119,12 @@ class TrialSetup:
                 if result is not None and result.get('cleanup_running') is True:
                     # The owned reaper may still be unwinding: do not release
                     # the durable intent or claim that its usage is final.
+                    # An unconfirmed phone end is still recorded (finalization
+                    # stays "unconfirmed") rather than blocking later starts.
                     visible["budget_recorded"] = False
                 else:
-                    self.budget_ledger.finish(budget_run_id, result)
+                    ledger = self.budget_ledger if phone_ledger is None else phone_ledger
+                    ledger.finish(budget_run_id, result)
                     visible["budget_recorded"] = True
             except (OSError, ValueError, UnicodeError, TypeError):
                 # The durable pending marker must remain unresolved on failure.
@@ -852,6 +1140,17 @@ class TrialSetup:
                 visible['elapsed_limit_exceeded'] = (visible.get('elapsed_limit_exceeded') is True or
                                                      total > api_budget.TECHNICAL_SECONDS)
         with self.lock:
+            if (repeat_phone and confirmed_phone and not call_stop.is_set() and
+                    (phone_ledger is None or visible.get("budget_recorded") is True) and
+                    self.phone_active_owner is not None and self.phone_worker_factory is phone_factory and
+                    connector is self.connector and result and result.get("cleanup_running") is not True and
+                    visible.get("owned_pbx_stopped") is True and visible.get("channel_end_confirmed") is True and
+                    visible.get("reason") in {"reception-complete", "no-response", "remote-end", "channel-ended"}):
+                self.current = self.result = None
+                self.phone_capability = secrets.token_urlsafe(32)
+                self.stop_event = threading.Event()
+                self.phase = "starting"
+                return True
             # The closed console can retain the adapter and WebSocket handshake
             # headers. Keep only its detached public status, never the engine.
             try:
@@ -860,6 +1159,9 @@ class TrialSetup:
             except Exception:
                 self.current = None
             self.result = visible
+            self.phone_capability = None
+            self.phone_active_owner = None
+            self.phone_active_nonce = None
             self.phase = "finished"
 
     def cancel(self, owner, nonce=None):
@@ -872,6 +1174,10 @@ class TrialSetup:
                     self.audio.release()
                     self.audio_owner = None
             elif self.phase in {"starting", "running", "stopping"}:
+                if self.phone_active_owner is not None and (
+                        owner != self.phone_active_owner or not isinstance(nonce, str) or
+                        not self.phone_active_nonce or not secrets.compare_digest(nonce, self.phone_active_nonce)):
+                    raise ValueError("stale or foreign phone cancellation")
                 if self.browser_user_active_owner is not None and (
                         owner != self.browser_user_active_owner or not isinstance(nonce, str) or
                         not self.browser_user_active_nonce or
@@ -909,10 +1215,17 @@ class TrialSetup:
             raise ValueError("media gate unconfirmed") from None
 
     def disconnected(self, owner):
+        stop_phone = False
         stop_synthetic = False
         stop_personal = False
         active_nonce = None
         with self.lock:
+            if self.release_owner is not None and self.release_owner == owner:
+                self.stop_event.set()
+            stop_phone = (owner is not None and self.phone_active_owner == owner and
+                          self.phase in {"starting", "running", "stopping"})
+            if stop_phone:
+                active_nonce = self.phone_active_nonce
             if self.personal_browser_owner == owner:
                 stop_personal = self.personal_browser_active and self.phase in {"starting", "running", "stopping"}
             if self.browser_user_active_owner == owner:
@@ -936,7 +1249,7 @@ class TrialSetup:
                     # Only once it ends may a new socket retry an unconfirmed
                     # cleanup; it never inherits the active trial's grant.
                     self.audio_owner = None
-        if stop_synthetic or stop_personal:
+        if stop_synthetic or stop_personal or stop_phone:
             try:
                 self.cancel(owner, nonce=active_nonce)
             except ValueError:
@@ -953,6 +1266,17 @@ class TrialSetup:
 
     def reset(self):
         with self.lock:
+            session = self.phone_session
+            if session is not None:
+                # Only a worker process that may still act blocks the reset. A
+                # finished session whose process has exited can do nothing more;
+                # keeping it would block every later start until a restart.
+                owner = getattr(session, "owner", None)
+                child = getattr(owner, "child", None)
+                if (not session.finished.is_set() or session.thread.is_alive() or
+                        (child is not None and child.poll() is None)):
+                    raise ValueError("phone worker cleanup unconfirmed")
+                self.phone_session = None
             if self.phase != "finished" or (self.thread and self.thread.is_alive()):
                 raise ValueError("trial is not finished")
             if self.browser_user_active_owner is not None and not self._normal_cleanup_confirmed():
@@ -963,6 +1287,8 @@ class TrialSetup:
             self.personal_browser_active = False
             self.browser_user_active_owner = None
             self.browser_user_active_nonce = None
+            self.phone_active_owner = self.phone_active_nonce = None
+            self.phone_operation_mode = None
             self.rearmed_binding = None
             self.phase = "idle"
 
@@ -976,10 +1302,15 @@ class TrialSetup:
             if self.current is not None and hasattr(self.current, "cancel"):
                 self.current.cancel.set()
             thread = self.thread
+            phone_pending = self.phone_session is not None
         if thread:
             # incoming.run can wait for its start thread and then do bounded
             # forced cleanup; do not silently report shutdown while it runs.
-            thread.join(timeout=60)
+            if phone_pending:
+                from windows_phone.supervisor import SESSION_JOIN_SECONDS
+                thread.join(timeout=SESSION_JOIN_SECONDS + 5)
+            else:
+                thread.join(timeout=60)
             if thread.is_alive():
                 raise RuntimeError("trial cleanup is unconfirmed")
         try:
