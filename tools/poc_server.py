@@ -1756,7 +1756,7 @@ def _serve_console(console, port, setup=None, history_store=None):
                         elif action == "save-key":
                             setup.save_key(command.get("settings"))
                         elif action == "delete-key":
-                            setup.delete_key()
+                            setup.delete_key(command.get("settings"))
                         elif action in {"reconcile-budget", "register-budget-plan"}:
                             # Keep historical records intact; the public workflow
                             # no longer accepts or calculates financial data.

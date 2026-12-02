@@ -119,6 +119,8 @@
     <details id="phone-setup" class="panel setup-panel"><summary><strong>電話をつなぐ</strong><span class="small">実際の番号はまだ接続されていません</span></summary><p>設定前に試せるのはパソコン内の模擬通話です。固定HGWの単回試験は対象内線を確認しますが、Windows・HGWでの成立は未検証です。携帯Bluetoothはまだ接続できません。</p><p>Dotsを相手役にする試験は、専用の音声入力・返答出力と手動の通話開始が必要です。準備しただけで「接続済み」とは表示しません。</p><a class="text-link" href="#journey">電話をつながず、まず非課金で試す</a></details>
     <details class="panel setup-panel" id="api-panel"><summary><strong>AIを設定する</strong> <span class="small">利用キーと音声</span></summary>
       <p>利用キーをこのPCに入力・保存・変更できます。保存だけでは通信は始まりません。</p>
+      <label>AIの提供元 <select id="api-provider"><option value="openai" selected>OpenAI</option><option value="gemini">Google Gemini（スマホ受付のみ）</option></select></label>
+      <label id="gemini-paid-label" class="setup-check" hidden><input id="gemini-paid" type="checkbox"> このGeminiキーは、請求先を設定したプロジェクト（有料枠）のキーです。無料枠では送った内容がGoogleの改善に使われ、人が読む場合があるため、電話には使えません。</label>
       <details><summary>モデルと音声</summary><p id="customer-model-voice" class="small">音声会話：gpt-live-1.1 / harema、受付処理：gpt-6-luna（出力上限1024）。</p></details>
       <p id="api-key-state" class="small" role="status">保存状態を確認中</p>
         <details id="customer-key-edit" open><summary>キーを入力・変更する</summary>

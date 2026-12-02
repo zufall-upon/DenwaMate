@@ -1442,7 +1442,7 @@ $("volume").oninput = () => { const value = Number($("volume").value); $("volume
 
 // The setup channel is separate from call control and never puts a key in a
 // URL, localStorage, diagnostic object, status message or rendered markup.
-let setupSocket, setupToken = null, setupPhase = "idle", setupBusy = false, setupTestBackend = false, setupKeyState = "unavailable", setupBudget = null, setupFailure = false, setupPjsipBinding = null, setupPreparationNonce = null, setupRunNonce = null, setupRearmedBinding = null, setupResult = null;
+let setupSocket, setupToken = null, setupPhase = "idle", setupBusy = false, setupTestBackend = false, setupKeyState = "unavailable", openaiKeyState = "unavailable", geminiKeyState = "unavailable", setupBudget = null, setupFailure = false, setupPjsipBinding = null, setupPreparationNonce = null, setupRunNonce = null, setupRearmedBinding = null, setupResult = null;
 let dotsAudio = null, dotsCandidates = [], setupManaged = false, dotsActionError = "";
 let shortTimingPrevious = {};
 function restoreShortTiming() {
@@ -1702,6 +1702,41 @@ $("phone-answer-save").onclick = () => {
 };
 // Normal phone reception: the two consent boxes and "use saved key" are
 // owner defaults (always on, not shown) instead of per-start checkboxes.
+// AI provider. Gemini is offered for phone reception only; the PC conversation
+// route keeps OpenAI. Each provider has its own saved key on the server.
+const providerKey = "denwamate-ai-provider-v1";
+const geminiPaidKey = "denwamate-gemini-paid-v1";
+const providerDefaults = {
+  openai: {model: "gpt-live-1.1", voice: "harema", backendModel: "gpt-6-luna",
+           text: "音声会話：gpt-live-1.1 / harema、受付処理：gpt-6-luna（出力上限1024）。"},
+  gemini: {model: "gemini-3.8-live", voice: "Kore", backendModel: null,
+           text: "音声会話：gemini-3.8-live / Kore、受付処理：同じGeminiモデル。"}};
+function selectedProvider() { return $("api-provider").value === "gemini" ? "gemini" : "openai"; }
+function storedProvider() { try { return localStorage.getItem(providerKey) === "gemini" ? "gemini" : "openai"; } catch (_) { return "openai"; } }
+function syncProviderKeyState() { setupKeyState = selectedProvider() === "gemini" ? geminiKeyState : openaiKeyState; }
+function applyProvider(provider, persist = true) {
+  provider = provider === "gemini" ? "gemini" : "openai";
+  const d = providerDefaults[provider];
+  $("api-provider").value = provider;
+  $("api-model").value = d.model; $("api-voice").value = d.voice; $("api-backend").value = "responses";
+  $("api-backend-model").value = d.backendModel || d.model;
+  $("api-backend-model").readOnly = provider === "gemini";
+  $("customer-model-voice").textContent = d.text;
+  $("gemini-paid-label").hidden = provider !== "gemini";
+  $("api-key").value = "";
+  syncProviderKeyState();
+  if (persist) { try { localStorage.setItem(providerKey, provider); } catch (_) {} }
+}
+$("api-provider").onchange = () => { applyProvider($("api-provider").value); setupRender({phase: setupPhase}); };
+$("gemini-paid").onchange = () => {
+  try { localStorage.setItem(geminiPaidKey, $("gemini-paid").checked ? "1" : "0"); } catch (_) {}
+  setupRender({phase: setupPhase});
+};
+$("api-model").addEventListener("input", () => {
+  if (selectedProvider() === "gemini") $("api-backend-model").value = $("api-model").value.trim();
+});
+try { $("gemini-paid").checked = localStorage.getItem(geminiPaidKey) === "1"; } catch (_) {}
+if (storedProvider() === "gemini") applyProvider("gemini", false);
 function applyPhoneDefaults() {
   const normal = phoneNormal();
   if (normal) {
@@ -1718,6 +1753,7 @@ function missingSetup() {
     if (!phoneAvailable) missing.push("使用可能なWindowsスマホ受付接続");
     if (phoneNormal() && !validAnswerWait(answerWait())) missing.push("応答までの秒数（1〜60の整数）");
     if (!$("phone-audio").checked || !$("phone-cost").checked) missing.push("スマホ通話専用の音声・料金の同意");
+    if (selectedProvider() === "gemini" && !$("gemini-paid").checked) missing.push("Geminiキーが有料枠であることの確認");
   }
   if (!$("api-key").value.trim() && !($("api-use-saved").checked && setupKeyState === "saved")) missing.push("利用キー");
   if (!$("api-model").value.trim()) missing.push("AIモデル");
@@ -1865,7 +1901,9 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   phoneSessionError = status.phone_session_error && typeof status.phone_session_error === "object" ? status.phone_session_error : null;
   phoneLastOutcome = status.phone_last_outcome && typeof status.phone_last_outcome === "object" ? status.phone_last_outcome : null;
   if (previousPhase !== "idle" && setupPhase === "idle") $("phone-audio").checked = $("phone-cost").checked = false;
-  if (typeof status.key_state === "string") setupKeyState = status.key_state;
+  if (typeof status.key_state === "string") openaiKeyState = status.key_state;
+  if (typeof status.gemini_key_state === "string") geminiKeyState = status.gemini_key_state;
+  syncProviderKeyState();
   if (status.budget && typeof status.budget === "object")
     setupBudget = status.phase === "idle" && !personalBrowserCapability && status.browser_user_budget ?
       status.browser_user_budget : status.budget;
@@ -1914,11 +1952,12 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("api-trial-consents").hidden = normalPhone;
   $("legacy-elapsed").hidden = $("legacy-usage").hidden = normalPhone;
   document.body.dataset.phoneNormal = String(normalPhone);
+  const gemini = selectedProvider() === "gemini";
   const phoneBackend = $("api-backend").value === "responses" ?
-    `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}` :
+    (gemini ? "受付内容の整理：同じGeminiモデル" : `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}`) :
     $("api-backend").value === "client" ? "追加の受付backendなし" : "受付backend未選択";
   $("phone-selection").textContent = normalPhone ?
-    `今回の設定：OpenAI Live ${$("api-model").value.trim() || "未入力"} / 音声 ${$("api-voice").value.trim() || "未入力"} / ${phoneBackend} / 応答まで：${validAnswerWait(answerWait()) ? answerWait() + "秒" : "入力を確認"} / AI受付の経過時間：${phoneLimitText("phone-elapsed")} / Live利用時間：${phoneLimitText("phone-usage")}` : "";
+    `今回の設定：${gemini ? "Google Gemini Live" : "OpenAI Live"} ${$("api-model").value.trim() || "未入力"} / 音声 ${$("api-voice").value.trim() || "未入力"} / ${phoneBackend} / 応答まで：${validAnswerWait(answerWait()) ? answerWait() + "秒" : "入力を確認"} / AI受付の経過時間：${phoneLimitText("phone-elapsed")} / Live利用時間：${phoneLimitText("phone-usage")}` : "";
   $("api-spec-text").textContent = normalPhone ? "今回のスマホ受付のモデル・音声と接続条件を確認しました" : "この試験のモデル・音声と接続条件を確認しました";
   $("api-live-consent-text").textContent = normalPhone ? "今回の待受で受付する各通話のLive課金利用を許可する" : "Liveの課金利用を今回1回だけ許可する";
   $("api-backend-consent-text").textContent = normalPhone ? "今回の待受で受付する各通話のResponses課金利用を許可する" : "Responsesの別途課金利用も今回1回だけ許可する";
@@ -2150,7 +2189,7 @@ $("phone-timing-save").onclick = () => {
   }
 };
 $("api-save-key").onclick = () => {
-  const settings = {key: $("api-key").value}; $("api-key").value = "";
+  const settings = {key: $("api-key").value, provider: selectedProvider()}; $("api-key").value = "";
   $("customer-key-feedback").textContent = "保存を確認中です。";
   try { if (!setupSend("save-key", settings)) $("customer-key-feedback").textContent = "設定に接続できず、保存できませんでした。入力欄は消去しました。"; }
   catch (_) { setupBusy = false; $("customer-key-feedback").textContent = "保存要求を送信できませんでした。入力欄は消去しました。"; }
@@ -2159,7 +2198,7 @@ $("api-save-key").onclick = () => {
 };
 $("api-delete-key").onclick = () => {
   $("api-key").value = "";
-  try { $("customer-key-feedback").textContent = setupSend("delete-key") ? "削除を確認中です。" : "設定に接続できず、削除できませんでした。"; }
+  try { $("customer-key-feedback").textContent = setupSend("delete-key", {provider: selectedProvider()}) ? "削除を確認中です。" : "設定に接続できず、削除できませんでした。"; }
   catch (_) { setupBusy = false; $("customer-key-feedback").textContent = "削除要求を送信できませんでした。"; }
   setupRender({phase: setupPhase});
 };
@@ -2172,6 +2211,9 @@ $("api-check").onclick = () => {
     spec_reviewed: $("api-spec").checked, live_consent: $("api-live-consent").checked, backend_consent: $("api-backend-consent").checked,
     private_proxy: $("api-private-proxy").checked, technical_short: $("api-technical-short").checked,
     managed_response_stop: $("api-managed-stop").checked, use_saved_key: $("api-use-saved").checked};
+  // Gemini is phone-only; every other route stays OpenAI.
+  settings.provider = settings.source === "windows-phone" ? selectedProvider() : "openai";
+  settings.gemini_paid = settings.provider === "gemini" && $("gemini-paid").checked;
   if (settings.source === "external-pcm") { settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = true; }
   if (settings.source === "windows-phone") {
     if (!phoneAvailable || !$("phone-audio").checked || !$("phone-cost").checked) return;
@@ -2248,6 +2290,7 @@ $("beginner-phone").onclick = () => {
     return;
   }
   showWorkspace("settings");
+  applyProvider(storedProvider(), false); // Restore after the OpenAI-only PC route.
   document.body.dataset.phoneSetup = "true";
   $("other-features").open = true; $("api-panel").open = true;
   $("api-mode").value = "live"; $("api-fields").hidden = false;
@@ -2275,6 +2318,7 @@ $("beginner-confirm-start").onclick = () => {
   // These fixed values and confirmations describe this explicit browser-caller
   // request. The server still validates the captured settings and nonce.
   $("api-mode").value = "live"; $("api-fields").hidden = false;
+  applyProvider("openai", false); // The PC conversation route is OpenAI only.
   $("api-source").value = "browser-pcm"; $("api-model").value = setupBudget?.mode === "external-self-confirmation" ? "gpt-live-1" : "gpt-live-1.1"; $("api-voice").value = "harema";
   $("api-backend").value = "responses"; $("api-backend-model").value = "gpt-6-luna";
   // The injected test backend still requires bounded fixture timing. The

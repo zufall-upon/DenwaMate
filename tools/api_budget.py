@@ -100,7 +100,7 @@ def _runtime_fingerprint():
     directory = Path(__file__).parent
     digest = hashlib.sha256()
     for name in ('api_budget.py', 'api_setup.py', 'poc_server.py', 'live_trial.py', 'incoming_trial.py',
-                 'voice_ai.py', 'private_audio.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
+                 'voice_ai.py', 'gemini_live.py', 'private_audio.py', 'live_transport.py', 'media_diagnostics.py', 'local_caller.py', 'reception_history.py',
                  'external_audio.py', 'external_pcm_bridge.py', 'desktop_dots_trial.py',
                  'dots_nonbilling_probe.py', 'private_browser_short_trial.py',
                  'windows_phone/normal_policy.py', 'windows_phone/normal_release.py',

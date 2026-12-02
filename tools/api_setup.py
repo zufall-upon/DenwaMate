@@ -14,7 +14,9 @@ import time
 
 import live_trial
 import api_budget
-from private_store import PrivateKeyStore, valid_key
+from private_store import DEFAULT_DIRECTORY as PRIVATE_DIRECTORY, PrivateKeyStore, valid_key
+
+PROVIDERS = ("openai", "gemini")
 from voice_ai import clean_startup_diagnostic, observed_responses_reached, ManagedResponseStop
 
 LIVE_CAPTURE_DIRECTORY = "/home/user/_temp/DenwaMate/runs/dots-live-trial10-ready-20261112"
@@ -109,6 +111,8 @@ class TrialSetup:
         self.release_owner = None
         self.audio, self.port, self.audio_owner = audio, port, None
         self.key_store = key_store if key_store is not None else PrivateKeyStore()
+        # A separate private store, so an OpenAI key is never sent to Google.
+        self.gemini_key_store = PrivateKeyStore(PRIVATE_DIRECTORY.with_name("gemini-private"))
         self.budget_ledger = budget_ledger if budget_ledger is not None else api_budget.BudgetLedger()
         if budget_ledger is None:
             # No earlier server process can still finish its own pending intent.
@@ -195,6 +199,10 @@ class TrialSetup:
                 key_state = "saved" if self.key_store.exists() else "not_saved"
             except (OSError, ValueError, UnicodeError):
                 key_state = "unavailable"
+            try:
+                gemini_key_state = "saved" if self.gemini_key_store.exists() else "not_saved"
+            except (OSError, ValueError, UnicodeError):
+                gemini_key_state = "unavailable"
             external = bool(self.prepared and self.preparation_nonce is not None)
             # The public UI no longer performs or exposes financial calculations.
             # Existing ledger records remain untouched; this is a start condition only.
@@ -295,7 +303,7 @@ class TrialSetup:
                     **({"run_nonce": self.phone_active_nonce} if owner is not None and
                        owner == self.phone_active_owner and self.phone_active_nonce is not None else {}),
                     **({"preparation_nonce": self.preparation_nonce} if external and owner == self.owner else {}),
-                    "key_state": key_state, "budget": budget, "browser_user_budget": normal_budget,
+                    "key_state": key_state, "gemini_key_state": gemini_key_state, "budget": budget, "browser_user_budget": normal_budget,
                      "managed_audio": bool(self.prepared and self.prepared[0].incoming_managed_audio),
                      "pjsip_plan_binding": (getattr(self.prepared[0], 'incoming_sip_profile_binding', None)
                                              if self.prepared else None),
@@ -417,18 +425,31 @@ class TrialSetup:
         if self.audio.phase == "idle":
             self.audio_owner = None
 
+    def _provider_store(self, data, allowed):
+        """Key store for the requested provider; OpenAI when none is named."""
+        if data is None:
+            data = {}
+        if not isinstance(data, dict) or not set(data) <= allowed | {"provider"}:
+            raise ValueError("invalid key request")
+        provider = data.get("provider", "openai")
+        if provider not in PROVIDERS:
+            raise ValueError("invalid AI provider")
+        return self.gemini_key_store if provider == "gemini" else self.key_store
+
     def save_key(self, data):
-        if not isinstance(data, dict) or set(data) != {"key"} or not valid_key(data["key"]):
+        store = self._provider_store(data, {"key"})
+        if "key" not in data or not valid_key(data["key"]):
             raise ValueError("invalid key")
         with self.lock:
             if self.phase != "idle":
                 raise ValueError("trial is not idle")
             try:
-                self.key_store.save(data.pop("key"))
+                store.save(data.pop("key"))
             except (OSError, UnicodeError, ValueError):
                 raise ValueError("private store unavailable") from None
 
-    def delete_key(self):
+    def delete_key(self, data=None):
+        store = self._provider_store(data, set())
         with self.lock:
             if self.phase not in {"idle", "prepared", "finished"}:
                 raise ValueError("trial is running")
@@ -436,7 +457,7 @@ class TrialSetup:
                 self._clear_prepared()
                 self.prepared, self.owner, self.phase = None, None, "idle"
             try:
-                self.key_store.delete()
+                store.delete()
             except (OSError, UnicodeError, ValueError):
                 raise ValueError("private store unavailable") from None
 
@@ -500,7 +521,8 @@ class TrialSetup:
         expected = {"key", "model", "voice", "backend", "backend_model", "elapsed", "usage",
                     "live_consent", "backend_consent", "spec_reviewed"}
         if (not isinstance(data, dict) or not expected <= set(data) or
-                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy", "technical_short", "managed_response_stop", "budget_mode", "external_cost_confirmed"}):
+                set(data) - expected - {"source", "external_audio_consent", "use_saved_key", "managed_audio", "browser_audio", "live_audio_capture", "nonbilling_fixed_greeting", "reception_audit", "sip_profile", "sip_consent", "private_proxy", "technical_short", "managed_response_stop", "budget_mode", "external_cost_confirmed",
+                                         "provider", "gemini_paid"}):
             raise ValueError("invalid settings")
         budget_mode = data.pop("budget_mode", None)
         if phone and self.connector is None:
@@ -559,13 +581,25 @@ class TrialSetup:
         reception_audit = data.pop("reception_audit", False)
         if type(reception_audit) is not bool:
             raise ValueError("invalid reception audit setting")
+        provider = data.pop("provider", "openai")
+        gemini_paid = data.pop("gemini_paid", False)
+        if provider not in PROVIDERS or type(gemini_paid) is not bool or (provider != "gemini" and gemini_paid):
+            raise ValueError("invalid AI provider")
+        if provider == "gemini":
+            # Real calls carry a third party's speech. Gemini's unpaid tier may
+            # use and human-review content, so real reception needs the user's
+            # confirmation that the key belongs to a billed (paid) project.
+            if not phone:
+                raise ValueError("Gemini is available for phone reception only")
+            if self.connector is None and gemini_paid is not True:
+                raise ValueError("Gemini paid-tier confirmation required")
         key = data.pop("key")
         use_saved_key = data.pop("use_saved_key", False)
         if type(use_saved_key) is not bool or (use_saved_key and key != ""):
             raise ValueError("invalid key selection")
         if use_saved_key:
             try:
-                key = self.key_store.load()
+                key = (self.gemini_key_store if provider == "gemini" else self.key_store).load()
             except (OSError, UnicodeError, ValueError):
                 raise ValueError("private store unavailable") from None
         if not valid_key(key):
@@ -594,6 +628,10 @@ class TrialSetup:
                 raise ValueError("backend permission or model missing")
         elif backend_model or data["backend_consent"] is not False:
             raise ValueError("backend settings conflict")
+        if provider == "gemini" and (private_proxy or technical_short or managed_response_stop or
+                                     (backend == "responses" and backend_model != data["model"])):
+            # Gemini structures reception with the same Live model only.
+            raise ValueError("Gemini reception settings unavailable")
         if data["live_consent"] is not True or data["spec_reviewed"] is not True:
             raise ValueError("explicit confirmation required")
         normal_user = budget_mode == api_budget.BROWSER_USER_OPERATION
@@ -630,6 +668,7 @@ class TrialSetup:
         args.incoming_external_consent = external_consent
         args.incoming_managed_audio = managed_audio
         args.incoming_phone_factory = self.phone_worker_factory if phone else None
+        args.voice_provider = provider
         if phone:
             args.phone_audio_consent = args.phone_cost_consent = True  # Both checked above.
         args.incoming_browser_audio = browser_audio
@@ -1031,6 +1070,9 @@ class TrialSetup:
                             if phone_ledger is not None:
                                 budget_run_id = phone_ledger.reserve_phone_connection(args)
                         if connector is None:
+                            if getattr(args, "voice_provider", "openai") == "gemini":
+                                from gemini_live import GeminiLiveAdapter
+                                return GeminiLiveAdapter.connect_authorized(**kw)
                             return live_trial.OpenAILiveAdapter.connect_authorized(**kw)
                         return connector(**kw)
                     if connector is None:
@@ -1336,7 +1378,10 @@ class TrialSetup:
             if self.audio and self.audio.phase != "idle":
                 self.audio.release()
         finally:
-            self.key_store.close()
+            try:
+                self.key_store.close()
+            finally:
+                self.gemini_key_store.close()
 
 
 class FrozenConsole:
