@@ -40,6 +40,12 @@ GEMINI_LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
 DEFAULT_MODEL = "gemini-3.8-live"
 DEFAULT_VOICE = "Kore"
 INPUT_MIME = "audio/pcm;rate=8000"
+# Gemini generates audio faster than real time. The Rust relay keeps at most
+# about two seconds per route and drops whole overflowing packets, which made
+# replies choppy. Release audio at playback pace with a bounded lead instead.
+PLAYBACK_BYTES_PER_SECOND = 16000  # PCM16 mono at 8 kHz
+PLAYBACK_LEAD_SECONDS = 0.5
+PLAYBACK_CHUNK_BYTES = 3200        # 0.2 s per released audio event
 TOKEN_FIELDS = ("promptTokenCount", "responseTokenCount", "totalTokenCount",
                 "cachedContentTokenCount", "toolUsePromptTokenCount", "thoughtsTokenCount")
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
@@ -99,6 +105,10 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
         self.token_usage = []
         self.go_away = False
         self._call_names = {}
+        self._clock = time.monotonic
+        self._pending_audio = bytearray()
+        self._play_until = 0.0
+        self.playback_cleared_bytes = 0
 
     @classmethod
     def connect_authorized(cls, *, api_key=None, allow_network=False, open_timeout=5):
@@ -269,13 +279,57 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
         if report:
             self.token_usage.append(report)
 
+    def _paced_audio(self):
+        """Release buffered output no further ahead of playback than the lead."""
+        with self._transcript_lock:
+            if not self._pending_audio:
+                return None
+            if not self.audio_enabled:
+                self.playback_cleared_bytes += len(self._pending_audio)
+                self._pending_audio.clear()
+                return None
+            now = self._clock()
+            self._play_until = max(self._play_until, now)
+            room = PLAYBACK_LEAD_SECONDS - (self._play_until - now)
+            size = min(len(self._pending_audio), PLAYBACK_CHUNK_BYTES,
+                       int(room * PLAYBACK_BYTES_PER_SECOND) // 2 * 2)
+            if size <= 0:
+                return None
+            audio = bytes(self._pending_audio[:size])
+            del self._pending_audio[:size]
+            self._play_until += size / PLAYBACK_BYTES_PER_SECOND
+        return VoiceEvent("audio", audio=audio)
+
+    def _audio_wait(self, timeout):
+        """Shorten the network wait so buffered audio is released on time."""
+        with self._transcript_lock:
+            if not self._pending_audio:
+                return timeout
+            due = self._play_until - PLAYBACK_LEAD_SECONDS - self._clock()
+        return max(0.005, min(timeout, due, 0.05))
+
+    def _clear_playback(self):
+        with self._transcript_lock:
+            self.playback_cleared_bytes += len(self._pending_audio)
+            self._pending_audio.clear()
+
+    def stop_audio(self, *, resolve_pending=True):
+        super().stop_audio(resolve_pending=resolve_pending)
+        self._clear_playback()
+
     def _receive(self, timeout=2):
+        audio = self._paced_audio()
+        if audio is not None:
+            return audio
         if self._events:
             return self._events.popleft()
         self._update_usage_seconds()
         try:
-            raw = self.transport.recv(timeout=timeout)
+            raw = self.transport.recv(timeout=self._audio_wait(timeout))
         except TimeoutError:
+            audio = self._paced_audio()
+            if audio is not None:
+                return audio
             raise voice_ai._ReceivePollTimeout("Live receive poll timed out") from None
         if isinstance(raw, (bytes, bytearray)):
             raw = bytes(raw).decode("utf-8")
@@ -315,13 +369,16 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
                     continue
                 pcm = base64.b64decode(inline.get("data", ""), validate=True)
                 with self._transcript_lock:
-                    enabled = self.audio_enabled
-                audio = self._downsample.feed(pcm) if enabled else b""
-                events.append(VoiceEvent("audio", audio=audio))
+                    if self.audio_enabled:
+                        # Released at playback pace by _paced_audio().
+                        self._pending_audio.extend(self._downsample.feed(pcm))
             for key, kind in (("inputTranscription", "caller_text"), ("outputTranscription", "assistant_text")):
                 part = content.get(key)
                 if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"]:
                     events.append(self._transcript(kind, part["text"], after_gate))
+            if content.get("interrupted"):
+                # The caller spoke over the reply: never play its stale rest.
+                self._clear_playback()
             if content.get("interrupted") or content.get("turnComplete") or content.get("generationComplete"):
                 events.append(VoiceEvent("control"))
         if "toolCall" in message:

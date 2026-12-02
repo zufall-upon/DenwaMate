@@ -11,7 +11,8 @@ import unittest
 
 from websockets.sync.server import serve
 
-from gemini_live import APP_NOTE, DEFAULT_MODEL, DEFAULT_VOICE, Downsampler, GeminiLiveAdapter, function_declaration
+from gemini_live import (APP_NOTE, DEFAULT_MODEL, DEFAULT_VOICE, PLAYBACK_BYTES_PER_SECOND, PLAYBACK_LEAD_SECONDS,
+                         Downsampler, GeminiLiveAdapter, function_declaration)
 from voice_ai import LIVE_GREETING, RECEPTION_TOOL, reception_tool_for
 
 
@@ -125,14 +126,16 @@ class GeminiLiveTest(unittest.TestCase):
             self.assertNotIn("tools", setup)
 
             self.assertTrue(ai.append_audio(audio_in))
-            events = [ai.receive(5) for _ in range(5)]
+            events = [ai.receive(5) for _ in range(4)]
             sent = server.seen["audio"]["realtimeInput"]["audio"]
             self.assertEqual(sent["mimeType"], "audio/pcm;rate=8000")
             self.assertEqual(base64.b64decode(sent["data"]), audio_in)
-            self.assertEqual([e.kind for e in events], ["audio", "audio", "caller_text", "assistant_text", "usage"])
-            self.assertEqual(events[0].audio + events[1].audio, pcm(300, 600, -900))
-            self.assertEqual([e.text for e in events[2:4]], ["山田です", "承知しました"])
-            self.assertEqual([e.arrival_sequence for e in events[2:4]], [1, 2])
+            # Audio is released at playback pace, so it may follow the texts.
+            self.assertEqual(sorted(e.kind for e in events), ["assistant_text", "audio", "caller_text", "usage"])
+            self.assertEqual(b"".join(e.audio for e in events if e.kind == "audio"), pcm(300, 600, -900))
+            texts = [e for e in events if e.kind in ("caller_text", "assistant_text")]
+            self.assertEqual([e.text for e in texts], ["山田です", "承知しました"])
+            self.assertEqual([e.arrival_sequence for e in texts], [1, 2])
             self.assertEqual(ai.transcript_count, 2)
             self.assertEqual([e.kind for e in ai.transcripts], ["caller_text", "assistant_text"])
             self.assertEqual(fragments, [(1, "山田です")])
@@ -152,8 +155,7 @@ class GeminiLiveTest(unittest.TestCase):
 
             ai.stop_audio()
             self.assertFalse(ai.append_audio(audio_in))
-            muted = ai.receive(5)
-            self.assertEqual((muted.kind, muted.audio), ("audio", b""))
+            self.assertEqual(ai.receive(5).kind, "control")  # Muted audio is never buffered or released.
             self.assertEqual(ai.receive(5).kind, "control")
             self.assertTrue(ai.go_away)
 
@@ -163,6 +165,55 @@ class GeminiLiveTest(unittest.TestCase):
             self.assertIsInstance(ai.usage_seconds, int)
             self.assertGreaterEqual(ai.usage_seconds, 1)
             self.assertTrue(ai.close())  # Idempotent after finalization.
+        finally:
+            server.stop()
+        self.assertIsNone(server.error)
+
+    def test_audio_is_paced_and_interruption_drops_the_rest(self):
+        three_seconds = pcm(*([1000] * 72000))  # 24 kHz input; 3 s after 8 kHz reduction.
+        def script(ws, seen):
+            recv_json(ws)
+            ws.send(json.dumps({"setupComplete": {}}))
+            ws.send(json.dumps({"serverContent": {"modelTurn": {"parts": [
+                {"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": b64(three_seconds)}}]}}}))
+            seen["go"] = recv_json(ws)  # Wait for the test before interrupting.
+            ws.send(json.dumps({"serverContent": {"interrupted": True}}))
+            try:
+                ws.recv(timeout=5)
+            except Exception:
+                pass
+        server = FakeServer(script)
+        now = [100.0]
+        try:
+            ai = GeminiLiveAdapter.connect_local(server.url)
+            ai._clock = lambda: now[0]
+            ai.start()
+            self.assertEqual(ai.receive(5).kind, "started")
+            def drain():
+                released = 0
+                for _ in range(20):
+                    try:
+                        event = ai.receive(0.05)
+                    except TimeoutError:
+                        break
+                    if event.kind == "audio":
+                        released += len(event.audio)
+                return released
+            first = drain()
+            self.assertLessEqual(first, PLAYBACK_LEAD_SECONDS * PLAYBACK_BYTES_PER_SECOND)
+            self.assertGreater(first, 0)
+            now[0] += 1.0  # One second of playback has passed.
+            second = drain()
+            self.assertGreater(second, 0)
+            self.assertLessEqual(first + second, (1.0 + PLAYBACK_LEAD_SECONDS) * PLAYBACK_BYTES_PER_SECOND)
+            ai.send({"realtimeInput": {"text": "go"}})
+            server.wait("go")
+            third = drain()  # The interruption arrives; the unreleased rest is dropped.
+            now[0] += 10.0
+            self.assertEqual(drain(), 0)
+            self.assertEqual(first + second + third + ai.playback_cleared_bytes, 48000)
+            self.assertGreater(ai.playback_cleared_bytes, 0)
+            self.assertTrue(ai.close())
         finally:
             server.stop()
         self.assertIsNone(server.error)
