@@ -11,6 +11,7 @@ _BASE.mkdir(mode=0o700, exist_ok=True)
 _TMP = tempfile.TemporaryDirectory(dir=_BASE)
 os.environ["DENWAMATE_PRIVATE"] = _TMP.name  # Before private_store computes its directory.
 
+import api_budget  # noqa: E402
 import api_setup  # noqa: E402
 from private_store import PrivateKeyStore  # noqa: E402
 from windows_phone.normal_policy import NormalWorker  # noqa: E402
@@ -88,6 +89,24 @@ class GeminiSetupTest(unittest.TestCase):
         self.setup.prepare("owner", data)
         self.assertEqual(self.setup.prepared[0].voice_provider, "openai")
         self.assertEqual(self.setup.prepared[1].key, OPENAI_KEY)
+
+    def test_gemini_pc_conversation_is_approved_without_paid_flag(self):
+        self.setup.save_key({"key": GEMINI_KEY, "provider": "gemini"})
+        data = {"key": "", "use_saved_key": True, "model": "gemini-3.8-live", "voice": "Kore", "backend": "responses",
+                "backend_model": "gemini-3.8-live", "elapsed": 0, "usage": 0, "live_consent": True,
+                "backend_consent": True, "spec_reviewed": True, "source": "external-pcm",
+                "external_audio_consent": True, "browser_audio": True, "managed_audio": False,
+                "budget_mode": api_budget.BROWSER_USER_OPERATION, "external_cost_confirmed": True,
+                "provider": "gemini", "gemini_paid": False}
+        self.setup.prepare("owner", data)
+        args, key_input = self.setup.prepared[0], self.setup.prepared[1]
+        self.assertEqual(args.voice_provider, "gemini")
+        self.assertEqual(key_input.key, GEMINI_KEY)
+        self.assertTrue(api_budget.browser_user_settings_approved(args))
+        args.voice = "harema"  # A combination outside the approved Gemini settings.
+        self.assertFalse(api_budget.browser_user_settings_approved(args))
+        args.voice, args.voice_provider = "Kore", "openai"  # Gemini values under OpenAI.
+        self.assertFalse(api_budget.browser_user_settings_approved(args))
 
     def test_rejected_gemini_settings(self):
         self.setup.save_key({"key": GEMINI_KEY, "provider": "gemini"})

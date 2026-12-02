@@ -202,15 +202,24 @@ def external_price_status():
         return 'price_unknown'
 
 
+# The ordinary PC conversation may also use Gemini Live; the same Live model
+# structures the reception. Older experiment routes remain OpenAI only.
+GEMINI_BROWSER_SETTINGS = ('gemini-3.8-live', 'Kore', 'gemini-3.8-live')
+
+
 def _browser_settings_approved(args, mode):
     """Check the captured browser-caller settings for the specified route."""
     normal = mode == BROWSER_USER_OPERATION
     timing = (None, None) if normal else (CONVERSATION_SECONDS, CONVERSATION_USAGE_SECONDS)
+    provider = getattr(args, 'voice_provider', 'openai')
+    expected = (GEMINI_BROWSER_SETTINGS if normal and provider == 'gemini' else
+                ('gpt-live-1.1' if normal else 'gpt-live-1', 'harema', 'gpt-6-luna'))
     return (
+        provider in ('openai', 'gemini') and
         getattr(args, 'budget_mode', None) == mode and
         getattr(args, 'external_cost_confirmed', None) is True and
         (args.model, args.voice, args.backend_model, args.max_elapsed, args.max_usage_seconds) ==
-            ('gpt-live-1.1' if normal else 'gpt-live-1', 'harema', 'gpt-6-luna', *timing) and
+            (*expected, *timing) and
         (args.media, args.incoming_caller_source, args.incoming_managed_audio, args.incoming_wait,
          args.incoming_technology, args.incoming_local_caller, args.incoming_external_consent,
          args.incoming_profile, args.incoming_sip_profile, args.allow_backend_charges,

@@ -1702,15 +1702,17 @@ $("phone-answer-save").onclick = () => {
 };
 // Normal phone reception: the two consent boxes and "use saved key" are
 // owner defaults (always on, not shown) instead of per-start checkboxes.
-// AI provider. Gemini is offered for phone reception only; the PC conversation
-// route keeps OpenAI. Each provider has its own saved key on the server.
+// AI provider for phone reception and the ordinary PC conversation. Older
+// experiment routes keep OpenAI. Each provider has its own saved key.
 const providerKey = "denwamate-ai-provider-v1";
 const geminiPaidKey = "denwamate-gemini-paid-v1";
 const providerDefaults = {
   openai: {model: "gpt-live-1.1", voice: "harema", backendModel: "gpt-6-luna",
-           text: "音声会話：gpt-live-1.1 / harema、受付処理：gpt-6-luna（出力上限1024）。"},
+           text: "音声会話：gpt-live-1.1 / harema、受付処理：gpt-6-luna（出力上限1024）。",
+           send: "マイク音声はOpenAIのLiveへ、受付処理に必要な会話文字はResponsesへ送信します。マイク許可は開始後に求めます。"},
   gemini: {model: "gemini-3.8-live", voice: "Kore", backendModel: null,
-           text: "音声会話：gemini-3.8-live / Kore、受付処理：同じGeminiモデル。"}};
+           text: "音声会話：gemini-3.8-live / Kore、受付処理：同じGeminiモデル。",
+           send: "マイク音声と受付処理に必要な会話は、GoogleのGemini Liveへ送信します。マイク許可は開始後に求めます。"}};
 function selectedProvider() { return $("api-provider").value === "gemini" ? "gemini" : "openai"; }
 function storedProvider() { try { return localStorage.getItem(providerKey) === "gemini" ? "gemini" : "openai"; } catch (_) { return "openai"; } }
 function syncProviderKeyState() { setupKeyState = selectedProvider() === "gemini" ? geminiKeyState : openaiKeyState; }
@@ -1722,6 +1724,7 @@ function applyProvider(provider, persist = true) {
   $("api-backend-model").value = d.backendModel || d.model;
   $("api-backend-model").readOnly = provider === "gemini";
   $("customer-model-voice").textContent = d.text;
+  $("beginner-send-note").textContent = d.send;
   $("gemini-paid-label").hidden = provider !== "gemini";
   $("api-key").value = "";
   syncProviderKeyState();
@@ -2211,8 +2214,8 @@ $("api-check").onclick = () => {
     spec_reviewed: $("api-spec").checked, live_consent: $("api-live-consent").checked, backend_consent: $("api-backend-consent").checked,
     private_proxy: $("api-private-proxy").checked, technical_short: $("api-technical-short").checked,
     managed_response_stop: $("api-managed-stop").checked, use_saved_key: $("api-use-saved").checked};
-  // Gemini is phone-only; every other route stays OpenAI.
-  settings.provider = settings.source === "windows-phone" ? selectedProvider() : "openai";
+  // Phone reception and the PC conversation follow the choice; other routes stay OpenAI.
+  settings.provider = ["windows-phone", "browser-pcm"].includes(settings.source) ? selectedProvider() : "openai";
   settings.gemini_paid = settings.provider === "gemini" && $("gemini-paid").checked;
   if (settings.source === "external-pcm") { settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = true; }
   if (settings.source === "windows-phone") {
@@ -2290,7 +2293,7 @@ $("beginner-phone").onclick = () => {
     return;
   }
   showWorkspace("settings");
-  applyProvider(storedProvider(), false); // Restore after the OpenAI-only PC route.
+  applyProvider(storedProvider(), false); // Restore after an OpenAI-only experiment route.
   document.body.dataset.phoneSetup = "true";
   $("other-features").open = true; $("api-panel").open = true;
   $("api-mode").value = "live"; $("api-fields").hidden = false;
@@ -2318,9 +2321,15 @@ $("beginner-confirm-start").onclick = () => {
   // These fixed values and confirmations describe this explicit browser-caller
   // request. The server still validates the captured settings and nonce.
   $("api-mode").value = "live"; $("api-fields").hidden = false;
-  applyProvider("openai", false); // The PC conversation route is OpenAI only.
-  $("api-source").value = "browser-pcm"; $("api-model").value = setupBudget?.mode === "external-self-confirmation" ? "gpt-live-1" : "gpt-live-1.1"; $("api-voice").value = "harema";
-  $("api-backend").value = "responses"; $("api-backend-model").value = "gpt-6-luna";
+  // The ordinary PC conversation follows the provider choice; the older
+  // self-confirmation experiment keeps its fixed OpenAI values.
+  const legacyMode = setupBudget?.mode === "external-self-confirmation";
+  applyProvider(legacyMode ? "openai" : storedProvider(), false);
+  $("api-source").value = "browser-pcm";
+  if (selectedProvider() === "openai") {
+    $("api-model").value = legacyMode ? "gpt-live-1" : "gpt-live-1.1"; $("api-voice").value = "harema";
+    $("api-backend").value = "responses"; $("api-backend-model").value = "gpt-6-luna";
+  }
   // The injected test backend still requires bounded fixture timing. The
   // ordinary browser-user-operation route remains unbounded by trial limits.
   const legacyTrial = setupTestBackend || setupBudget?.mode === "external-self-confirmation";

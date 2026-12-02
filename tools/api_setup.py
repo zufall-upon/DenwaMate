@@ -589,9 +589,11 @@ class TrialSetup:
             # Real calls carry a third party's speech. Gemini's unpaid tier may
             # use and human-review content, so real reception needs the user's
             # confirmation that the key belongs to a billed (paid) project.
-            if not phone:
-                raise ValueError("Gemini is available for phone reception only")
-            if self.connector is None and gemini_paid is not True:
+            if not phone and (budget_mode != api_budget.BROWSER_USER_OPERATION or not browser_audio):
+                raise ValueError("Gemini is available for phone reception and PC conversation only")
+            # The PC conversation carries only the user's own voice (unpaid
+            # tier allowed for that test); a real phone call needs the paid tier.
+            if phone and self.connector is None and gemini_paid is not True:
                 raise ValueError("Gemini paid-tier confirmation required")
         key = data.pop("key")
         use_saved_key = data.pop("use_saved_key", False)

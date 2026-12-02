@@ -116,8 +116,12 @@ def run(args, *, connector=None, stdin=None, stop_event=None, observer=None, his
         phone_connector = getattr(args, "incoming_authorized_phone_connector", None)
         if getattr(args, "incoming_phone_factory", None) is not None and connector is None and not callable(phone_connector):
             raise ValueError("phone connection reservation required")
+        default = OpenAILiveAdapter.connect_authorized
+        if getattr(args, "voice_provider", "openai") == "gemini":
+            from gemini_live import GeminiLiveAdapter
+            default = GeminiLiveAdapter.connect_authorized
         result = run_authorized(args, read_key(args, stdin or sys.stdin),
-                                connector or phone_connector or OpenAILiveAdapter.connect_authorized,
+                                connector or phone_connector or default,
                                 stop_event=stop_event, observer=observer, history_store=history_store,
                                 private_budget=private_budget, managed_stop=managed_stop,
                                 personal_browser_grant=personal_browser_grant, browser_user_operation=browser_user_operation,
