@@ -1481,7 +1481,7 @@ let phoneWaiting = false;
 let phoneLastSkip = null;
 let phoneRouteCan = null;
 // Phone call view from the live reception status (display only).
-let phoneCall = null, phoneLastCall = null;
+let phoneCall = null, phoneLastCall = null, phoneRestart = false;
 const phoneCallActiveStates = ["waiting-incoming", "greeting", "mock-ai", "preparing", "human", "handoff-failed", "ending"];
 function phoneCallLines(fragments) {
   const groups = [];
@@ -1616,7 +1616,7 @@ function phoneStatusView() {
   if (setupPhase === "running") return {title: "スマホ受付を処理しています", next: "この画面で応対と終了の状態を確認できます。"};
   if (setupPhase === "stopping") return {title: "停止を確認しています", next: "停止要求を送信しました。まだ停止完了ではありません。"};
   if (setupPhase === "finished") return {title: setupResult?.finalization === "unconfirmed" ? "終了状態を確認できません" : "受付処理が終了しました",
-    next: "「終了結果を確認して戻る」で結果を確認してください。", detail: [phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
+    next: "結果は下の詳細で確認できます。「スマホ受付の待受を開始」を押すと次の待受を始めます。", detail: [phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
       (phoneLastOutcome.media_error ? "（エラー " + phoneLastOutcome.media_error + "）" : "") +
       "\n経過 " + (phoneLastOutcome.elapsed_ms / 1000).toFixed(1) + "秒・受信ブロック " + phoneLastOutcome.reads +
       "・送信ブロック " + phoneLastOutcome.writes + "・受信サンプル " + phoneLastOutcome.samples : "", phoneSessionError ? "受付処理（PC側）のエラー：" + phoneSessionError.type + " " + (phoneSessionError.message || "") + (phoneSessionError.where ? "（" + phoneSessionError.where + "）" : "") +
@@ -2005,6 +2005,7 @@ function setupRender(status, ok = true) {
   // One step for the normal phone: from idle, the start button sends the
   // settings check and then starts automatically (same server checks).
   if (normalPhone && setupPhase === "idle") $("api-start").disabled = $("api-check").disabled;
+  if (normalPhone && setupPhase === "finished") $("api-start").disabled = setupBusy || !setupToken;
   $("api-start-test").classList.toggle("primary", setupTestBackend);
   $("api-start-test").hidden = !setupTestBackend;
   $("api-start-test").disabled = setupPhase !== "prepared" || !setupOwnsPreparation || setupBusy || !setupTestBackend || !dotsReady ||
@@ -2200,6 +2201,13 @@ $("api-check").onclick = () => {
   setupRender({phase: setupPhase});
 };
 $("api-start").onclick = () => {
+  if (phoneNormal() && setupPhase === "finished") {
+    // Leave the previous result and start the next standby in one step.
+    if (setupBusy || !setupToken) return;
+    phoneRestart = true;
+    setupSend("reset");
+    return;
+  }
   if (phoneNormal() && setupPhase === "idle") {
     if ($("api-check").disabled) return;
     beginnerAutoStart = true; beginnerError = "";
@@ -2221,7 +2229,15 @@ $("phone-release").onclick = () => {
 };
 $("beginner-phone").onclick = () => {
   // Opening the explanation is not a preparation, consent, or connection.
-  if (setupPhase !== "idle" || setupBusy) return;
+  if (setupPhase !== "idle" || setupBusy) {
+    // A reloaded page during standby/result: show the phone view (display only).
+    showWorkspace("settings");
+    $("other-features").open = true; $("api-panel").open = true;
+    $("api-source").value = "windows-phone";
+    setupRender({phase: setupPhase});
+    $("phone-permission").scrollIntoView();
+    return;
+  }
   showWorkspace("settings");
   document.body.dataset.phoneSetup = "true";
   $("other-features").open = true; $("api-panel").open = true;
@@ -2387,6 +2403,10 @@ setupSocket.onmessage = ({data}) => {
   setupRender(event, event.ok !== false);
   if (event.type === "ready" && personalBrowserCapability)
     setupSend("claim-personal-browser", null, {capability: personalBrowserCapability});
+  if (event.action === "reset" && phoneRestart) {
+    phoneRestart = false;
+    if (event.ok && setupPhase === "idle" && phoneNormal()) $("api-start").onclick();
+  }
   if (event.action === "prepare" && beginnerAutoStart) {
     beginnerAutoStart = false;
     if (event.ok && setupPhase === "prepared") {

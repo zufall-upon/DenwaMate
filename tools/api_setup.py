@@ -1174,10 +1174,9 @@ class TrialSetup:
                     self.audio.release()
                     self.audio_owner = None
             elif self.phase in {"starting", "running", "stopping"}:
-                if self.phone_active_owner is not None and (
-                        owner != self.phone_active_owner or not isinstance(nonce, str) or
-                        not self.phone_active_nonce or not secrets.compare_digest(nonce, self.phone_active_nonce)):
-                    raise ValueError("stale or foreign phone cancellation")
+                # Owner decision: any local same-origin page may stop the
+                # smartphone reception (a reload or auto re-arm must not leave
+                # it unstoppable). Stopping is never an admission.
                 if self.browser_user_active_owner is not None and (
                         owner != self.browser_user_active_owner or not isinstance(nonce, str) or
                         not self.browser_user_active_nonce or
