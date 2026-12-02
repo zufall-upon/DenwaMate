@@ -4,12 +4,14 @@
 # protocol/lifecycle problems before a limited real-hardware test.
 $ErrorActionPreference = 'Stop'
 $locator = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+$env:PATH = (Split-Path $locator) + ';' + $env:PATH
 $install = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 if (!$install) { throw 'MSVC x64 build tools are required' }
 $envScript = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
 $outDir = Join-Path ([IO.Path]::GetTempPath()) ('denwamate-phone-desk-' + [guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $outDir
 $before = Get-Location
+$passed = $false
 try {
     Set-Location -LiteralPath $outDir
     foreach ($name in 'media_selftest', 'lifecycle_peer') {
@@ -35,8 +37,11 @@ run() {
     t=$(mktemp -d "$HOME/_temp/phone-desk.XXXXXXXX"); mkdir "$t/runs" "$t/logs"
     if DENWAMATE_PRIVATE="$t" "$py" -B "$@" >"$t/out" 2>&1; then rc=0; else rc=$?; fi
     grep -v '"incoming-ready"' "$t/out" | tail -3
+    if [ "$rc" -ne 0 ]; then
+        echo "FAILED ($rc): $*; full log: $t/out" >&2
+        exit "$rc"
+    fi
     rm -rf -- "$t"
-    [ "$rc" -eq 0 ] || { echo "FAILED: $*" >&2; exit 1; }
 }
 run "$1/check_peer.py"
 run "$1/check_exchange.py" "$exe"
@@ -48,7 +53,12 @@ echo 'PASS: desk checks (synthetic worker; not real-call evidence)'
 '@
     & wsl.exe @wsl bash -c ($script.Replace("`r",'')) bash $srcDir.Trim() $binDir.Trim()
     if ($LASTEXITCODE) { throw 'desk checks failed' }
+    $passed = $true
 } finally {
     Set-Location -LiteralPath $before.Path
-    Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($passed) {
+        Remove-Item -LiteralPath $outDir -Recurse -Force -ErrorAction SilentlyContinue
+    } else {
+        Write-Warning "Desk build artifacts retained: $outDir"
+    }
 }

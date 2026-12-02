@@ -140,7 +140,7 @@ public static class NormalRelay {
                 else if (!fromWsl && !recovery && tag=='Z') extra=29;
                 else if (!fromWsl && !recovery && tag=='Y') extra=3;
                 else if (!fromWsl && !recovery && tag=='M') extra=61;
-                else if (!fromWsl && !recovery && tag=='O') extra=92;
+                else if (!fromWsl && !recovery && tag=='O') extra=108;
                 else if ((fromWsl?"PVGS":"HVINWQBXR").IndexOf((char)tag)>=0) extra=0;
                 else return false;
                 if (fromWsl && ((Interlocked.Read(ref stopTime)!=0)!=(tag=='E') || finish)) return false;

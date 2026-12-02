@@ -80,15 +80,20 @@ def decode_media_detail(packet):
 
 def decode_media_outcome(packet):
     """Post-readiness native media end: numbers and fixed code literals only."""
+    if len(packet) != 108:
+        raise ValueError("invalid native media outcome length")
     version, seen, audio, reserved, error, reads, writes, samples, elapsed = struct.unpack("<BBBBIIIII", packet[:24])
     step, status = packet[24:48].rstrip(b"\0"), packet[48:72].rstrip(b"\0")
     loops, wait_ms, auth_ms, receive_ms, render_ms = struct.unpack("<IIIII", packet[72:92])
-    if (version != 2 or reserved or seen > 5 or audio > 3 or
+    completed_bytes, stream_ms, empty_refills, poll_gap_ms = struct.unpack("<IIII", packet[92:108])
+    if (version != 3 or reserved or seen > 5 or audio > 3 or
             any(re.fullmatch(rb"[A-Za-z0-9_-]*", s) is None for s in (step, status))):
         raise ValueError("invalid native media outcome")
-    return {"version": 2, "media_step": step.decode(), "media_status": status.decode(), "media_error": error,
+    return {"version": 3, "media_step": step.decode(), "media_status": status.decode(), "media_error": error,
             "reads": reads, "writes": writes, "samples": samples, "elapsed_ms": elapsed,
             "loops": loops, "wait_ms": wait_ms, "auth_ms": auth_ms, "receive_ms": receive_ms, "render_ms": render_ms,
+            "write_completed_bytes": completed_bytes, "stream_ms": stream_ms,
+            "write_empty_refills": empty_refills, "write_poll_gap_max_ms": poll_gap_ms,
             **({"seen": seen} if seen else {}), **({"audio": audio} if audio else {})}
 
 
@@ -236,7 +241,7 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
                     # Native media ended after output readiness. The worker now
                     # waits for S. A positively ended call is the caller hanging
                     # up: let the reception finish normally instead of a fault.
-                    outcome = decode_media_outcome(read(92, min(deadline, now()+2)))
+                    outcome = decode_media_outcome(read(108, min(deadline, now()+2)))
                     if retention is not None:
                         retention.pending_outcome = outcome
                     if outcome.get("seen") != 3 or remote_end_at is not None:

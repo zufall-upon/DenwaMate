@@ -7,10 +7,27 @@ from unittest.mock import Mock
 
 from phone_peer import Clock, PhonePeer
 from standby import Standby
-from worker_link import StandbyStartFailed, exchange
+from worker_link import StandbyStartFailed, decode_media_outcome, exchange
 
 
 class PhonePeerTest(unittest.TestCase):
+    def test_media_outcome_v3(self):
+        packet = (struct.pack("<BBBBIIIII", 3, 3, 3, 0, 0, 1000, 4000, 480000, 35500)
+                  + b"stream".ljust(24, b"\0") + b"authorization-stopped".ljust(24, b"\0")
+                  + struct.pack("<IIIIIIIII", 5000, 25000, 200, 100, 300, 960000, 30000, 2, 12))
+        result = decode_media_outcome(packet)
+        self.assertEqual(result["version"], 3)
+        self.assertEqual(result["elapsed_ms"], 35500)
+        self.assertEqual(result["stream_ms"], 30000)
+        self.assertEqual(result["write_completed_bytes"], 960000)
+        self.assertEqual(result["write_empty_refills"], 2)
+        self.assertEqual(result["write_poll_gap_max_ms"], 12)
+        # No silent acceptance of an old, truncated or extended packet.
+        for bad in (packet[:92], packet[:-1], packet + b"\0", b"\2" + packet[1:]):
+            with self.subTest(length=len(bad), version=bad[0]):
+                with self.assertRaises(ValueError):
+                    decode_media_outcome(bad)
+
     def setUp(self):
         self.bound = True
         self.now = 41.

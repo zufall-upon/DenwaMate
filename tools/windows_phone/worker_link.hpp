@@ -202,7 +202,7 @@ public:
     // After R only: why the native media session ended. Fixed literals and counts.
     void media_outcome(hf_incoming::media::Result const& r,uint64_t elapsed_ms) noexcept{
         if(!ready_ || !output_effects.normal_duration)return;
-        std::array<unsigned char,93> p{'O',2,
+        std::array<unsigned char,109> p{'O',3,
             static_cast<unsigned char>(media_seen.value_or(0)),static_cast<unsigned char>(media_audio.value_or(0)),0};
         auto put=[&](size_t at,uint64_t v){
             auto x=static_cast<uint32_t>((std::min)(v,uint64_t{0xffffffffu}));
@@ -215,6 +215,10 @@ public:
         // v2 profile: loop count and milliseconds spent waiting / in hooks.
         put(73,r.loops);put(77,r.wait_us/1000);put(81,r.auth_us/1000);
         put(85,r.receive_hook_us/1000);put(89,r.render_hook_us/1000);
+        // v3: stream-only interval and successfully completed local PCM bytes.
+        // Empty refills / polling gaps do not assert a hardware underrun.
+        put(93,r.write_completed_bytes);put(97,r.stream_ms);
+        put(101,r.write_empty_refills);put(105,r.write_poll_gap_max_us/1000);
         DWORD wrote=0;
         if(!owner_live())return;
         (void)WriteFile(out_,p.data(),static_cast<DWORD>(p.size()),&wrote,nullptr);

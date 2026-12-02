@@ -57,6 +57,9 @@ struct Result {
     uint64_t received_samples = 0;
     // Stream loop profile (microseconds), for throughput diagnosis only.
     uint64_t loops = 0, wait_us = 0, auth_us = 0, receive_hook_us = 0, render_hook_us = 0;
+    // Local I/O accounting only, not remote audibility or hardware timestamps.
+    uint64_t write_completed_bytes = 0, stream_ms = 0;
+    uint64_t write_empty_refills = 0, write_poll_gap_max_us = 0;
 };
 
 namespace detail {
@@ -436,7 +439,7 @@ struct Packet {
     std::vector<ULONGLONG> storage;
     int16_t* data = nullptr;
     DWORD capacity = 0, mask = 0;
-    bool ready = false;
+    bool ready = false, rendered = false;
     ~Packet() {
         if (!storage.empty()) SecureZeroMemory(storage.data(), storage.size() * sizeof(ULONGLONG));
     }
@@ -526,6 +529,7 @@ struct Session {
     NativeIo native;
     std::optional<ULONGLONG> deadline;
     ULONGLONG last_read = 0, write_started = 0;
+    uint64_t stream_started_us = 0, last_write_poll_us = 0;
     bool stopping = false, unknown_handle = false, streaming = false;
     explicit Session(std::wstring const& t, Hooks const& h) : hooks(h), target(t) {}
     bool Fail(char const* status, DWORD error, bool continuityLost = true)
@@ -917,6 +921,7 @@ struct Session {
                 State(1, state, false, ControlDeadline());
         }, [&] { r.stage = "prime-read"; return SubmitRead() && (!hooks.render || WritePacket(native,true)); })) return false;
         last_read = GetTickCount64();
+        stream_started_us = Micros();
         streaming = true;
         if (hooks.render && (!Permit() || !hooks.output_ready || !hooks.output_ready()))
             return Fail("output-not-ready",ERROR_CANCELLED);
@@ -986,6 +991,11 @@ struct Session {
     bool SubmitRead() { return SubmitRead(native); }
     template<class Backend> bool WritePacket(Backend& backend,bool prime=false) {
         if (!hooks.render || !Permit()) return false;
+        auto poll_us = Micros();
+        if (last_write_poll_us)
+            r.write_poll_gap_max_us = (std::max)(r.write_poll_gap_max_us, poll_us - last_write_poll_us);
+        last_write_poll_us = poll_us;
+        bool completed = false;
         // Completed writes, oldest first (KS completes in order).
         for (size_t k = 0; k < WriteDepth; ++k) {
             Packet& cur = Tx(tx_head);
@@ -1003,8 +1013,17 @@ struct Session {
             if (Tx((tx_head + 1) % WriteDepth).ready) tx_head = (tx_head + 1) % WriteDepth;
             write_started = GetTickCount64();
             ++r.write_completed;
-            if(hooks.write_finished && (!Permit() || !hooks.write_finished()))
+            r.write_completed_bytes += cur.capacity;
+            completed = true;
+            // Prime silence never went through render, so it must not
+            // acknowledge a later closing packet.
+            if(cur.rendered && hooks.write_finished && (!Permit() || !hooks.write_finished()))
                 return Fail("output-acknowledgment-stopped",ERROR_CANCELLED);
+        }
+        if (completed && !prime) {
+            bool empty = true;
+            for (size_t j = 0; j < WriteDepth; ++j) empty = empty && !Tx(j).ready;
+            if (empty) ++r.write_empty_refills; // Observation, not proof of starvation.
         }
         // Refill every free write in queue order from the head. Unallocated
         // extra slots exist only in synthetic single-buffer checks.
@@ -1018,6 +1037,7 @@ struct Session {
             std::fill_n(cur.data,cur.capacity/2,int16_t{});
             auto render_start = Micros();
             if (!prime && !hooks.render(cur.data,cur.capacity/2)) return Fail("output-stopped",ERROR_CANCELLED);
+            cur.rendered = !prime;
             r.render_hook_us += Micros() - render_start;
             if (!Permit()) return false;
             bool idle = true;
@@ -1030,6 +1050,12 @@ struct Session {
         }
         return true;
     }
+    DWORD StreamWaitHandles(std::array<HANDLE, 2>& events) {
+        DWORD count = 0;
+        if (Rx(rx_head).io.pending) events[count++] = Rx(rx_head).io.event;
+        if (hooks.render && Tx(tx_head).io.pending) events[count++] = Tx(tx_head).io.event;
+        return count;
+    }
     void Loop()
     {
         r.stage = "stream";
@@ -1039,11 +1065,15 @@ struct Session {
                 Fail("read-continuity-stall", ERROR_TIMEOUT); break;
             }
             if (!Receive() || !SubmitRead() || (hooks.render && !WritePacket(native))) break;
-            if (Rx(rx_head).io.pending) {
+            std::array<HANDLE, 2> events{};
+            DWORD count = StreamWaitHandles(events);
+            if (count) {
                 auto wait_start = Micros();
-                DWORD wait = WaitForSingleObject(Rx(rx_head).io.event, 10);
+                // Service completed output without waiting for the next capture
+                // packet; retain the bounded wait and single owner thread.
+                DWORD wait = WaitForMultipleObjects(count, events.data(), FALSE, 10);
                 r.wait_us += Micros() - wait_start;
-                if (wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0) {
+                if (wait != WAIT_TIMEOUT && wait >= WAIT_OBJECT_0 + count) {
                     Fail("stream-wait-unknown", wait == WAIT_FAILED ? LastError() : ERROR_INVALID_DATA);
                     break;
                 }
@@ -1140,6 +1170,7 @@ inline Result Run(std::wstring const& exactTarget, Hooks const& hooks)
         else { rejected.status = "internal-exception"; rejected.numeric_error = ERROR_UNHANDLED_EXCEPTION; }
     }
     if (!s) return rejected;
+    if (s->stream_started_us) s->r.stream_ms = (Session::Micros() - s->stream_started_us) / 1000;
     // Cleanup performs no allocations and invokes no parent callbacks.
     s->Cleanup();
     Result result = s->r;
