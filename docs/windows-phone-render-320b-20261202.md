@@ -2,8 +2,9 @@
 
 ## Scope and status
 
-- Base: `09bb1b4`. The installed Windows/WSL version and `main` are not changed
-  by this candidate.
+- Base: `09bb1b4`; `main` remains there. After separate user approval,
+  candidate code `fed5061` was deployed to Windows/WSL for one 111 comparison.
+  The candidate is not promoted to `main`.
 - Change only the render request size: 240 to 320 bytes. Capture remains
   960 bytes; read/write queue depths remain eight. No new dependency,
   audio format, wire-protocol version, registration operation or automatic
@@ -83,7 +84,7 @@ Tests cannot validate the real driver's acceptance or consumption of 320
 bytes. A later deployment and at most one additional 111 callback require
 separate user confirmation; no real call is part of this desk run.
 
-## Results
+## Desk results (before deployment)
 
 - MSVC native worker and C# relay compile: PASS; package not activated.
 - Candidate source digest and all package asset pins: PASS.
@@ -93,4 +94,64 @@ separate user confirmation; no real call is part of this desk run.
 - Local artifacts:
   `%LOCALAPPDATA%\Temp\opencode\denwamate-activation-20261201\render-320b-20261202\`
   (`package`, `package-build.log`, `desk-run-1.log`).
-- Installed source/package and the baseline call records remain unchanged.
+- At the end of desk testing, installed source/package and the baseline call
+  records were unchanged.
+
+## Authorized real comparison
+
+User approval: "反映して1回確認". The normal launcher/server were stopped,
+the old source and `inspect.exe` backed up, and candidate source/package
+pins verified before restarting through the normal desktop launcher.
+Registration identity and existing records were preserved. Exactly one
+additional 111 callback was requested.
+
+Candidate run: `run-f1cfa9f93af71d06a406316dc7c8ee25`.
+
+| Measurement | 240 B baseline | 320 B candidate |
+| --- | ---: | ---: |
+| Completed render requests | 3205 | 2605 |
+| PCM bytes in those requests | 769200 | 833600 |
+| Streaming interval | 32188 ms | 32679 ms |
+| PCM-equivalent duration | 24.0375 s | 26.0500 s |
+| PCM-equivalent / streaming interval | 74.68% | 79.71% |
+| Mean interval / completed request | 10.043 ms | 12.545 ms |
+| Nominal PCM duration / request | 7.5 ms | 10 ms |
+| Difference of the preceding two rows | 2.543 ms | 2.545 ms |
+| Empty refills observed | 0 | 0 |
+| Maximum write-poll gap | 24 ms | 24 ms |
+
+The candidate completed 320-byte requests without a write failure. The
+observed ratio increased by about 5.04 percentage points, but did not
+track real time. One run per size does not establish a repeatable speed
+improvement or remote playback quality. The mean completion interval was
+not fixed at 10 ms, contrary to the simple candidate hypothesis.
+
+The approximately 2.54 ms difference per request is an aggregate
+calculation, NOT a directly measured fixed driver overhead. Investigate
+submission/completion semantics and timing before another size change;
+do not infer a device contract or start a sequence of real-call sweeps.
+
+### Reception and stopping evidence
+
+- History increased from 19 to 20 records; new record
+  `2ce1e730-d81e-401d-987a-fae3e33e9ca8` is `channel-ended/ended`,
+  with no first media diagnostic error.
+- Caller and assistant STT text was persisted. The in-call browser display
+  was not observed during this result check, because standby was already
+  stopped when the user reported completion.
+- Usage attempt `f68b1e7d943fb0f11db6816299306d11` is finished/closed,
+  one Live connection, 33 seconds. Total attempts: 46.
+- Call worker exit 20, cleanup confirmed. The next standby worker
+  `run-77848244ab5cfb78a13ca441234c583c` exited 0 with
+  `standby-stopped` and confirmed cleanup.
+- The browser showed reception ended and its stop button disabled;
+  no native worker process remained. No further stop or start was issued.
+
+### Current disposition
+
+The installed runtime remains the 320-byte candidate, with standby stopped.
+Both `main` repositories remain `09bb1b4`; no promotion, rollback, extra
+call, source-code change or dependency addition was performed after this
+comparison. Backup source:
+`/home/user/_temp/DenwaMate/render-320b-20261202-before`;
+backup executable: the local candidate directory's `windows-before`.
