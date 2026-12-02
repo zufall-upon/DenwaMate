@@ -369,6 +369,38 @@ def live_receive_error(branch, message, server_code='not_applicable', client_com
     return error
 
 
+def reception_instructions(pc_fixed, live_greeting):
+    """Reception rules shared by every voice provider."""
+    if pc_fixed:
+        return PC_RECEPTION_INSTRUCTIONS.split("。", 1)[1] if live_greeting else PC_RECEPTION_INSTRUCTIONS
+    return LIVE_RECEPTION_INSTRUCTIONS if live_greeting else RECEPTION_INSTRUCTIONS
+
+
+def reception_tool_for(pc_fixed):
+    """record_reception_update; the PC reception adds an explicit finish."""
+    if not pc_fixed:
+        return RECEPTION_TOOL
+    reception_tool = copy.deepcopy(RECEPTION_TOOL)
+    operation = reception_tool["parameters"]["properties"]["operation"]
+    operation["enum"].append("finish")
+    operation["description"] = operation["description"].replace(
+        "最新発話の全項目の必要更新を適用した後、最後にreviewを呼ぶ。",
+        "必要な更新を適用したらreviewで整理する。reviewだけでは締めない。相手の依頼への応答を終え、"
+        "会話の流れから締めに進めると判断した場合だけ別にfinishを呼ぶ。finishのvalueは空、evidenceは直近の発信者発話の最後の断片から引用し、"
+        "context_versionは直前の結果の版を指定する。")
+    reception_tool["parameters"]["properties"]["context_version"]["description"] += (
+        "finishにも直前のtool結果の現行版が必要。")
+    return reception_tool
+
+
+def reception_policy(pc_fixed):
+    """How the model judging reception uses the tool, without the reception rules."""
+    return ("会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。valueは原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。evidenceは発信者の原文を文字どおり引用する。照合できない値はAI候補・発信者未確認であり、確認済みや正確な原文対応と断言しない。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。"
+            + ("最新発話の必要な更新後にreviewで整理する。reviewは締めの指示ではない。未回答の依頼や話の続きがなく、締めに進めると判断したときだけ別にfinishを使う。" if pc_fixed else "最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。")
+            + "途中の単一項目の成功を全体完了とみなさない。"
+            + ("review後も確認待ちはそのままとし、reception_completeは締め準備であって保存成功や音声完了ではない。" if pc_fixed else "review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。"))
+
+
 class SentLiveCommands:
     """Bounded, connection-local event correlation; never retain wire IDs/text.
 
@@ -1089,25 +1121,14 @@ class OpenAILiveAdapter:
         self._private_reflection_connect = self.private_reflection_connect if private_proxy_enabled else None
         self.live_greeting = live_greeting
         pc_fixed = getattr(self, "pc_fixed_reception", False) is True
-        reception = (PC_RECEPTION_INSTRUCTIONS.split("。", 1)[1] if live_greeting else PC_RECEPTION_INSTRUCTIONS) if pc_fixed else (
-            LIVE_RECEPTION_INSTRUCTIONS if live_greeting else RECEPTION_INSTRUCTIONS)
-        reception_tool = copy.deepcopy(RECEPTION_TOOL) if pc_fixed else RECEPTION_TOOL
-        if pc_fixed:
-            operation = reception_tool["parameters"]["properties"]["operation"]
-            operation["enum"].append("finish")
-            operation["description"] = operation["description"].replace(
-                "最新発話の全項目の必要更新を適用した後、最後にreviewを呼ぶ。",
-                "必要な更新を適用したらreviewで整理する。reviewだけでは締めない。相手の依頼への応答を終え、"
-                "会話の流れから締めに進めると判断した場合だけ別にfinishを呼ぶ。finishのvalueは空、evidenceは直近の発信者発話の最後の断片から引用し、"
-                "context_versionは直前の結果の版を指定する。")
-            reception_tool["parameters"]["properties"]["context_version"]["description"] += (
-                "finishにも直前のtool結果の現行版が必要。")
+        reception = reception_instructions(pc_fixed, live_greeting)
+        reception_tool = reception_tool_for(pc_fixed)
         delegation = {"type": "client"}
         self.delegation_mode = "client"
         if backend_model is not None:
             self.delegation_mode = "responses"
             delegation = {"type": "responses", "responses": {"model": backend_model,
-                "instructions": "会話全体と現在の受付情報を意味で理解してrecord_reception_updateを使う。valueは原文の抜き出しや定型文への一致ではなく、要約・補足・訂正・何への肯定/辞退かを判断する。evidenceは発信者の原文を文字どおり引用する。照合できない値はAI候補・発信者未確認であり、確認済みや正確な原文対応と断言しない。発信者の実際の根拠を使い、根拠なしでは提案しない。未撤回の条件を落とさず、雑談は業務要約に混ぜない。根拠のない氏名/番号や確認済み状態を作らない。返却されたrevisionと状態を使う。" + ("最新発話の必要な更新後にreviewで整理する。reviewは締めの指示ではない。未回答の依頼や話の続きがなく、締めに進めると判断したときだけ別にfinishを使う。" if pc_fixed else "最新発話に必要な全項目の更新を適用し終えたら最後にoperation=reviewで全体を整理済みと伝える。") + "途中の単一項目の成功を全体完了とみなさない。" + ("review後も確認待ちはそのままとし、reception_completeは締め準備であって保存成功や音声完了ではない。" if pc_fixed else "review後も確認待ちはそのまま扱い、reception_completeと保存成功を確認する。保存結果前に受付完了を断言しない。") + reception,
+                "instructions": reception_policy(pc_fixed) + reception,
                 "tools": [reception_tool], "tool_choice": "auto", "parallel_tool_calls": False,
                 "max_output_tokens": OUTPUT_TOKENS}}
         session = {

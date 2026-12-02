@@ -11,7 +11,13 @@ PCM16 at 24 kHz and is reduced to 8 kHz here.
 Gemini has no close handshake and reports token usage, not seconds. Usage
 seconds are measured locally from setup completion until close: an estimate
 for local limits, not a provider invoice. Token reports are kept separately.
-Structured reception (function calls) is not connected in this module yet.
+
+Structured reception: when started with backend_model equal to the Live model,
+the same model receives record_reception_update. Its function calls are fed to
+the inherited reception handling as OpenAI-shaped events (validation, pending
+retry, Rust application, receipts), and results return as toolResponse. The
+mode is then reported as "responses" so the existing reception owner enables
+it; there is no separate backend model or backend usage.
 """
 from collections import deque
 import base64
@@ -26,8 +32,8 @@ import uuid
 
 import voice_ai
 from voice_ai import (OpenAILiveAdapter, StartupDiagnostics, VoiceEvent, live_receive_error,
-                      LIVE_CONVERSATION_INSTRUCTIONS, PC_CONVERSATION_INSTRUCTIONS, PC_RECEPTION_INSTRUCTIONS,
-                      LIVE_RECEPTION_INSTRUCTIONS, RECEPTION_INSTRUCTIONS, LIVE_GREETING)
+                      LIVE_CONVERSATION_INSTRUCTIONS, PC_CONVERSATION_INSTRUCTIONS, LIVE_GREETING,
+                      reception_instructions, reception_policy, reception_tool_for)
 
 GEMINI_LIVE_URL = ("wss://generativelanguage.googleapis.com/ws/"
                    "google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
@@ -37,6 +43,29 @@ INPUT_MIME = "audio/pcm;rate=8000"
 TOKEN_FIELDS = ("promptTokenCount", "responseTokenCount", "totalTokenCount",
                 "cachedContentTokenCount", "toolUsePromptTokenCount", "thoughtsTokenCount")
 _NAME = re.compile(r"[A-Za-z0-9._-]{1,100}")
+DELEGATION = "gemini-tools"
+# An app instruction sent as a text turn must not be taken for the caller.
+APP_NOTE = "【アプリからの指示。相手には聞こえていません】"
+
+
+def function_declaration(tool):
+    """OpenAI strict function schema -> Gemini FunctionDeclaration (OpenAPI subset).
+
+    Gemini's schema has no additionalProperties/strict and expresses a nullable
+    type with nullable=true instead of a type list. Descriptions and enums stay.
+    """
+    def convert(schema):
+        schema = {k: v for k, v in schema.items() if k not in ("additionalProperties", "strict")}
+        kind = schema.get("type")
+        if isinstance(kind, list):
+            kinds = [k for k in kind if k != "null"]
+            if len(kinds) != 1:
+                raise ValueError("unsupported schema type list")
+            schema["type"], schema["nullable"] = kinds[0], "null" in kind
+        if isinstance(schema.get("properties"), dict):
+            schema["properties"] = {k: convert(v) for k, v in schema["properties"].items()}
+        return schema
+    return {"name": tool["name"], "description": tool["description"], "parameters": convert(tool["parameters"])}
 
 
 class Downsampler:
@@ -69,6 +98,7 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
         self._closed_at = None
         self.token_usage = []
         self.go_away = False
+        self._call_names = {}
 
     @classmethod
     def connect_authorized(cls, *, api_key=None, allow_network=False, open_timeout=5):
@@ -114,7 +144,29 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
         raise PermissionError("Gemini Live has no sideband attachment")
 
     def send(self, event, *, continuation_context=None):
-        self.transport.send(json.dumps(event, ensure_ascii=False))
+        """Send a Gemini message; translate the OpenAI-shaped commands we inherit."""
+        kind = event.get("type")
+        if kind is None:
+            payload = event
+        elif kind == "response.item.create" and event.get("item", {}).get("type") == "function_call_output":
+            item = event["item"]
+            payload = {"toolResponse": {"functionResponses": [{
+                "id": item["call_id"], "name": self._call_names.get(item["call_id"], "record_reception_update"),
+                "response": json.loads(item["output"])}]}}
+        elif kind == "response.create":
+            return  # Gemini resumes the turn itself after the toolResponse.
+        elif kind in {"session.commentary.append", "session.instructions.append"}:
+            content = event.get("content")
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("instruction content required")
+            payload = {"clientContent": {"turns": [{"role": "user", "parts": [{"text": APP_NOTE + content}]}],
+                                         "turnComplete": True}}
+        else:
+            raise ValueError("unsupported Live command for Gemini")
+        self.transport.send(json.dumps(payload, ensure_ascii=False))
+        if kind == "session.instructions.append":
+            # Local send success only; Gemini sends no acknowledgement.
+            self._events.append(VoiceEvent("instructions_ack", client_event_id=event.get("event_id")))
 
     def start(self, *, model=DEFAULT_MODEL, voice=DEFAULT_VOICE, backend_model=None, live_greeting=False,
               private_proxy_enabled=False):
@@ -126,8 +178,10 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
                private_proxy_enabled=False):
         if self.state != "new":
             raise RuntimeError("session already started")
-        if backend_model is not None or private_proxy_enabled is not False:
-            raise ValueError("Gemini Live has no Responses delegation or private proxy")
+        if private_proxy_enabled is not False:
+            raise ValueError("Gemini Live has no private proxy")
+        if backend_model is not None and backend_model != model:
+            raise ValueError("Gemini structured reception uses the same Live model")
         if type(live_greeting) is not bool:
             raise ValueError("explicit greeting mode required")
         if not isinstance(model, str) or not _NAME.fullmatch(model) or not isinstance(voice, str) or not _NAME.fullmatch(voice):
@@ -136,15 +190,16 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
             raise ValueError("managed observation stop requires captured private Responses")
         self.private_proxy_enabled = False
         self._managed_response_stop = None
-        self.private_response_model = None
+        self.private_response_model = backend_model
         self._private_response_create = self._private_reflection_connect = None
         self.live_greeting = live_greeting
-        self.delegation_mode = "client"
+        structured = backend_model is not None
+        self.delegation_mode = "responses" if structured else "client"
         pc_fixed = getattr(self, "pc_fixed_reception", False) is True
-        reception = (PC_RECEPTION_INSTRUCTIONS.split("。", 1)[1] if live_greeting else PC_RECEPTION_INSTRUCTIONS) if pc_fixed else (
-            LIVE_RECEPTION_INSTRUCTIONS if live_greeting else RECEPTION_INSTRUCTIONS)
+        reception = reception_instructions(pc_fixed, live_greeting)
         instructions = ("日本語で短く電話受付をする。" +
-                        (PC_CONVERSATION_INSTRUCTIONS if pc_fixed else LIVE_CONVERSATION_INSTRUCTIONS) + reception)
+                        (PC_CONVERSATION_INSTRUCTIONS if pc_fixed else LIVE_CONVERSATION_INSTRUCTIONS) + reception +
+                        (reception_policy(pc_fixed) if structured else ""))
         setup = {
             "model": "models/" + model,
             "generationConfig": {"responseModalities": ["AUDIO"],
@@ -153,16 +208,11 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
             "inputAudioTranscription": {"languageCodes": ["ja-JP"]},
             "outputAudioTranscription": {},
         }
+        if structured:
+            setup["tools"] = [{"functionDeclarations": [function_declaration(reception_tool_for(pc_fixed))]}]
         self.send({"setup": setup})
         self.startup_diagnostic.mark("session_start_sent")
         self.state = "starting"
-
-    def append_instructions(self, content, event_id):
-        """Send context as a client turn. The local ack is not a provider ack."""
-        if self.state != "active" or not isinstance(content, str) or not content.strip() or not isinstance(event_id, str) or not event_id:
-            raise ValueError("active session, instruction and event_id required")
-        self.send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": content}]}], "turnComplete": True}})
-        self._events.append(VoiceEvent("instructions_ack", client_event_id=event_id))
 
     def append_audio(self, pcm):
         if (self.state != "active" or not self.audio_enabled or
@@ -236,7 +286,7 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
                 greet = self.live_greeting and self.audio_enabled
             if greet:
                 # A client turn asks for the greeting; it is not playback evidence.
-                self.send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": LIVE_GREETING}]}],
+                self.send({"clientContent": {"turns": [{"role": "user", "parts": [{"text": APP_NOTE + LIVE_GREETING}]}],
                                              "turnComplete": True}})
             with self._observation_lock:
                 self._observation_started = True
@@ -265,13 +315,17 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
             if content.get("interrupted") or content.get("turnComplete") or content.get("generationComplete"):
                 events.append(VoiceEvent("control"))
         if "toolCall" in message:
-            # Structured reception is not connected yet: answer every call so
-            # the model is not left waiting, and keep only a fixed diagnostic.
-            calls = (message["toolCall"] or {}).get("functionCalls") or []
-            self.delegation_diagnostics.append("unsupported Gemini function call")
-            self.send({"toolResponse": {"functionResponses": [
-                {"id": c.get("id"), "name": c.get("name"), "response": {"error": "not available"}}
-                for c in calls if isinstance(c, dict)]}})
+            calls = [c for c in ((message["toolCall"] or {}).get("functionCalls") or []) if isinstance(c, dict)]
+            if self.delegation_mode != "responses":
+                # No reception tool was declared: answer so the model never waits.
+                self.delegation_diagnostics.append("unsupported Gemini function call")
+                self.send({"toolResponse": {"functionResponses": [
+                    {"id": c.get("id"), "name": c.get("name"), "response": {"error": "not available"}} for c in calls]}})
+            else:
+                self._tool_call(calls, after_gate)
+            events.append(VoiceEvent("control"))
+        if "toolCallCancellation" in message:
+            self._cancel_calls((message["toolCallCancellation"] or {}).get("ids") or [])
             events.append(VoiceEvent("control"))
         if message.get("goAway") is not None:
             self.go_away = True
@@ -286,6 +340,44 @@ class GeminiLiveAdapter(OpenAILiveAdapter):
             events.append(VoiceEvent("control"))
         self._events.extend(events[1:])
         return events[0]
+
+    def _tool_call(self, calls, after_gate):
+        """Feed Gemini calls to the inherited reception handling as one response."""
+        if self.state not in {"active", "closing"}:
+            raise live_receive_error('delegation_before_started', 'function call before setupComplete')
+        with self._pending_lock:
+            if DELEGATION not in self.delegations:
+                self._observe("delegation_created")
+                self.delegations[DELEGATION] = {"response": None, "calls": 0, "quarantined": False, "pending": set(),
+                                                "completed": False, "receipts": 0, "receipt_classes": set()}
+            response = "gemini-" + uuid.uuid4().hex
+            envelopes = [{"type": "response.created", "response": {"id": response}}]
+            for call in calls:
+                call_id, name, args = call.get("id"), call.get("name"), call.get("args", {})
+                if isinstance(args, dict):
+                    # Struct numbers may arrive as 1.0; the tool contract is integers.
+                    args = {k: int(v) if k in ("revision", "context_version") and isinstance(v, float)
+                            and v.is_integer() else v for k, v in args.items()}
+                if isinstance(call_id, str) and isinstance(name, str):
+                    self._call_names[call_id] = name
+                envelopes.append({"type": "response.output_item.done", "item": {
+                    "type": "function_call", "call_id": call_id, "name": name,
+                    "arguments": json.dumps(args, ensure_ascii=False) if isinstance(args, dict) else None}})
+            envelopes.append({"type": "response.completed", "response": {"id": response}})
+            for nested in envelopes:
+                self._response_event({"delegation_id": DELEGATION, "event": nested}, after_gate)
+
+    def _cancel_calls(self, ids):
+        """The model no longer waits for these calls; never send their results."""
+        with self._pending_lock:
+            state = self.delegations.get(DELEGATION)
+            for call_id in ids:
+                if self._pending_reception.pop(call_id, None) is not None:
+                    self.delegation_diagnostics.append("pending function call cancelled")
+                    if state is not None:
+                        state["pending"].discard(call_id)
+            if state is not None:
+                self._continue_response(state)
 
     def close(self, timeout=2):
         with self._close_lock:

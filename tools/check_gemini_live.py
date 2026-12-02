@@ -11,8 +11,8 @@ import unittest
 
 from websockets.sync.server import serve
 
-from gemini_live import DEFAULT_MODEL, DEFAULT_VOICE, Downsampler, GeminiLiveAdapter
-from voice_ai import LIVE_GREETING
+from gemini_live import APP_NOTE, DEFAULT_MODEL, DEFAULT_VOICE, Downsampler, GeminiLiveAdapter, function_declaration
+from voice_ai import LIVE_GREETING, RECEPTION_TOOL, reception_tool_for
 
 
 def pcm(*samples):
@@ -67,7 +67,7 @@ class GeminiLiveTest(unittest.TestCase):
         self.assertEqual(d.feed(b"\x01"), b"")  # Half a sample stays carried.
 
     def test_start_validation(self):
-        for kwargs in ({"backend_model": "x"}, {"private_proxy_enabled": True}, {"model": "bad model"},
+        for kwargs in ({"backend_model": "other-model"}, {"private_proxy_enabled": True}, {"model": "bad model"},
                        {"voice": "a/b"}, {"live_greeting": 1}):
             with self.subTest(kwargs=kwargs):
                 ai = GeminiLiveAdapter(DummyTransport())
@@ -148,7 +148,7 @@ class GeminiLiveTest(unittest.TestCase):
             ack = ai.receive(5)
             self.assertEqual((ack.kind, ack.client_event_id), ("instructions_ack", "event-1"))
             turn = server.wait("instructions")["clientContent"]
-            self.assertEqual(turn["turns"][0]["parts"][0]["text"], "確認してください")
+            self.assertEqual(turn["turns"][0]["parts"][0]["text"], APP_NOTE + "確認してください")
             self.assertTrue(turn["turnComplete"])
 
             ai.stop_audio()
@@ -187,7 +187,98 @@ class GeminiLiveTest(unittest.TestCase):
             server.stop()
         self.assertIsNone(server.error)
         turn = server.wait("greeting")["clientContent"]
-        self.assertEqual(turn["turns"][0]["parts"][0]["text"], LIVE_GREETING)
+        self.assertEqual(turn["turns"][0]["parts"][0]["text"], APP_NOTE + LIVE_GREETING)
+
+    def test_function_declaration_converts_strict_schema(self):
+        for pc_fixed in (False, True):
+            tool = reception_tool_for(pc_fixed)
+            decl = function_declaration(tool)
+            params = decl["parameters"]
+            self.assertEqual(decl["name"], "record_reception_update")
+            self.assertNotIn("additionalProperties", params)
+            self.assertNotIn("strict", decl)
+            self.assertEqual(params["properties"]["context_version"]["type"], "integer")
+            self.assertTrue(params["properties"]["context_version"]["nullable"])
+            self.assertEqual(params["required"], tool["parameters"]["required"])
+            self.assertEqual("finish" in params["properties"]["operation"]["enum"], pc_fixed)
+        self.assertIn("additionalProperties", RECEPTION_TOOL["parameters"])  # Source left unchanged.
+
+    def test_structured_reception_round_trip(self):
+        good = {"field": "name", "operation": "set", "value": "山田", "revision": 0.0,
+                "evidence": "山田です", "question": "", "context_version": None}
+        def script(ws, seen):
+            seen["setup"] = recv_json(ws)
+            ws.send(json.dumps({"setupComplete": {}}))
+            ws.send(json.dumps({"toolCall": {"functionCalls": [
+                {"id": "c1", "name": "record_reception_update", "args": good},
+                {"id": "c2", "name": "record_reception_update", "args": {"field": "name"}}]}}, ensure_ascii=False))
+            seen["r1"], seen["r2"] = recv_json(ws), recv_json(ws)
+            ws.send(json.dumps({"toolCall": {"functionCalls": [
+                {"id": "c3", "name": "record_reception_update", "args": {**good, "operation": "confirm", "value": ""}}]}},
+                ensure_ascii=False))
+            seen["r3"] = recv_json(ws)
+            ws.send(json.dumps({"toolCall": {"functionCalls": [
+                {"id": "c4", "name": "record_reception_update", "args": {**good, "field": "purpose", "value": "見積"}}]}},
+                ensure_ascii=False))
+            ws.send(json.dumps({"toolCallCancellation": {"ids": ["c4"]}}))
+            seen["commentary"] = recv_json(ws)
+            try:
+                seen["late"] = recv_json(ws)
+            except Exception:
+                pass
+
+        server = FakeServer(script)
+        proposals, completed = [], []
+        replies = {"c1": [{"status": "applied", "result": "applied:1", "revision": 1}],
+                   "c3": [{"status": "pending", "reason": "caller reply still settling"},
+                          {"status": "applied", "result": "applied:2", "revision": 2, "reception_complete": True}],
+                   "c4": [{"status": "pending", "reason": "caller reply still settling"}] * 50}
+        def propose(delegation, call_id, args):
+            proposals.append((delegation, call_id, dict(args)))
+            queue = replies[call_id]
+            return queue.pop(0) if len(queue) > 1 else queue[0]
+        try:
+            ai = GeminiLiveAdapter.connect_local(server.url)
+            ai.reception_proposal = propose
+            ai.reception_complete_hook = lambda: completed.append(True)
+            ai.start(backend_model=DEFAULT_MODEL)
+            self.assertEqual(ai.delegation_mode, "responses")
+            setup = server.wait("setup")["setup"]
+            self.assertEqual(setup["tools"][0]["functionDeclarations"][0]["name"], "record_reception_update")
+            self.assertIn("record_reception_updateを使う", setup["systemInstruction"]["parts"][0]["text"])
+            self.assertEqual(ai.receive(5).kind, "started")
+
+            self.assertEqual(ai.receive(5).kind, "control")
+            r1 = server.wait("r1")["toolResponse"]["functionResponses"][0]
+            r2 = server.wait("r2")["toolResponse"]["functionResponses"][0]
+            self.assertEqual((r1["id"], r1["name"], r1["response"]["status"]), ("c1", "record_reception_update", "applied"))
+            self.assertEqual((r2["id"], r2["response"]), ("c2", {"status": "rejected", "reason": "invalid arguments"}))
+            args = proposals[0][2]
+            self.assertEqual((proposals[0][0], proposals[0][1]), ("gemini-tools", "c1"))
+            self.assertIs(type(args["revision"]), int)  # 0.0 normalized to the integer contract.
+            self.assertTrue(args["_semantic"])
+            self.assertEqual(len(proposals), 1)  # Invalid c2 never reached the reception.
+
+            self.assertEqual(ai.receive(5).kind, "control")  # c3 pending: no result yet.
+            self.assertNotIn("r3", server.seen)
+            self.assertEqual(ai.receive(5).kind, "control")  # c4 then cancelled.
+            ai.receive(5)
+            r3 = server.wait("r3")["toolResponse"]["functionResponses"][0]
+            self.assertEqual((r3["id"], r3["response"]["status"]), ("c3", "applied"))
+            self.assertEqual(completed, [True])
+            self.assertNotIn("c4", ai._pending_reception)
+
+            ai.send({"type": "session.commentary.append", "event_id": "x", "delegation_id": None, "content": "締めてください"})
+            turn = server.wait("commentary")["clientContent"]
+            self.assertEqual(turn["turns"][0]["parts"][0]["text"], APP_NOTE + "締めてください")
+            ai.send({"type": "response.create"})  # Continuation is implicit in Gemini: nothing sent.
+            self.assertTrue(ai.close())
+        finally:
+            server.stop()
+        self.assertIsNone(server.error)
+        self.assertNotIn("late", server.seen)  # No result for the cancelled c4.
+        observation = ai.delegation_observation()
+        self.assertEqual(observation["counts"]["proposal_applied"], 2)
 
     def test_content_before_setup_is_a_fault(self):
         def script(ws, seen):
