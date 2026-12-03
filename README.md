@@ -35,4 +35,4 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 - **Windows＋Bluetooth**：いつものスマホとPCをBluetoothでつなぎ、[Windowsの通話ワーカー](tools/windows_phone/worker.cpp)が着信と通話音声を扱います。追加のUSBドングルは不要です。
 - **WSL＋ブラウザー**：WSL側で、設定したAIサービスと音声をやり取りし、[受付履歴](tools/reception_history.py)をこのPCに保存します。名前・用件・会話の文字起こしはブラウザーで読み返せます。
 
-**配布状況：** Windows版・Ubuntu版のインストーラーは準備中です。
+**配布状況：** Windows版・Ubuntu版のインストーラーは準備中です（未公開・未署名）。導入・削除の手順と確認済みの範囲は [Windows版](docs/installer-windows.md)・[Ubuntu版](docs/installer-ubuntu.md) にまとめています。

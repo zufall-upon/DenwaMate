@@ -1,0 +1,82 @@
+#!/bin/sh
+# DenwaMate Ubuntu launcher: stop ONLY the process this install started.
+# Reads the pid file written by denwamate-start; never kills other processes.
+set -eu
+
+PROG=${0##*/}
+SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ENV_FILE="$SELF_DIR/denwamate-start.env"
+
+caller_app=${DENWAMATE_APP-}
+caller_private=${DENWAMATE_PRIVATE-}
+
+if [ -r "$ENV_FILE" ]; then
+    . "$ENV_FILE"
+fi
+
+DENWAMATE_APP=${caller_app:-${DENWAMATE_APP:-$(CDPATH= cd -- "$SELF_DIR/.." && pwd)}}
+DENWAMATE_PRIVATE=${caller_private:-${DENWAMATE_PRIVATE:-}}
+
+[ -n "$DENWAMATE_PRIVATE" ] || { echo "$PROG: DENWAMATE_PRIVATE not set" >&2; exit 1; }
+PIDFILE="$DENWAMATE_PRIVATE/denwamate.pid"
+
+if [ ! -f "$PIDFILE" ]; then
+    echo "$PROG: not running (no pid file $PIDFILE)"
+    exit 0
+fi
+
+pid=$(sed -n '1p' "$PIDFILE" 2>/dev/null || true)
+
+# pid must be a plain number; only ever signal this exact pid
+case $pid in
+    ''|*[!0-9]*) echo "$PROG: ignoring invalid pid file content" >&2; rm -f "$PIDFILE"; exit 0 ;;
+esac
+
+# running: process exists AND is not a zombie
+running() {
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [ -r "/proc/$pid/stat" ]; then
+        st=$(sed -n 's/^.*) \([A-Za-z]\).*/\1/p' "/proc/$pid/stat" 2>/dev/null || true)
+        [ "$st" = Z ] && return 1
+    fi
+    return 0
+}
+
+if ! running; then
+    rm -f "$PIDFILE"
+    echo "$PROG: not running (pid $pid already gone)"
+    exit 0
+fi
+
+# Guard against pid reuse: only kill if it is actually our server process.
+is_ours() {
+    [ -r "/proc/$pid/cmdline" ] || return 0   # no /proc: trust pid file
+    cmd=$(tr '\000' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)
+    case $cmd in
+        *"$DENWAMATE_APP/tools/poc_server.py"*|*"$DENWAMATE_APP/tools/start_wsl_poc.sh"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+if ! is_ours; then
+    rm -f "$PIDFILE"
+    echo "$PROG: pid $pid is not this DenwaMate installation; not touching it" >&2
+    exit 0
+fi
+
+kill "$pid" 2>/dev/null || true
+
+# Wait for a graceful shutdown (an active call is ended and saved by the
+# server itself). Never force-kill: report instead, keeping the pid file.
+i=0
+while running && [ "$i" -lt 35 ]; do
+    i=$((i + 1))
+    sleep 1
+done
+
+if running; then
+    echo "$PROG: pid $pid did not stop; end the call on screen and run $PROG again" >&2
+    exit 1
+fi
+rm -f "$PIDFILE"
+echo "$PROG: stopped pid $pid"
