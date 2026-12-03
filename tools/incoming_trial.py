@@ -1430,7 +1430,7 @@ class IncomingConsole(app.Console):
                         if ai.ai.review_private_audio:
                             ai.ai.private_output_pending = True
                         ai.ai.send({"type": "session.commentary.append", "event_id": "proxy_" + uuid.uuid4().hex,
-                                     "delegation_id": None, "content": args["speech"]})
+                                     "delegation_id": None, "content": voice_ai.proxy_speech_request(args["speech"])})
                         if reflected is not None:
                             # Mark after the Live send returns: earlier reflected
                             # PCM cannot count as a post-request observation.

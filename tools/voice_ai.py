@@ -59,17 +59,32 @@ PC_RECEPTION_INSTRUCTIONS = (
     "締めはアプリの固定音声で行う。予約・契約・取次・通知・発信・外部操作を約束しない。")
 LIVE_GREETING = ("今すぐ日本語で電話の挨拶をし、架空の試験用AI受付であると名乗って、"
                  "お名前を短く尋ねてから相手の話を聞いてください。実在の会社名は作らないでください。")
+# Real PC tests: replies were often a bare "はい。" followed by silence.
+REPLY_STYLE = ("相手の話に応えるときは『はい。』の一言だけで終えず、受け止めた内容を短く言い添えてから、次"
+               "に伺うことや案内を丁寧に続ける（例：『太田様ですね。ご用件をお伺いします』）。")
 LIVE_CONVERSATION_INSTRUCTIONS = ("落ち着いて自然に応対し、相手が話しているときや割り込んだときは遮らず聞き役に戻る。"
-    "質問は原則一度に一つ、不明な部分だけ聞き返す。")
+    "質問は原則一度に一つ、不明な部分だけ聞き返す。" + REPLY_STYLE)
 PC_CONVERSATION_INSTRUCTIONS = (
-    "落ち着いて自然に応対し、質問は原則一度に一つ、不明な部分だけ聞き返す。"
+    "落ち着いて自然に応対し、質問は原則一度に一つ、不明な部分だけ聞き返す。" + REPLY_STYLE +
     "依頼への応答が済み会話の流れから締めに進めるときは、受付整理とは別にfinishの判断を委譲する。"
     "\nBackchannel policy: 聞いている合図として、自然な短い間や相手の発話中に、"
     "必要に応じて控えめに短く『はい』『ええ』と相づちを打ってよい。"
     "短い重なりは許すが、相手に話す順番を残し、話の続きを聞く。"
-    "相づちは同意や受付完了を意味せず、それだけで受付更新や終話をしない。"
+    "相づちは同意や受付完了を意味せず、それだけで受付更新や終話をしない。相づちを応答の代わりにしない。"
     "\nInterruption policy: 本応答中に相手が割り込んだら、すぐに話すのを止めて相手の発話を聞く。"
     "止めるよう求められたら、相づちも挟まずに止める。\n")
+# The reviewed outward words reach Live as a speaking request. Bare text was
+# relayed as a third party's notice ("…というご案内があった") in a real test.
+PROXY_SPEECH_REQUEST = ("本人（受付先の担当者）からの伝言を、今すぐ相手に伝えてください。受付担当として自分の言葉で、"
+    "丁寧で温かみのある自然な話し言葉にする。『お待たせいたしました』程度の短い前置きはよいが、"
+    "指示を受けた、伝言を読み上げる、案内があった、といった言い方はしない。"
+    "内容は変えず、足さず、理由や事情を推測して加えない。伝え終えたら相手の返事を待つ。伝える内容：「")
+
+
+def proxy_speech_request(speech):
+    return PROXY_SPEECH_REQUEST + speech + "」"
+
+
 RESPONSES_DELEGATION_POLICY = ("\nDelegation policy:\n"
     "Backend tools:\n- 発信者の根拠に基づく氏名・用件・折り返し先の受付更新を提案する。\n"
     "Generate <|SpawnThinking|> when:\n"

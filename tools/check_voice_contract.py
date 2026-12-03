@@ -21,7 +21,7 @@ from unittest.mock import Mock, patch
 from websockets.sync.server import serve
 from websockets.exceptions import InvalidStatus
 from websockets.http11 import Response
-from voice_ai import OpenAILiveAdapter, MockVoiceAI, encode_ulaw, decode_ulaw
+from voice_ai import OpenAILiveAdapter, MockVoiceAI, REPLY_STYLE, encode_ulaw, decode_ulaw
 
 
 class MemoryTransport:
@@ -721,7 +721,7 @@ class LiveContractTests(unittest.TestCase):
         client.start()
         client_session = client.transport.sent[0]["session"]
         conversation = ("落ち着いて自然に応対し、相手が話しているときや割り込んだときは遮らず聞き役に戻る。"
-                        "質問は原則一度に一つ、不明な部分だけ聞き返す。")
+                        "質問は原則一度に一つ、不明な部分だけ聞き返す。" + REPLY_STYLE)
         self.assertEqual(client_session["instructions"], "日本語で短く電話受付をする。" + conversation + RECEPTION_INSTRUCTIONS)
         self.assertEqual(client_session["delegation"], {"type": "client"})
         ai = OpenAILiveAdapter(MemoryTransport([]))

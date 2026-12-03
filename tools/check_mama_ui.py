@@ -31,7 +31,7 @@ import poc_server as app
 from live_transport import BoundedWebSocketTransport
 from local_caller import LocalCaller
 from windows_phone.normal_policy import NormalWorker
-from voice_ai import decode_ulaw, encode_ulaw
+from voice_ai import PROXY_SPEECH_REQUEST, decode_ulaw, encode_ulaw
 
 A = "今なら受けられる。架空の内緒の事情は言わないで"
 B = "今日は受けない。明日の正午までにこちらから返事すると伝えて"
@@ -170,9 +170,11 @@ def exercise(phone, demo, check_limit):
                 privacy_fault.set()
             if event.get("type") == "session.commentary.append" and event.get("event_id", "").startswith("proxy_"):
                 # Direct mode: the primary session itself speaks the reviewed words.
-                spoken.append(event["content"])
-                speak(event["content"], 12000 if event["content"] == PARTIAL_SPEECH else 9000,
-                      150 if event["content"] == PARTIAL_SPEECH else 3)
+                content = event["content"]
+                assert content.startswith(PROXY_SPEECH_REQUEST) and content.endswith("」")
+                words = content[len(PROXY_SPEECH_REQUEST):-1]
+                spoken.append(words)
+                speak(words, 12000 if words == PARTIAL_SPEECH else 9000, 150 if words == PARTIAL_SPEECH else 3)
             return original_send(message)
         wire.engine.send = live_send
 
