@@ -277,6 +277,11 @@ def exercise(phone, demo, check_limit):
                 capture("choice")
                 click("api-start")
             wait(lambda: server.setup.snapshot()["windows_phone_waiting"], "standby unavailable", 300 if demo else 10)
+            assert server.setup.snapshot()["private_proxy_selected"]
+            def locked_proxy(expected):
+                return driver.js("const e=document.getElementById('phone-proxy');return e.disabled && "
+                                 + ("e.checked" if expected else "!e.checked"))
+            wait(lambda: locked_proxy(True), "standby lost the accepted private choice")
             assert not connected and not server.setup.budget_ledger.snapshot()["attempt_observations"]
             os.write(signal, b"I")
             click("nav-reception")
@@ -402,6 +407,8 @@ def exercise(phone, demo, check_limit):
             child.stderr.close()
             wait(lambda: server.setup.snapshot()["windows_phone_waiting"] and len(worker.children) == 2,
                  "standby not resumed", 15)
+            assert not server.setup.snapshot()["private_proxy_selected"]
+            wait(lambda: locked_proxy(False), "private choice still checked on second standby")
             assert len(connected) == 1 and len(server.setup.budget_ledger.snapshot()["attempt_observations"]) == 1
             os.write(signal, b"I")
             click("nav-reception")

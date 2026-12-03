@@ -83,6 +83,7 @@ class TrialSetup:
         self.rearmed_binding = None
         self.phone_last_skip = None
         self.phone_last_session = None
+        self.phone_proxy_selected = False  # Display only; never authorizes a private request.
         self.owner = None
         self.current = None
         self.result = None
@@ -307,7 +308,9 @@ class TrialSetup:
                      "managed_audio": bool(self.prepared and self.prepared[0].incoming_managed_audio),
                      "pjsip_plan_binding": (getattr(self.prepared[0], 'incoming_sip_profile_binding', None)
                                              if self.prepared else None),
-                      "private_proxy_selected": bool(self.prepared and getattr(self.prepared[0], 'incoming_private_proxy', False)),
+                      "private_proxy_selected": (bool(getattr(self.prepared[0], 'incoming_private_proxy', False))
+                                                 if self.prepared else self.phase in {"starting", "running", "stopping"}
+                                                 and self.phone_proxy_selected),
                      "browser_audio_selected": browser_audio_selected,
                      "live_audio_capture": bool(self.prepared and getattr(self.prepared[0], "incoming_live_capture_directory", None)),
                     "reception_audit": bool(self.prepared and getattr(self.prepared[0], "incoming_reception_audit", False)),
@@ -822,6 +825,7 @@ class TrialSetup:
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.phone_capability = secrets.token_urlsafe(32) if phone_factory else None
                 self.phone_active_owner = owner if phone_factory else None
+                self.phone_proxy_selected = bool(phone_factory and args.incoming_private_proxy)
                 self.stop_event = threading.Event()
                 if args.incoming_technical_short:
                     # Includes lock/admission/thread scheduling, not just connection.
@@ -1229,6 +1233,7 @@ class TrialSetup:
                     visible.get("owned_pbx_stopped") is True and visible.get("channel_end_confirmed") is True and
                     visible.get("reason") in {"reception-complete", "no-response", "remote-end", "channel-ended"}):
                 self.current = self.result = None
+                self.phone_proxy_selected = False
                 self.phone_capability = secrets.token_urlsafe(32)
                 self.stop_event = threading.Event()
                 self.phase = "starting"

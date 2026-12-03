@@ -1973,11 +1973,19 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("beginner-proxy").disabled = gemini || !editable || setupBudget?.mode !== "browser-user-operation";
   $("beginner-proxy-note").textContent = gemini ? "Geminiでは代弁を使えません。通常の会話は使えます。" :
     setupBudget?.mode !== "browser-user-operation" ? "この試験モードでは通常受付の代弁を選べません。" : proxyConsent;
-  $("phone-proxy").disabled = !normalPhone || !editable || !phoneAvailable || gemini ||
-    $("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna";
+  const phoneProxyEligible = normalPhone && phoneAvailable && !gemini &&
+    $("api-backend").value === "responses" && $("api-backend-model").value.trim() === "gpt-6-luna";
+  const phoneProxy = $("phone-proxy");
+  phoneProxy.disabled = !phoneProxyEligible || !editable;
+  if (!phoneProxyEligible || !setupToken || setupPhase === "finished" ||
+      (setupPhase === "idle" && previousPhase !== "idle") || (!ok && status.action === "prepare")) {
+    phoneProxy.checked = false;
+  } else if (setupPhase !== "idle" && typeof status.private_proxy_selected === "boolean") {
+    // Locked during standby: show the server's one-call choice, never resubmit it.
+    phoneProxy.checked = status.private_proxy_selected;
+  }
   $("phone-proxy-note").textContent = gemini ? "Geminiのスマホ受付では代弁を使えません。" :
     `${proxyConsent} 次の1通話のみ。解釈・審査は合計4回まで（1指示に2回）。枠を使い切っても通話は続き、追加の代弁は送りません。`;
-  if ($("phone-proxy").disabled) $("phone-proxy").checked = false;
   const phoneBackend = $("api-backend").value === "responses" ?
     (gemini ? "受付内容の整理：同じGeminiモデル" : `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}`) :
     $("api-backend").value === "client" ? "追加の受付backendなし" : "受付backend未選択";
