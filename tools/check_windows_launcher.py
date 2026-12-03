@@ -249,7 +249,8 @@ class WindowsLauncherTests(unittest.TestCase):
         for capability in (None, "H" * 43):
             with self.subTest(personal=capability is not None):
                 setup = SimpleNamespace(personal_browser_capability=capability,
-                                        snapshot=lambda: {"phase": "idle"})
+                                        snapshot=lambda: {"phase": "idle"},
+                                        live_origin_required=lambda: False)
                 port = poc_server.lab.reserve_port(socket.SOCK_STREAM)
                 with poc_server._serve_console(SimpleNamespace(closed=False), port, setup=setup) as server:
                     thread = threading.Thread(target=server.serve_forever, daemon=True)

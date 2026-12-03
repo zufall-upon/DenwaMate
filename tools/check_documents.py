@@ -229,6 +229,23 @@ allowed = EXPECTED | {
     "tools/asterisk_ami.py", "tools/incoming_trial.py", "tools/check_incoming.py",
     "tools/api_setup.py", "tools/check_api_setup.py", "tools/private_store.py", "tools/api_budget.py", "tools/reception_history.py", "tools/local_caller.py", "tools/external_pcm_bridge.py", "tools/external_audio.py", "docs/images/poc-api-setup-local.png", "docs/images/poc-api-setup-phone-free.png",
     "fixtures/speech/manifest.json", "fixtures/speech/caller.wav", "fixtures/speech/prompt.wav", "fixtures/speech/operator.wav",
+    "docs/fixed-line-handset-handoff.md", "docs/mama-private-ui.md", "docs/mobile-phone-handoff.md",
+    "docs/windows-phone-render-320b-20261202.md", "docs/windows-phone-render-960b-20261202.md", "fixtures/reception-closing.wav",
+    "tools/check_gemini_live.py", "tools/check_gemini_setup.py", "tools/check_mama_ui.py",
+    "tools/gemini_live.py",
+    # Windowsの電話受付（2026-12-02以降）
+    "tools/windows_phone/AppxManifest.xml", "tools/windows_phone/Assets/Logo150.png", "tools/windows_phone/Assets/Logo44.png",
+    "tools/windows_phone/Assets/StoreLogo.png", "tools/windows_phone/NormalRelay.cs", "tools/windows_phone/WorkerAlias.cs",
+    "tools/windows_phone/activation_pipe.hpp", "tools/windows_phone/build_package.ps1", "tools/windows_phone/call_input.hpp",
+    "tools/windows_phone/check.ps1", "tools/windows_phone/check_exchange.py", "tools/windows_phone/check_headset_switch.py",
+    "tools/windows_phone/check_peer.py", "tools/windows_phone/check_reception.py", "tools/windows_phone/closing.hpp",
+    "tools/windows_phone/headset_switch.ps1", "tools/windows_phone/headset_switch.py", "tools/windows_phone/install_headset_switch.ps1",
+    "tools/windows_phone/lifecycle_peer.cpp", "tools/windows_phone/media.hpp", "tools/windows_phone/media_selftest.cpp",
+    "tools/windows_phone/normal_parent.ps1", "tools/windows_phone/normal_policy.py", "tools/windows_phone/normal_release.py",
+    "tools/windows_phone/normal_standby.hpp", "tools/windows_phone/package_status.py", "tools/windows_phone/phone_call.hpp",
+    "tools/windows_phone/phone_peer.py", "tools/windows_phone/reception_frame.hpp", "tools/windows_phone/registration.hpp",
+    "tools/windows_phone/standby.py", "tools/windows_phone/supervisor.py", "tools/windows_phone/unanswered.hpp",
+    "tools/windows_phone/worker.cpp", "tools/windows_phone/worker_link.hpp", "tools/windows_phone/worker_link.py",
 }
 # Git管理領域は成果物ではない。.gitignoreはGit管理前の配布物にはない場合もある。
 actual = {str(path.relative_to(ROOT)) for path in ROOT.rglob("*")

@@ -3892,7 +3892,7 @@ if __name__ == "__main__":
                             capture('budget-plan-desktop.png', 'budget-plan-390.png')
                             driver.click('#api-start')
                             app.lab.wait_for(lambda: server.setup.phase == 'finished', 8, 'synthetic public runner did not finish')
-                            self.assertEqual(seen, [('gpt-live-1', 'harema', 'gpt-6-luna', 'synthetic-key\n')])
+                            self.assertEqual(seen, [('gpt-live-1.1', 'harema', 'gpt-6-luna', 'synthetic-key\n')])
                             self.assertFalse(ledger.snapshot()['allowed'])
                             self.assertNotIn('synthetic-key', driver.js('return document.body.innerText'))
                             self.assertTrue(driver.js("return document.querySelector('#api-start').disabled"))
@@ -3972,7 +3972,7 @@ if __name__ == "__main__":
                             'journey': driver.js("return document.querySelector('#journey-next').textContent"),
                             'api': driver.js("return document.querySelector('#api-start-reason').textContent"),
                             'actions': driver.js('return fixtureActions')})
-                        self.assertEqual(seen, [(False, 'gpt-live-1', 'harema', 'gpt-6-luna', True, 300.0, 420.0)])
+                        self.assertEqual(seen, [(False, 'gpt-live-1.1', 'harema', 'gpt-6-luna', True, 300.0, 420.0)])
                         self.assertEqual(driver.js('return fixtureMicRequests'), 0)
                         self.assertEqual(driver.js("return document.querySelector('#api-key').value"), '')
                         unavailable = driver.js("""
@@ -4290,6 +4290,7 @@ if __name__ == "__main__":
             class FakeMicrophone:
                 source = 'external-pcm'
                 MAX_AGE = 1
+                phone_closing_ack = False
                 def __init__(self):
                     self.stop = threading.Event()
                     self.external_ready = threading.Event()
@@ -4949,7 +4950,8 @@ if __name__ == "__main__":
             console._private_proxy_enabled = True
             console.reception_identity = 'fixture-call 1 fixture-segment'
             peer = SimpleNamespace(ai=SimpleNamespace(delegation_mode='responses', private_proxy_enabled=True,
-                                                       _private_response_create=lambda: None))
+                                                       _private_response_create=lambda: None,
+                                                       review_private_proposals=False, review_private_audio=False))
             call = {'bridge': SimpleNamespace(poll=lambda: None), 'control_port': 1}
             with patch('incoming_trial.lab.send_control', return_value='proxy:0:idle:1:0'):
                 projected = console.proxy_status(call, peer)
@@ -5013,7 +5015,8 @@ if __name__ == "__main__":
                         trial = api_setup.TrialSetup(self.mock_console(), key_store=self.store, budget_ledger=ledger)
                         adapter = SimpleNamespace(finalized=True, state='new', transport=SimpleNamespace(),
                                                   usage_seconds=0, backend_usage=[], delegation_mode='responses',
-                                                  private_reflection_connect=None)
+                                                  private_reflection_connect=None,
+                                                  configure_private_services=lambda *_args, **_kwargs: None)
                         connector = Mock(return_value=adapter)
                         def receive(_options, **hooks):
                             self.assertIs(hooks['private_proxy_admitted'], selected)

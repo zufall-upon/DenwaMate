@@ -34,6 +34,7 @@ def check_browser_caller(driver, server, console, port):
     """Real browser Worklet and public WS; synthetic source, not microphone permission."""
     class Caller:
         MAX_AGE = .5
+        phone_closing_ack = remote_ended = False
         def __init__(self):
             self.stop = threading.Event()
             self.external_lock = threading.RLock()
@@ -57,6 +58,7 @@ def check_browser_caller(driver, server, console, port):
             return True
 
         def mark_external_ready(self): self.external_ready.set()
+        def fixed_closing_message(self): return None
         def external_next_output(self):
             return time.monotonic(), struct.pack('<160h', *[round(9000 * math.sin(2 * math.pi * 440 * i / 8000)) for i in range(160)])
         def detach_external(self, error=None): self.external_attached = False
@@ -337,6 +339,18 @@ def main():
                         lab.wait_for(lambda: "接続済み" in driver.text("#connection"), 8, "UI control socket disconnected")
                         lab.check(driver.js("return !!window.AudioWorkletNode && window.isSecureContext"), "AudioWorklet/secure localhost unavailable")
                         driver.js("document.querySelector('#other-features').open=true;return true")
+                        # Development controls such as #synthetic are hidden from customers.
+                        from check_foolproof_ui import fixture_development_controls
+                        fixture_development_controls(driver)
+                        # Customers never see the precall audio box, the collapsed #start, the
+                        # non-emergency test stop or the legacy caller box; expose them here.
+                        driver.js("document.querySelector('#fixture-development-controls').textContent += "
+                                  "'body[data-view=reception] #human-audio,body[data-view=reception] #call-panel,"
+                                  "body[data-view=reception] #external-box:not([hidden]),"
+                                  "body[data-view=reception] .call-actions > div:has(#stop) {display:block!important}"
+                                  "body[data-view=reception] #stop {display:inline-block!important}';"
+                                  "document.querySelector('#human-audio').open=true;"
+                                  "document.querySelector('#technical-info').open=true;return true")
                         if args.caller_only:
                             check_browser_caller(driver, server, console, app_port)
                             print("PASS: browser external caller with synthetic PCM, stale binding, playback, role separation and track release")
@@ -373,7 +387,14 @@ def main():
                         for width in (390, 320):
                             driver.viewport(width)
                             lab.check(driver.js("return document.documentElement.scrollWidth <= innerWidth"), f"{width}px horizontal overflow")
-                            lab.check(driver.js("return ['start','handoff','hangup','stop'].every(id=>{const r=document.getElementById(id).getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.width>=30&&r.height>=30})"), f"{width}px main controls clipped")
+                            # #start is intentionally hidden while a call is active.
+                            lab.check(driver.js("return getComputedStyle(document.getElementById('start')).display === 'none'"),
+                                      f"{width}px start offered during a call")
+                            # Handoff (already done) and stop (emergency only) may be hidden by design;
+                            # every shown control must fit, and hang-up must be shown.
+                            lab.check(driver.js("const shown=['handoff','hangup','stop'].filter(id=>document.getElementById(id).offsetParent!==null);"
+                                                "return shown.includes('hangup')&&shown.every(id=>{const r=document.getElementById(id).getBoundingClientRect();return r.left>=0&&r.right<=innerWidth&&r.width>=30&&r.height>=30})"),
+                                      f"{width}px main controls clipped")
                         driver.viewport(1360, 1350)
                         old_packets = console.call["ai"].packets
                         driver.click("#audio-stop")

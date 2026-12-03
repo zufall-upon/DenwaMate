@@ -299,7 +299,8 @@ def check_actual_live_websocket_disconnect_and_start_failure():
         try:
             app.MockPeer(transport_mode="websocket")
         except RuntimeError as error:
-            lab.check("startup_rejected" in str(error), "startup failure misclassified")
+            # Server codes outside the known list are recorded only as "other".
+            lab.check("Live rejected command: other" in str(error), "startup failure misclassified")
         else:
             raise AssertionError("rejected startup was treated as active")
     finally:
@@ -789,7 +790,7 @@ def main():
                 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
                 try:
                     with urlopen(f"http://127.0.0.1:{port}/", timeout=2) as response:
-                        lab.check('模擬着信を開始' in response.read().decode(), "public UI missing")
+                        lab.check('非課金の模擬体験' in response.read().decode(), "public UI missing")
                     with connect(f"ws://127.0.0.1:{port}/control", proxy=None, close_timeout=1) as ws:
                         class RejectingLive(app.LoopbackLiveServer):
                             instances = []
