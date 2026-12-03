@@ -8,6 +8,8 @@ import base64
 from collections import deque
 import hashlib
 import json
+import os
+from pathlib import Path
 import struct
 import threading
 import time
@@ -16,11 +18,15 @@ import time
 FRAME_MS = 20
 BYTES_PER_MS = 48  # mono PCM16LE, 24 kHz
 FRAME_BYTES = FRAME_MS * BYTES_PER_MS
+PCMU_BYTES_PER_MS = 8  # the Live session's own audio/pcmu 8 kHz format
 MAX_VOICE_MS = 5000
 END_SILENCE_FRAMES = 10
 TRANSCRIPT_WAIT_SECONDS = 0.5
 MAX_TRANSCRIPTS = 256
 MAX_AUDIO_EVENT_BYTES = 240000
+# Opt-in by creating this 0700 directory. Records event kinds, sizes, timing
+# and control replies only; never text or audio.
+DIAGNOSTIC_DIRECTORY = Path(os.environ.get('DENWAMATE_PRIVATE', '/home/user/_temp/DenwaMate')) / 'proxy-diag'
 
 
 def pcm24_to_pcm8(pcm):
@@ -110,7 +116,13 @@ class ReflectedCandidates:
             pcm = base64.b64decode(encoded, validate=True)
         except (ValueError, TypeError):
             raise ValueError('invalid reflected PCM') from None
-        if not pcm or len(pcm) > MAX_AUDIO_EVENT_BYTES or len(pcm) != (end - start) * BYTES_PER_MS:
+        if pcm and len(pcm) <= MAX_AUDIO_EVENT_BYTES and len(pcm) == (end - start) * PCMU_BYTES_PER_MS:
+            # The sideband reflects the session format (PCMU 8 kHz), not 24 kHz
+            # PCM16. Widen each sample threefold; pcm24_to_pcm8 restores it exactly.
+            from voice_ai import decode_ulaw
+            samples = decode_ulaw(pcm)
+            pcm = b''.join(samples[i:i + 2] * 3 for i in range(0, len(samples), 2))
+        elif not pcm or len(pcm) > MAX_AUDIO_EVENT_BYTES or len(pcm) != (end - start) * BYTES_PER_MS:
             raise ValueError('invalid reflected PCM range')
         digest = hashlib.sha256(pcm).digest()
         previous = next((item for item in self.audio_ranges if item[:2] == (start, end)), None)
@@ -228,6 +240,8 @@ class ReflectedRelay:
         self.dispatch_revision = None
         self.dispatch_audio_baseline = 0
         self.stopped = threading.Event()
+        self.diagnostic = deque(maxlen=2000)
+        self.diagnostic_started = time.monotonic()
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
@@ -264,9 +278,31 @@ class ReflectedRelay:
             self.recovery = None
             self.collector.reset_pending()
 
+    def _note(self, *item):
+        # Unit fixtures may build a relay without __init__; never fail on that.
+        diagnostic = getattr(self, 'diagnostic', None)
+        if diagnostic is not None:
+            diagnostic.append((round(time.monotonic() - self.diagnostic_started, 3),) + item)
+
+    def _write_diagnostic(self):
+        if getattr(self, 'diagnostic_written', False):
+            return
+        self.diagnostic_written = True
+        try:
+            info = os.stat(DIAGNOSTIC_DIRECTORY)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return
+            name = DIAGNOSTIC_DIRECTORY / f"relay-{time.strftime('%Y%m%d-%H%M%S')}-{id(self):x}.json"
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                json.dump(list(self.diagnostic), out)
+        except Exception:
+            pass
+
     def close(self):
         self.stopped.set()
         self.cancel()
+        self._write_diagnostic()
         try:
             self.connection.close()
         except Exception:
@@ -276,7 +312,9 @@ class ReflectedRelay:
 
     def _command(self, state, verb, candidate, version, payload=''):
         suffix = f"{state['revision']} {candidate['id']} {version}"
-        return state['control'](f"{verb} {suffix}" + (f" {payload}" if payload else ''))
+        reply = state['control'](f"{verb} {suffix}" + (f" {payload}" if payload else ''))
+        self._note('control', verb, candidate['id'], reply)
+        return reply
 
     def _invalidate(self, state, candidate, version):
         try:
@@ -301,8 +339,10 @@ class ReflectedRelay:
         try:
             action = state['review'](state['revision'], slot['candidate']['id'], snapshot['version'],
                                      state['intent'], snapshot['text'], state['context'])
-        except Exception:
+        except Exception as error:
+            self._note('review-error', type(error).__name__)
             action = 'discard'
+        self._note('review', slot['candidate']['id'], action)
         with self.lock:
             if self.recovery is not state or state['slot'] is not slot or slot.get('version') != snapshot['version']:
                 return
@@ -351,6 +391,7 @@ class ReflectedRelay:
         if state is None or not state['enabled']:
             return
         if now >= state['deadline']:
+            self._note('recovery-timeout', state['revision'])
             try:
                 state['control'](f"RPROXYTIMEOUT {state['revision']}")
             finally:
@@ -375,6 +416,7 @@ class ReflectedRelay:
             candidate = self.collector.next_candidate(now)
             if candidate is None:
                 return
+            self._note('candidate', candidate.get('id'), candidate.get('start_ms'), candidate.get('end_ms'))
             slot = {'candidate': candidate, 'expires': now + self.CANDIDATE_SECONDS}
             state['slot'] = slot
         if slot.get('version') and not slot.get('queued') and now >= slot['expires']:
@@ -418,6 +460,10 @@ class ReflectedRelay:
                     now = time.monotonic()
                     if event is not None:
                         kind = event.get('type')
+                        delta = event.get('delta')
+                        start, end = event.get('start_ms'), event.get('end_ms')
+                        self._note('event', kind, start, end, len(delta) if isinstance(delta, str) else None,
+                                   'event_id' in event, self.recovery is not None)
                         if kind in ('session.output_audio.delta', 'session.output_transcript.delta'):
                             try:
                                 if kind == 'session.output_audio.delta':
@@ -430,7 +476,8 @@ class ReflectedRelay:
                                     self.collector.transcript(event)
                                     if self.recovery is not None:
                                         self._text_changed(self.recovery)
-                            except (ValueError, UnicodeError):
+                            except (ValueError, UnicodeError) as error:
+                                self._note('rejected', kind, str(error)[:80])
                                 # Reject this candidate rather than inventing
                                 # missing samples or treating malformed text as
                                 # proof. Later independent segments can recover.
@@ -454,6 +501,9 @@ class ReflectedRelay:
                     # lock: dispatch takes them in the opposite order.
                     record, text, start, end = written
                     record(text, start, end)
-        except Exception:
+        except Exception as error:
+            self._note('relay-fault', type(error).__name__, str(error)[:80])
             if not self.stopped.is_set():
                 self.fault()
+        finally:
+            self._write_diagnostic()

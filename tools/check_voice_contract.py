@@ -345,6 +345,24 @@ class LiveContractTests(unittest.TestCase):
             self.assertEqual(connect.call_count, 1)
             self.assertEqual(connect.call_args.args[0], 'wss://api.openai.com/v1/live/sessions/live_123/attach')
 
+    def test_reflected_pcmu_session_audio_forms_a_candidate(self):
+        from private_audio import ReflectedCandidates
+        from voice_ai import decode_ulaw, encode_ulaw
+        capture = ReflectedCandidates()
+        voice, quiet = struct.pack('<h', 9000) * 160, bytes(320)
+        forwarded = b''
+        for index in range(13):
+            pcm = voice if index < 3 else quiet
+            forwarded += capture.audio({'start_ms': index * 20, 'end_ms': index * 20 + 20,
+                                        'delta': base64.b64encode(encode_ulaw(pcm)).decode()}, 1.0)
+        self.assertEqual(len(forwarded), 13 * 320)
+        self.assertEqual(forwarded[:320], decode_ulaw(encode_ulaw(voice)))
+        capture.transcript({'start_ms': 0, 'end_ms': 60, 'delta': '明日返事します', 'event_id': 'pcmu'})
+        candidate = capture.next_candidate(2.0)
+        self.assertIsNotNone(candidate)
+        self.assertEqual(candidate['voiced'], ((0, 20), (20, 40), (40, 60)))
+        self.assertEqual(capture.snapshot(candidate)['text'], '明日返事します')
+
     def test_reflected_candidate_timestamps_coverage_replay_gap_and_text_version(self):
         from private_audio import ReflectedCandidates, FRAME_BYTES
         capture = ReflectedCandidates()
