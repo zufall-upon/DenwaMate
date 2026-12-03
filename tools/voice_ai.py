@@ -28,6 +28,9 @@ from websockets.exceptions import ConnectionClosed, InvalidStatus
 from api_budget import OUTPUT_TOKENS, PRIVATE_RESPONSE_INPUT_BYTES
 import media_diagnostics as md
 
+CALLER_MESSAGE = ("発信者の『伝えてください』は取次の依頼ではなく、伝言を預かる依頼として受ける。"
+    "内容が明確なら用件として記録し、聞き取れないときは『伝言を承ります』と応じ、不明な部分だけを尋ねる。"
+    "本人への伝達・通知・折り返しは保証しないが、それを理由に伝言を断らない。")
 RECEPTION_INSTRUCTIONS = ("固定挨拶はアプリが再生するため繰り返さない。まず氏名と用件を優先し、まだ話されていないことだけ短く尋ねる。"
     "質問・言い換え・復唱・確認は必要最小限にし、既知のことや辞退済みを再質問しない。同じ質問の反復は避ける。"
     "折り返しが必要なら氏名と用件の後で番号を一度だけ簡潔に尋ね、未取得や辞退でも繰り返さない。"
@@ -40,7 +43,7 @@ RECEPTION_INSTRUCTIONS = ("固定挨拶はアプリが再生するため繰り�
     "受付更新と保存を待つ間は『少々お待ちください』などを繰り返さない。reception_completeがtrueになったらアプリが締めを依頼するので、先に締めを重ねない。"
     "更新が拒否された場合は内部状態を確認し、相手の説明不足と決めつけて同じ質問を繰り返さない。"
     "実際の発信番号が渡されていない場合は『この番号』を利用可能な折り返し先とみなさない。"
-    "予約・契約・取次・通知・発信・外部操作を行えると約束しない。")
+    "予約・契約・取次・通知・発信・外部操作を行えると約束しない。" + CALLER_MESSAGE)
 LIVE_RECEPTION_INSTRUCTIONS = RECEPTION_INSTRUCTIONS.split("。", 1)[1]
 PC_RECEPTION_INSTRUCTIONS = (
     "固定挨拶はアプリが再生するため繰り返さない。発信者本人の氏名と用件を優先し、"
@@ -58,7 +61,7 @@ PC_RECEPTION_INSTRUCTIONS = (
     "候補を確認済みと誤認しない。reviewは受付情報の整理であり、会話終了の判断ではない。"
     "相手の依頼に応じ、会話の流れから締めに進めると判断したときだけfinishを委譲する。"
     "reception_completeは締めの準備ができた意味で、保存や音声再生の完了を示さない。"
-    "締めはアプリの固定音声で行う。予約・契約・取次・通知・発信・外部操作を約束しない。")
+    "締めはアプリの固定音声で行う。予約・契約・取次・通知・発信・外部操作を約束しない。" + CALLER_MESSAGE)
 LIVE_GREETING = ("今すぐ日本語で電話の挨拶をし、架空の試験用AI受付であると名乗って、"
                  "お名前を短く尋ねてから相手の話を聞いてください。実在の会社名は作らないでください。")
 # Real PC tests: replies were often a bare "はい。" followed by silence.

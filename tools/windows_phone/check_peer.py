@@ -3,7 +3,7 @@ import os
 import struct
 import time
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from phone_peer import Clock, PhonePeer
 from standby import Standby
@@ -126,6 +126,93 @@ class PhonePeerTest(unittest.TestCase):
                     if child_write is not None:
                         os.close(child_write)
                     os.close(child_read)
+
+    def test_full_audio_pipe_keeps_receiving_until_native_end(self):
+        rd, native_out = os.pipe()
+        native_in, wr = os.pipe()
+        peer = Mock(stopped=False)
+        end_frame = struct.pack("<BBBBIIIII", 3, 3, 0, 0, 0, 0, 0, 0, 0) + bytes(84)
+        peer.finish_packet.return_value = b""
+        def receive(clock, enqueue, closing, timeout):
+            if peer.remote_ended.called:
+                self.assertTrue(enqueue(clock.native + .2, bytes(320)))  # not written after O
+                peer.stopped = True
+                return
+            self.assertEqual(os.read(native_in, 2), b"PG")
+            size = 0
+            for chunk in (bytes(4096), b"x"):
+                while True:
+                    try: size += os.write(wr, chunk)
+                    except BlockingIOError: break
+            self.assertTrue(enqueue(clock.native + .2, bytes(320)))  # EAGAIN; cannot block O
+            os.read(native_in, size)
+            self.assertTrue(enqueue(clock.native + .2, bytes([17])*320))
+            self.assertEqual(os.read(native_in, 329)[9:], bytes([17])*320)
+            os.write(native_out, b"O" + end_frame)
+        peer.receive.side_effect = receive
+        try:
+            os.write(native_out, b"HT" + struct.pack("<d", time.monotonic()) + b"IR")
+            with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+                self.assertEqual(exchange(peer, reader, writer, time.monotonic()+2), "stopped")
+            self.assertEqual(os.read(native_in, 512), b"S")
+            peer.remote_ended.assert_called_once_with()
+        finally:
+            os.close(native_out)
+            os.close(native_in)
+
+    def test_control_backpressure_retries_without_duplicating_commands(self):
+        rd, native_out = os.pipe()
+        native_in, wr = os.pipe()
+        peer = Mock(stopped=False)
+        token = "a"*32
+        peer.finish_packet.return_value = b"E" + token.encode()
+        def receive(clock, enqueue, closing, timeout):
+            closing("fixed-closing", token)
+            closing("fixed-closing-cancel", token)
+            peer.stopped = True
+        peer.receive.side_effect = receive
+        write = os.write
+        blocked = set()
+        def once(fd, packet):
+            if fd == wr and packet not in blocked:
+                blocked.add(packet)
+                raise BlockingIOError()
+            return write(fd, packet)
+        try:
+            write(native_out, b"HT" + struct.pack("<d", time.monotonic()) + b"IR")
+            with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer, patch("worker_link.os.write", once):
+                self.assertEqual(exchange(peer, reader, writer, time.monotonic()+2), "stopped")
+            t = token.encode()
+            self.assertEqual(os.read(native_in, 512), b"PGF"+t+b"C"+t+b"SE"+t)
+        finally:
+            os.close(native_out)
+            os.close(native_in)
+
+    def test_sustained_audio_backpressure_is_not_success(self):
+        rd, native_out = os.pipe()
+        native_in, wr = os.pipe()
+        peer = Mock(stopped=False)
+        tick = [10.]
+        def receive(clock, enqueue, closing, timeout):
+            enqueue(clock.native + .2, bytes(320))
+            tick[0] += 4
+        peer.receive.side_effect = receive
+        write = os.write
+        def full(fd, packet):
+            if fd == wr and packet.startswith(b"A"):
+                raise BlockingIOError()
+            return write(fd, packet)
+        try:
+            write(native_out, b"HT" + struct.pack("<d", tick[0]) + b"IR")
+            with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer, patch("worker_link.os.write", full):
+                with self.assertRaisesRegex(TimeoutError, "audio pipe remained full"):
+                    exchange(peer, reader, writer, 40, now=lambda: tick[0])
+            self.assertEqual(os.read(native_in, 512), b"PGS")
+            peer.remote_ended.assert_not_called()
+            peer.finish_packet.assert_not_called()
+        finally:
+            os.close(native_out)
+            os.close(native_in)
 
     def test_permission_spans_only_confirmed_calls(self):
         arm=Standby()

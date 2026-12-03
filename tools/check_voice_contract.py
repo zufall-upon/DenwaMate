@@ -779,6 +779,9 @@ class LiveContractTests(unittest.TestCase):
         pc.start(model="gpt-live-1", voice="harema", backend_model="gpt-6-luna", live_greeting=True)
         self.assertEqual([event["type"] for event in pc.transport.sent], ["session.start"])
         normal = pc.transport.sent[0]["session"]
+        for session in (paid, normal):
+            for text in ("伝言を預かる依頼として受ける", "不明な部分だけを尋ねる", "伝達・通知・折り返しは保証しない"):
+                self.assertIn(text, session["instructions"])
         self.assertEqual((normal["model"], normal["audio"]["output"]["voice"],
                           normal["delegation"]["responses"]["model"]), ("gpt-live-1", "harema", "gpt-6-luna"))
         for text in ("Backchannel policy:", "自然な短い間や相手の発話中", "短い重なりは許す",

@@ -110,11 +110,25 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
         if now() >= deadline:
             raise TimeoutError("owned worker deadline exceeded")
 
-    def send(packet):
-        check()
+    def write_once(packet):
         # Largest message < POSIX PIPE_BUF: all-or-nothing on a nonblocking pipe.
         if os.write(wr, packet) != len(packet):
             raise OSError("short worker pipe write")
+
+    def send(packet, *, cleanup=False):
+        # Control is never dropped. S/E must still be deliverable after stop.
+        until = now() + .5
+        while True:
+            if not cleanup:
+                check()
+            try:
+                write_once(packet)
+                return
+            except BlockingIOError:
+                remaining = until - now()
+                if remaining <= 0:
+                    raise TimeoutError("worker control pipe remained full") from None
+                select.select([], [wr], [], min(.02, remaining))
 
     def read(n, until):
         while len(pending) < n:
@@ -131,8 +145,24 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
         del pending[:n]
         return packet
 
+    remote_end_at = blocked_since = None
+
     def enqueue(expiry, pcm):
-        send(b"A" + struct.pack("<d", expiry) + pcm)
+        nonlocal blocked_since
+        check()
+        if remote_end_at is not None:
+            return True  # Consume trailing PCM; the ended call cannot play it.
+        try:
+            write_once(b"A" + struct.pack("<d", expiry) + pcm)
+            blocked_since = None
+        except BlockingIOError:
+            # Drop only this 20 ms frame, never queue stale speech. Return to the
+            # duplex loop so capture and O (native end) are still serviced.
+            tick = now()
+            if blocked_since is None:
+                blocked_since = tick
+            elif tick - blocked_since >= 8:
+                raise TimeoutError("worker audio pipe remained full") from None
         return True
 
     def closing(kind, token):
@@ -226,7 +256,6 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
         if ready != b"R":
             raise ValueError("worker output unavailable")
         peer.output_opened()
-        remote_end_at = None
         while not peer.stopped:
             check()
             if remote_end_at is not None and now() - remote_end_at > 20:
@@ -260,13 +289,12 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
     finally:
         try:
             # Sending S releases this worker only; never a phone hang-up.
-            if os.write(wr, b"S") != 1:
-                raise OSError("worker stop not delivered")
+            send(b"S", cleanup=True)
             decide=getattr(peer,"finish_packet",None)
             if stopped_by_peer and callable(decide):
                 packet=decide()
-                if packet and os.write(wr,packet)!=len(packet):
-                    raise OSError("worker finish not delivered")
+                if packet:
+                    send(packet, cleanup=True)
         finally:
             peer.close()
 
