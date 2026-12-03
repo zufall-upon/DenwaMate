@@ -422,6 +422,7 @@ function send(action, extra = {}) {
   // overtake a start request that the server hasn't received yet.
   observePendingAction(++actionSerial);
 }
+let proxyBusyRetry = null;
 const HIDDEN_PROXY_TEXT = "［代弁開始後のAI生成文字は非表示］";
 function renderConversation(s) {
   const view = s.transcript, binding = s.binding;
@@ -2516,8 +2517,20 @@ control.onmessage = ({data}) => {
   if (event.type === "result") {
     pending = false;
     if (beginnerCancelRequested) { beginnerCancelRequested = false; if (!event.ok) beginnerError = "終話を確認できませんでした。試験状態を確認してください。"; }
-    if (!event.ok) error(event.error);
+    if (!event.ok && event.retry === "backend-busy" && pendingAction?.action === "proxy-send") {
+      // The reception backend is still working; resend the same text shortly.
+      const retry = proxyBusyRetry?.text === pendingAction.text ? proxyBusyRetry :
+        {text: pendingAction.text, deadline: Date.now() + 30000};
+      proxyBusyRetry = Date.now() < retry.deadline ? retry : null;
+      if (proxyBusyRetry) {
+        message("AIが受付内容を整理中です。終わりしだい、入力した指示を自動で送ります。");
+        setTimeout(() => {
+          if (proxyBusyRetry === retry && $("private-proxy-input").value === retry.text) $("private-proxy-send").onclick();
+        }, 1000);
+      } else error("AIの受付処理が続いているため送れませんでした。入力は残っています。もう一度送ってください。");
+    } else if (!event.ok) { proxyBusyRetry = null; error(event.error); }
     else {
+      proxyBusyRetry = null;
       const binding = lastStatus?.binding, actionBinding = pendingAction?.binding;
       if (pendingAction?.action === "proxy-stage" && actionBinding &&
           binding?.call_record_id === actionBinding.call_record_id &&

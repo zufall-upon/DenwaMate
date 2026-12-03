@@ -1963,7 +1963,11 @@ def _serve_console(console, port, setup=None, history_store=None):
                     ws.send(json.dumps({"type": "result", "ok": True}))
                 except (ValueError, OSError, AssertionError, RuntimeError, ConnectionClosed, KeyError, TypeError) as error:
                     detail = "操作を拒否しました。通話の状態と接続を確認してください。" if getattr(console, "live_mode", False) else str(error)
-                    ws.send(json.dumps({"type": "result", "ok": False, "error": detail}, ensure_ascii=False))
+                    reply = {"type": "result", "ok": False, "error": detail}
+                    if str(error) == "backend busy; private instruction not sent":
+                        # Transient: the reception backend is still working. Safe to say so.
+                        reply["retry"] = "backend-busy"
+                    ws.send(json.dumps(reply, ensure_ascii=False))
         elif path == "/audio":
             if setup and setup.synthetic_authorization is not None:
                 raise ValueError("synthetic trial does not permit other media")
