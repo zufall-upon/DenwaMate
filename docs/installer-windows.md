@@ -13,16 +13,18 @@ Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物
 | `manifest.json` | 配布物すべてのSHA256と元のGitコミット |
 | `payload/app.tar` | 受付アプリ一式（`git archive`） |
 | `payload/windows-phone/` | 通話worker。`tools/windows_phone/normal_release.py` の固定ハッシュと全ファイル一致したものだけを同梱 |
-| `payload/linux/debs/` | `tools/setup_poc.sh` が使う固定版のAsterisk 22.5.2・Rust 1.93.1・liburiparser1 |
+| `payload/linux/debs/` | `tools/setup_poc.sh` が使う固定版のAsterisk 22.5.2・Rust 1.93.1・liburiparser1・libxslt1.1 |
+| `payload/linux/bridge` | 同じコミットの `src/main.rs` を固定版rustcでビルドしたブリッジと、そのソースのハッシュ |
 | `payload/python/` | websockets 15.0.1（固定ハッシュの純Python wheel） |
 | `payload/wsl/` | WSL側の導入・停止・削除スクリプト |
 
-WSLの受付アプリは起動のたびに `src/main.rs`（ブリッジ）を同梱のrustcでビルドし、通話にはAsteriskを使います。そのため、ブリッジは「ソース＋固定版rustc」として同梱し、導入時に一度ビルドできることを確かめます。
+WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）をrustcでビルドし、通話にはAsteriskを使います。まっさらなUbuntuにはビルドに必要なCコンパイラが無いため、配布物には**同じソースからビルド済みのブリッジ**を同梱し、起動入口が `DENWAMATE_BRIDGE` でそれを渡します。受付アプリは、ソースのハッシュが一致するときだけこれを使い、一致しなければ従来どおりその場でビルドします。
 
 ## 前提
 
 - Windows 10/11、WSL2、**Ubuntu 26.04 (amd64) のWSLディストリビューション**（例: `wsl --install -d Ubuntu-26.04`）
-- そのディストリビューションに `python3`（3.12以上）と Cコンパイラ（`gcc`）。Asteriskが使う共有ライブラリが足りない場合は、導入時に不足名を表示して止まります。
+- そのディストリビューションに `python3`（3.12以上、標準で入っています）。Cコンパイラや追加パッケージ、ネットワーク接続は不要です（まっさらなUbuntu 26.04で確認、下記）。Asteriskが使う共有ライブラリが足りない場合は、導入時に不足名を表示して止まります。
+- `Install.cmd` はWindows PowerShell 5.1を、それ自身のモジュール設定で起動します（PowerShell 7の端末から実行しても動きます）。
 - 管理者権限は不要です（通話workerの登録には開発者モードが必要）。
 
 ## 導入
@@ -79,15 +81,43 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 隔離環境 `M:\_work\__DenwaMate\_testenv` と、WSL内の別ディレクトリ `/home/user/_temp/DenwaMate-installer-wintest`、ポート8791、APIキーなし、ヘッドセット切替無効、通話worker未登録で、次を実物で通しました（`_testenv\run-windows-installer-e2e.ps1`）。
 
 1. コミットからの配布物作成（通話workerの固定ハッシュ一致、zip作成）
-2. zipを展開し、Windows PowerShell 5.1で導入（ショートカット3つ、WSL側のアプリ・Python・ランタイム、ブリッジの試しビルド）
+2. zipを展開し、Windows PowerShell 5.1で導入（ショートカット3つ、WSL側のアプリ・Python・ランタイム・ビルド済みブリッジ）
 3. 起動入口から起動し、`http://127.0.0.1:8791/` がHTTP 200で画面を返す
 4. 停止入口で停止し、ポートが閉じて処理が残らない
 5. 削除（既定）でプログラム・ショートカット・Python・ランタイムが消え、履歴置き場だけ残る
 6. 前後で現用の8765の待受状態と登録済み通話パッケージが変わらない
 
+## まっさらなWSLでの確認（2026-12-03）
+
+既存の受付用ディストリビューションとは別に、テスト専用のディストリビューション `DenwaMate-InstallTest`（保存先 `M:\_work\__DenwaMate\_testenv\fresh-wsl\distro`）を `wsl --install Ubuntu-26.04 --name ... --location ... --no-launch` で新しく作り、一般ユーザー（sudo権限なし）を既定にして確認しました（`_testenv\run-windows-installer-fresh-wsl.ps1`）。
+
+- 新しいUbuntu 26.04.1 には **Cコンパイラ（gcc/cc）と ensurepip が無い**ことを確認。
+- 最初の試行で見つかった不具合と修正:
+  1. PowerShell 7の端末から `Install.cmd` を実行すると、Windows PowerShell 5.1 が `Get-FileHash` を読み込めず、配布物の確認で止まった → ハッシュ計算を.NETの直接呼び出しに変え、`Install.cmd`/`Uninstall.cmd` でモジュールパスを初期化。
+  2. Asteriskが `libxslt.so.1` 不足で起動できなかった → 固定版 `libxslt1.1` を同梱。
+  3. 受付アプリが起動時にブリッジをビルドできない（Cコンパイラ無し） → ビルド済みブリッジを同梱。
+- 修正後、空白と日本語を含むフォルダへ展開し、ダウンロード扱いの印（Zone.Identifier）を付けた状態で、`Install.cmd`（既定のWSL側パス）→ 起動入口で `http://127.0.0.1:8792/` がHTTP 200 → 停止 → `Uninstall.cmd -RemoveUserData`（テスト専用データ）まで通り、WSL側の作成物は残りませんでした。確認後、テスト用ディストリビューションだけを登録解除しました。現用の8765の待受と登録済み通話パッケージは前後で変わっていません。
+- 同梱物だけで導入でき、既存ランタイムの再利用やネットワーク接続には頼っていません。
+
+## 別のPCへの導入について
+
+別のWindows PCは用意できていません。上の「まっさらなWSL」で次の点は代えて確認しました。
+
+- WSL側が初期状態（ツール・ライブラリ・ランタイム無し、一般ユーザー）
+- ダウンロードしたzipを、空白や日本語を含む場所へ展開した状態
+- PowerShell 7の端末からの起動
+
+次の差分は代えられず、**未確認**です。
+
+- Windows側が別のPC・別のユーザー（ユーザー名に空白や日本語、OneDrive配下のフォルダ、組織のポリシー）
+- WSL自体が未導入、または仮想化が無効なPC（`wsl --install` からの導入）
+- 実際にブラウザでダウンロードしたzipの扱い（SmartScreen、エクスプローラーでの展開）
+- Windowsのバージョン・言語の違い、Edge以外の既定ブラウザ
+- Bluetooth・Phone Link・ヘッドセットなど、PCごとに異なる機器（通話workerの登録をしないため、そもそも今回の範囲外）
+
 ## 未確認・未対応
 
-- **まっさらなUbuntu 26.04 WSLへの導入は未確認**です（確認は既存の受付用ディストリビューション内の別ディレクトリで行いました）。gcc やAsteriskの共有ライブラリが無い環境では、導入時に不足を表示して止まる作りですが、その表示も実環境では未確認です。
+- 別のWindows PCでの導入（上記の差分）。
 - `-RegisterPhoneWorker`（通話workerの登録）と、その登録解除は実行していません。実機の電話登録にあたるため、この準備段階では試していません。
 - 実際の着信・通話・有料API接続は試していません。
 - 既定のスタートメニュー・既定の導入先（`%LOCALAPPDATA%`）への導入は試していません（試験では別フォルダを指定）。
