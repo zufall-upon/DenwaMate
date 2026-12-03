@@ -227,9 +227,11 @@ function renderReceptionHistory(records, browserUnavailable = false) {
             turn = {speaker: part.speaker, segment: part.ai_segment_id, late: part.received_after_gate,
               start: part.start_ms, end: part.end_ms, text: ""}; turns.push(turn);
           }
-          turn.text += part.text; turn.end = Math.max(turn.end, part.end_ms);
+          // Hidden proxy-period deltas share one marker per turn.
+          if (!(part.text === HIDDEN_PROXY_TEXT && turn.text.endsWith(HIDDEN_PROXY_TEXT))) turn.text += part.text;
+          turn.end = Math.max(turn.end, part.end_ms);
         }
-        if (data.fragments.some(part => part.text === "［代弁開始後のAI生成文字は非表示］")) {
+        if (data.fragments.some(part => part.text === HIDDEN_PROXY_TEXT)) {
           note.textContent += " 代弁の文字は、審査した発言案と一致し、対応する音声区間をこの端末から送出できた分だけ表示します。";
         }
         const clock = ms => Number.isFinite(ms) ? `${Math.floor(ms / 60000)}:${(ms % 60000 / 1000).toFixed(1).padStart(4, "0")}` : "時刻未取得";
@@ -420,6 +422,7 @@ function send(action, extra = {}) {
   // overtake a start request that the server hasn't received yet.
   observePendingAction(++actionSerial);
 }
+const HIDDEN_PROXY_TEXT = "［代弁開始後のAI生成文字は非表示］";
 function renderConversation(s) {
   const view = s.transcript, binding = s.binding;
   $("conversation").hidden = !view || !binding;
@@ -444,7 +447,9 @@ function renderConversation(s) {
     li.dataset.groupStart = first.arrival_sequence; li.dataset.segment = group.segment;
     label.className = "conversation-label"; label.textContent = `${group.speaker === "caller" ? "相手" : "AI"} / ${ms}`;
     bubble.className = "conversation-bubble";
-    for (const part of group.parts) {
+    for (const [position, part] of group.parts.entries()) {
+      // Every hidden delta arrives as the same marker; show it once per run.
+      if (part.text === HIDDEN_PROXY_TEXT && group.parts[position - 1]?.text === HIDDEN_PROXY_TEXT) continue;
       const fragment = document.createElement("span"); fragment.dataset.sequence = part.arrival_sequence;
       fragment.dataset.fragmentId = `${group.segment}/${part.arrival_sequence}`;
       if (part.start_ms != null) fragment.dataset.startMs = part.start_ms;
