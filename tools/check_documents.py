@@ -221,7 +221,7 @@ allowed = EXPECTED | {
     "tools/make_windows_bundle.py", "tools/start_wsl_poc.sh", "tools/budget_transfer.py", "tools/plan_browser_trial.py", "tools/private_browser_short_trial.py",
     "web/index.html", "web/app.js", "web/audio-worklet.js", "web/style.css",
     "docs/images/poc-desktop.png", "docs/images/poc-narrow.png",
-    "docs/images/denwamate-banner.svg", "docs/images/denwamate-stack.svg", "docs/images/denwamate-hero.jpg", "docs/images/denwamate-history.png", "docs/images/denwamate-meeting.svg", "docs/images/denwamate-message.svg",
+    "docs/images/denwamate-banner.svg", "docs/images/denwamate-stack.svg", "docs/images/denwamate-hero.jpg", "docs/images/denwamate-history.png", "docs/images/denwamate-meeting.svg", "docs/images/denwamate-message.svg", "docs/images/denwamate-proxy-screen.jpg",
     "docs/images/poc-320.png", "docs/images/poc-speech-ended.png", "docs/images/poc-incoming.png",
     "docs/images/poc-incoming-live-local.png",
     "tools/make_speech_fixtures.py", "tools/speech_media.py", "tools/check_speech_scenario.py",
@@ -248,6 +248,13 @@ allowed = EXPECTED | {
     "tools/windows_phone/phone_peer.py", "tools/windows_phone/reception_frame.hpp", "tools/windows_phone/registration.hpp",
     "tools/windows_phone/standby.py", "tools/windows_phone/supervisor.py", "tools/windows_phone/unanswered.hpp",
     "tools/windows_phone/worker.cpp", "tools/windows_phone/worker_link.hpp", "tools/windows_phone/worker_link.py",
+    # インストーラー（Windows版・Ubuntu版）
+    "docs/installer-ubuntu.md", "docs/installer-windows.md",
+    "installer/ubuntu/denwamate-start", "installer/ubuntu/denwamate-stop",
+    "installer/ubuntu/install.sh", "installer/ubuntu/uninstall.sh",
+    "installer/windows/Build-WindowsInstaller.ps1", "installer/windows/Install.cmd", "installer/windows/Install.ps1",
+    "installer/windows/Uninstall.cmd", "installer/windows/Uninstall.ps1", "installer/windows/build-bridge.sh",
+    "installer/windows/wsl-setup.sh", "installer/windows/wsl-stop.sh", "installer/windows/wsl-uninstall.sh",
 }
 # Git管理領域は成果物ではない。.gitignoreはGit管理前の配布物にはない場合もある。
 actual = {str(path.relative_to(ROOT)) for path in ROOT.rglob("*")

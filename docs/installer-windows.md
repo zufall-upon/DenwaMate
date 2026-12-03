@@ -1,8 +1,8 @@
-# Windows版インストーラー（準備版）
+# Windows版インストーラー
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-**状態: 準備版（未公開・未署名）。** 下の「確認済み」以外は未確認です。GitHub Releaseやpublic配布はしていません。`distribution/windows-ubuntu` の旧資産とは別物で、旧資産は完成インストーラーとして扱いません。
+配布zip `DenwaMate-v0.2.0-windows.zip` は [GitHub Releases（v0.2.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.0) から入手します。
 
 ## 配布物の中身
 
@@ -29,7 +29,11 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-配布zipを展開し、`Install.cmd` を実行します。既定値:
+[GitHub Releases（v0.2.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.0) から `DenwaMate-v0.2.0-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+
+配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
+
+既定値:
 
 | 項目 | 既定 | 変更するオプション |
 | --- | --- | --- |
@@ -76,51 +80,27 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 - `-PhonePackage` を省くと `build_package.ps1` でビルドします（MSVCが必要）。どちらの場合も固定ハッシュと一致しなければ止まります。
 - 固定版debはビルド用WSL（`-BuildDistro`、既定 `DenwaMate-Ubuntu-26.04`）で `tools/setup_poc.sh --download-only` により取得します。インストール・登録・起動・署名・公開は一切しません。
 
-## 確認済み（2026-12-03、隔離環境）
+## 確認済みの範囲（2026-12-03）
 
-隔離環境 `M:\_work\__DenwaMate\_testenv` と、WSL内の別ディレクトリ `/home/user/_temp/DenwaMate-installer-wintest`、ポート8791、APIキーなし、ヘッドセット切替無効、通話worker未登録で、次を実物で通しました（`_testenv\run-windows-installer-e2e.ps1`）。
+既存の受付用WSLディストリビューションの別ディレクトリと、新しく作ったUbuntu 26.04.1のディストリビューション（一般ユーザー、sudo権限なし、Cコンパイラと ensurepip なし）で、いずれも別の導入先・別ポート、APIキーなし、ヘッドセット切替無効、通話worker未登録の条件で確認しました。
 
-1. コミットからの配布物作成（通話workerの固定ハッシュ一致、zip作成）
-2. zipを展開し、Windows PowerShell 5.1で導入（ショートカット3つ、WSL側のアプリ・Python・ランタイム・ビルド済みブリッジ）
-3. 起動入口から起動し、`http://127.0.0.1:8791/` がHTTP 200で画面を返す
-4. 停止入口で停止し、ポートが閉じて処理が残らない
-5. 削除（既定）でプログラム・ショートカット・Python・ランタイムが消え、履歴置き場だけ残る
-6. 前後で現用の8765の待受状態と登録済み通話パッケージが変わらない
+- 配布zipの展開、Windows PowerShell 5.1での導入（PowerShell 7の端末から `Install.cmd` を呼んだ場合を含む）
+- 起動入口からの起動と画面の表示（HTTP 200）、停止入口での停止
+- 削除。既定では履歴とAPIキーの置き場を残し、`-RemoveUserData` ではこの導入で作ったWSL側のデータも消す
+- 空白と日本語を含むフォルダへ展開し、ダウンロード扱いの印（Zone.Identifier）を付けた状態での導入
 
-## まっさらなWSLでの確認（2026-12-03）
-
-既存の受付用ディストリビューションとは別に、テスト専用のディストリビューション `DenwaMate-InstallTest`（保存先 `M:\_work\__DenwaMate\_testenv\fresh-wsl\distro`）を `wsl --install Ubuntu-26.04 --name ... --location ... --no-launch` で新しく作り、一般ユーザー（sudo権限なし）を既定にして確認しました（`_testenv\run-windows-installer-fresh-wsl.ps1`）。
-
-- 新しいUbuntu 26.04.1 には **Cコンパイラ（gcc/cc）と ensurepip が無い**ことを確認。
-- 最初の試行で見つかった不具合と修正:
-  1. PowerShell 7の端末から `Install.cmd` を実行すると、Windows PowerShell 5.1 が `Get-FileHash` を読み込めず、配布物の確認で止まった → ハッシュ計算を.NETの直接呼び出しに変え、`Install.cmd`/`Uninstall.cmd` でモジュールパスを初期化。
-  2. Asteriskが `libxslt.so.1` 不足で起動できなかった → 固定版 `libxslt1.1` を同梱。
-  3. 受付アプリが起動時にブリッジをビルドできない（Cコンパイラ無し） → ビルド済みブリッジを同梱。
-- 修正後、空白と日本語を含むフォルダへ展開し、ダウンロード扱いの印（Zone.Identifier）を付けた状態で、`Install.cmd`（既定のWSL側パス）→ 起動入口で `http://127.0.0.1:8792/` がHTTP 200 → 停止 → `Uninstall.cmd -RemoveUserData`（テスト専用データ）まで通り、WSL側の作成物は残りませんでした。確認後、テスト用ディストリビューションだけを登録解除しました。現用の8765の待受と登録済み通話パッケージは前後で変わっていません。
-- 導入は同梱物だけを使い、既存ランタイムの再利用や導入中のダウンロードはしません。通信を遮断した状態での確認はしていません。
-- `Uninstall.cmd` の実行後に「指定されたパスが見つかりません」が表示されていた（削除自体は成功）→ 自分自身を消したあとの表示を出さないように修正。
-
-## 別のPCへの導入について
-
-別のWindows PCは用意できていません。上の「まっさらなWSL」で次の点は代えて確認しました。
-
-- WSL側が初期状態（ツール・ライブラリ・ランタイム無し、一般ユーザー）
-- ダウンロードしたzipを、空白や日本語を含む場所へ展開した状態
-- PowerShell 7の端末からの起動
-
-次の差分は代えられず、**未確認**です。
-
-- Windows側が別のPC・別のユーザー（ユーザー名に空白や日本語、OneDrive配下のフォルダ、組織のポリシー）
-- WSL自体が未導入、または仮想化が無効なPC（`wsl --install` からの導入）
-- 実際にブラウザでダウンロードしたzipの扱い（SmartScreen、エクスプローラーでの展開）
-- Windowsのバージョン・言語の違い、Edge以外の既定ブラウザ
-- Bluetooth・Phone Link・ヘッドセットなど、PCごとに異なる機器（通話workerの登録をしないため、そもそも今回の範囲外）
+新しいUbuntuには起動時のブリッジのビルドに必要なCコンパイラが無いため、配布物に同梱したビルド済みブリッジと固定版 `libxslt1.1` を使います。
 
 ## 未確認・未対応
 
-- 別のWindows PCでの導入（上記の差分）。
-- `-RegisterPhoneWorker`（通話workerの登録）と、その登録解除は実行していません。実機の電話登録にあたるため、この準備段階では試していません。
-- 実際の着信・通話・有料API接続は試していません。
-- 既定のスタートメニュー・既定の導入先（`%LOCALAPPDATA%`）への導入は試していません（試験では別フォルダを指定）。
-- ヘッドセット切替の導入（`tools/windows_phone/install_headset_switch.ps1`）は含めていません。
-- 配布物は未署名です。ダウンロードしたzipではWindowsの警告が出る場合があります。
+- 通信を遮断した状態（オフライン）での導入
+- エクスプローラーからのダブルクリックでの実行、スタートメニューからの起動
+- 既定の導入先（`%LOCALAPPDATA%`）と既定のスタートメニューへの導入
+- `-RegisterPhoneWorker`（通話workerの登録）と、その登録解除
+- 実際の着信・通話・有料API接続
+- 別のWindows PC・別のユーザー（ユーザー名に空白や日本語、OneDrive配下のフォルダ、組織のポリシー）
+- WSLが未導入、または仮想化が無効なPCでの導入
+- ブラウザでダウンロードしたzipをエクスプローラーで展開する操作と、その際の警告表示
+- Windowsのバージョン・言語の違い、Edge以外の既定ブラウザ
+- Bluetooth・Phone Link・ヘッドセットなど、PCごとに異なる機器
+- ヘッドセット切替の常設導入（`tools/windows_phone/install_headset_switch.ps1`）はインストーラーに含みません。

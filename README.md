@@ -20,9 +20,11 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 
 ## 声を出せないときは、文字で返事を頼める
 
-![会議机の端でスマホが鳴る。資料を囲む3人は話を続けている](docs/images/denwamate-meeting.svg)
+会議の途中でスマホが鳴っても、その場では話せないことがあります。**通話前に代弁を選んでおけば**、会議の席を立たずに、受付中の画面から短い指示を送れます。まだ相手が電話口にいるうちに、15時の空きを確かめて返事できることもあります。
 
-まだ相手が電話口にいるうちに、15時の空きを確かめられることもあります。**通話前に代弁を選んでおけば**、会議の席を立たずに、受付中の画面から短い指示を送れます。
+![DenwaMateのAI応対中の画面。左は本人からAIへの非公開メモの入力欄と「指示を送る」「指示を取り消す」ボタン、右はAIと相手の会話文字。上部は会議机を囲む3人と、机の上で鳴るスマホの挿絵](docs/images/denwamate-proxy-screen.jpg)
+
+*AI応対中の画面。左から、相手に伝えたい内容や伝えないでほしい事情を指示できます。右には、相手とAIの会話文字が表示されます。*
 
 > 自分からAIへ：「15時で大丈夫。会議中なことは言わないで」
 >
@@ -35,4 +37,13 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 - **Windows＋Bluetooth**：いつものスマホとPCをBluetoothでつなぎ、[Windowsの通話ワーカー](tools/windows_phone/worker.cpp)が着信と通話音声を扱います。追加のUSBドングルは不要です。
 - **WSL＋ブラウザー**：WSL側で、設定したAIサービスと音声をやり取りし、[受付履歴](tools/reception_history.py)をこのPCに保存します。名前・用件・会話の文字起こしはブラウザーで読み返せます。
 
-**配布状況：** Windows版・Ubuntu版のインストーラーは準備中です（未公開・未署名）。導入・削除の手順と確認済みの範囲は [Windows版](docs/installer-windows.md)・[Ubuntu版](docs/installer-ubuntu.md) にまとめています。
+## 導入
+
+[GitHub Releases（v0.2.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.0)から、お使いの環境のファイルを入手してください。
+
+| 環境 | ファイル | 導入・削除の手順 |
+| --- | --- | --- |
+| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.0-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.0-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+
+スマホの着信受付はWindows側の通話ワーカーを使います。Ubuntu版は受付画面をPC内で動かすもので、スマホの着信には対応していません。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。

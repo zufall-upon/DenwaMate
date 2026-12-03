@@ -27,9 +27,15 @@
 
 ## 1. 導入
 
+[GitHub Releases（v0.2.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.0) から `DenwaMate-v0.2.0-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
+
 ```sh
-sh /path/to/DenwaMate/installer/ubuntu/install.sh
+tar -xzf DenwaMate-v0.2.0-ubuntu.tar.gz
+sh DenwaMate-v0.2.0/installer/ubuntu/install.sh
+~/.local/share/denwamate/app/bin/denwamate-start --open
 ```
+
+初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.2.0` フォルダです。
 
 既定:
 
@@ -84,6 +90,7 @@ sh installer/ubuntu/install.sh \
 
 - `python3` (>=3.9; 実測 Ubuntu 26.04.1 / Python 3.14.4) + `python3 -m venv` + `tar`。
 - `git`(git archive 用。無くても fallback)。
+- Cコンパイラ(`gcc`)。受付の起動時にブリッジをビルドする。gcc が無い Ubuntu での起動は未確認(§9)。
 - **`websockets==15.0.1`**(system inherited か pip。実測 system に 15.0.1)。
 - **Rust `rustc 1.93.1`** + **Asterisk 22.5.2** は **`tools/setup_poc.sh`** で私的領域に用意(§4)。
   これらは Python環境ではない別runtime。`rustc` 無しでは `poc_server` が**起動しない**(§4 実測)。
@@ -320,7 +327,7 @@ DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools
   ネットワーク無しで失敗するかは**未確認**(この環境は system 15.0.1)。
 - `tools/setup_poc.sh` の**ネットワーク無し**・非26.04・非amd64での挙動は**未確認**(明示失敗する設計)。
 - 実機電話登録・SIP登録・発信・有料API・実APIキー・実履歴の移送は**一切実施していない**(禁止)。
-- push / 公開 / GitHub Release / tag 変更は**しない**。`distribution/windows-ubuntu` 旧資産を完成品扱いしない。
+- 通信を遮断した状態(オフライン)での導入、別のPCでの導入は**未確認**。
 - `git archive HEAD` は **committed 状態**を展開。未commit変更は含まれない(git 無い場合は tar-copy fallback)。
 
 ## 10. 実測環境
