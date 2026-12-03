@@ -1,0 +1,167 @@
+﻿param(
+    [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'Programs\DenwaMate'),
+    [string]$Distro = 'Ubuntu-26.04',
+    [string]$WslAppDir,
+    [string]$WslPrivateDir,
+    [ValidateRange(1024, 65535)][int]$Port = 8765,
+    [string]$ShortcutDirectory = (Join-Path ([Environment]::GetFolderPath('Programs')) 'DenwaMate'),
+    [switch]$NoShortcuts,
+    [switch]$DisableHeadsetSwitch,
+    [switch]$RegisterPhoneWorker
+)
+# DenwaMate installer for Windows + WSL. Windows PowerShell 5.1 or later.
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$env:WSL_UTF8 = '1'
+$NoBom = New-Object Text.UTF8Encoding $false
+
+function Stop-Install([string]$message) {
+    Write-Host $message -ForegroundColor Red
+    exit 1
+}
+function Hash([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+function WslPath([string]$path) {
+    $converted = & wsl.exe -d $Distro -e wslpath -a $path
+    if ($LASTEXITCODE -or !$converted) { throw "WSLのパスに変換できません: $path" }
+    return ([string]$converted).Trim()
+}
+
+# wsl.exe keeps quotes around -d literally, so launchers use a plain name.
+if ($Distro -notmatch '^[A-Za-z0-9._-]+$') { Stop-Install "WSLのディストリビューション名に使えない文字があります: $Distro" }
+if ($Port -eq 8766) { Stop-Install 'ポート8766は本人専用画面用に予約されています。別のポートを指定してください。' }
+$bundle = $PSScriptRoot
+$payload = Join-Path $bundle 'payload'
+$manifestPath = Join-Path $bundle 'manifest.json'
+if (!(Test-Path -LiteralPath $manifestPath)) { Stop-Install 'manifest.json が見つかりません。配布フォルダ全体を展開してから実行してください。' }
+$manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+if ($manifest.product -ne 'DenwaMate' -or $manifest.format -ne 1) { Stop-Install '対応していない配布物です。' }
+Write-Host '配布物を確認しています...'
+foreach ($entry in $manifest.files.PSObject.Properties) {
+    $file = Join-Path $bundle ($entry.Name.Replace('/', '\'))
+    if (!(Test-Path -LiteralPath $file -PathType Leaf) -or (Hash $file) -ne $entry.Value) {
+        Stop-Install "配布物が壊れているか不足しています: $($entry.Name)"
+    }
+}
+
+$InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
+if (Test-Path -LiteralPath $InstallRoot) {
+    Stop-Install "導入先が既にあります: $InstallRoot  先にアンインストールするか、別の場所を指定してください。"
+}
+$shortcutDir = $null
+if (!$NoShortcuts) {
+    $shortcutDir = [IO.Path]::GetFullPath($ShortcutDirectory)
+    if (Test-Path -LiteralPath $shortcutDir) { Stop-Install "ショートカットの作成先が既にあります: $shortcutDir" }
+}
+
+$distros = @(& wsl.exe -l -q | ForEach-Object { ([string]$_).Trim([char]0, ' ') } | Where-Object { $_ })
+if ($LASTEXITCODE -or ($distros -notcontains $Distro)) {
+    Write-Host "WSLのディストリビューション '$Distro' が見つかりません。" -ForegroundColor Red
+    Write-Host 'Ubuntu 26.04 のWSLを用意してから、もう一度実行してください。例:'
+    Write-Host '  wsl --install -d Ubuntu-26.04'
+    Write-Host '既存のディストリビューションを使う場合は -Distro で名前を指定します。'
+    exit 1
+}
+
+$id = [guid]::NewGuid().ToString('N')
+$result = Join-Path ([IO.Path]::GetTempPath()) ("denwamate-install-$id.txt")
+$setupArgs = @('--payload', (WslPath $payload), '--install-id', $id, '--result', (WslPath $result))
+if ($WslAppDir) { $setupArgs += @('--app', $WslAppDir) }
+if ($WslPrivateDir) { $setupArgs += @('--private', $WslPrivateDir) }
+Write-Host "WSL ($Distro) に受付アプリとランタイムを導入しています..."
+& wsl.exe -d $Distro -e sh ((WslPath $payload) + '/wsl/wsl-setup.sh') @setupArgs
+if ($LASTEXITCODE -or !(Test-Path -LiteralPath $result)) { Stop-Install 'WSL側の導入に失敗しました。上の表示を確認してください。WSL側の作成物は片付け済みです。' }
+$values = @{}
+foreach ($line in [IO.File]::ReadAllLines($result)) {
+    $pair = $line.Split('=', 2)
+    if ($pair.Count -eq 2) { $values[$pair[0]] = $pair[1] }
+}
+Remove-Item -LiteralPath $result
+$app = $values['APP']
+$private = $values['PRIVATE']
+
+$receipt = [ordered]@{
+    product = 'DenwaMate'; format = 1; install_id = $id; commit = $manifest.commit
+    installed_at = (Get-Date).ToString('o'); install_root = $InstallRoot
+    distro = $Distro; wsl_app = $app; wsl_private = $private; port = $Port
+    headset_switch = !$DisableHeadsetSwitch; files = @(); shortcuts = @(); shortcut_directory = $shortcutDir
+    phone_worker_registered = $false; phone_package_name = $null
+}
+try {
+    $null = New-Item -ItemType Directory -Path $InstallRoot
+    Copy-Item -LiteralPath (Join-Path $payload 'windows-phone') -Destination $InstallRoot -Recurse
+    Copy-Item -LiteralPath (Join-Path $payload 'wsl') -Destination $InstallRoot -Recurse
+    foreach ($name in 'Uninstall.ps1', 'Uninstall.cmd') { Copy-Item -LiteralPath (Join-Path $bundle $name) -Destination $InstallRoot }
+    $scripts = WslPath (Join-Path $InstallRoot 'wsl')
+    $receipt.wsl_scripts = $scripts
+
+    $envs = 'DENWAMATE_PRIVATE="' + $private + '"'
+    if ($DisableHeadsetSwitch) { $envs += ' DENWAMATE_HEADSET_SWITCH=0' }
+    $portArg = ''
+    if ($Port -ne 8765) { $portArg = ' --port ' + $Port }
+    $start = "@echo off`r`nchcp 65001 >nul`r`ntitle DenwaMate`r`n" +
+        'wsl.exe -d ' + $Distro + ' --cd "' + $app + '" -e env ' + $envs + ' "' + $private +
+        '/.sortie-env/python/bin/python" -B "' + $app + '/tools/windows_launcher.py"' + $portArg + "`r`n"
+    $stop = "@echo off`r`nchcp 65001 >nul`r`n" +
+        'wsl.exe -d ' + $Distro + ' -e sh "' + $scripts + '/wsl-stop.sh" "' + $app + '"' + "`r`n" +
+        "set DENWAMATE_STOP=%ERRORLEVEL%`r`nif /i not `"%~1`"==`"/quiet`" pause`r`nexit /b %DENWAMATE_STOP%`r`n"
+    [IO.File]::WriteAllText((Join-Path $InstallRoot 'DenwaMate.cmd'), $start, $NoBom)
+    [IO.File]::WriteAllText((Join-Path $InstallRoot 'DenwaMate-Stop.cmd'), $stop, $NoBom)
+    $receipt.files = @(Get-ChildItem -LiteralPath $InstallRoot -Recurse -File | ForEach-Object { $_.FullName }) + @((Join-Path $InstallRoot 'install.json'))
+
+    if ($shortcutDir) {
+        $null = New-Item -ItemType Directory -Path $shortcutDir
+        $shell = New-Object -ComObject WScript.Shell
+        $links = @(
+            @('DenwaMate.lnk', 'DenwaMate.cmd', 'DenwaMateを起動します'),
+            @('DenwaMateを停止.lnk', 'DenwaMate-Stop.cmd', 'このPCで起動したDenwaMateを停止します'),
+            @('DenwaMateをアンインストール.lnk', 'Uninstall.cmd', 'DenwaMateを削除します(履歴とAPIキーは残します)'))
+        foreach ($link in $links) {
+            $path = Join-Path $shortcutDir $link[0]
+            $shortcut = $shell.CreateShortcut($path)
+            $shortcut.TargetPath = Join-Path $InstallRoot $link[1]
+            $shortcut.WorkingDirectory = $InstallRoot
+            $shortcut.Description = $link[2]
+            $shortcut.Save()
+            $receipt.shortcuts += $path
+        }
+    }
+
+    if ($RegisterPhoneWorker) {
+        $xml = New-Object Xml.XmlDocument
+        $xml.XmlResolver = $null
+        $xml.Load((Join-Path $InstallRoot 'windows-phone\AppxManifest.xml'))
+        $name = $xml.SelectSingleNode("/*[local-name()='Package']/*[local-name()='Identity']").GetAttribute('Name')
+        $receipt.phone_package_name = $name
+        if (Get-AppxPackage -Name $name) {
+            Write-Host '通話workerは既に別の場所で登録済みです。既存の登録は変更しません。' -ForegroundColor Yellow
+        } else {
+            Write-Host '通話worker(スマホ受付用)をこのユーザーに登録します。'
+            Write-Host '登録すると、Phone Linkでつながったスマホの着信を受付で扱えるようになります。開発者モードが必要です。'
+            $answer = Read-Host '登録する場合は yes と入力してください'
+            if ($answer -ceq 'yes') {
+                Add-AppxPackage -Register (Join-Path $InstallRoot 'windows-phone\AppxManifest.xml')
+                $receipt.phone_worker_registered = $true
+            } else {
+                Write-Host '通話workerは登録しませんでした。'
+            }
+        }
+    }
+    [IO.File]::WriteAllText((Join-Path $InstallRoot 'install.json'), ($receipt | ConvertTo-Json -Depth 4), $NoBom)
+} catch {
+    Write-Host "導入を中止しました: $($_.Exception.Message)" -ForegroundColor Red
+    foreach ($path in $receipt.shortcuts) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
+    if ($shortcutDir -and (Test-Path -LiteralPath $shortcutDir)) { Remove-Item -LiteralPath $shortcutDir -Recurse }
+    if (Test-Path -LiteralPath $InstallRoot) { Remove-Item -LiteralPath $InstallRoot -Recurse }
+    & wsl.exe -d $Distro -e sh ((WslPath $payload) + '/wsl/wsl-uninstall.sh') --app $app --private $private --install-id $id
+    exit 1
+}
+
+Write-Host ''
+Write-Host 'DenwaMateを導入しました。' -ForegroundColor Green
+Write-Host "  起動: $(Join-Path $InstallRoot 'DenwaMate.cmd')  (画面 http://127.0.0.1:$Port/ )"
+Write-Host "  停止: $(Join-Path $InstallRoot 'DenwaMate-Stop.cmd')"
+Write-Host "  削除: $(Join-Path $InstallRoot 'Uninstall.cmd')"
+if (!$receipt.phone_worker_registered) {
+    Write-Host '  スマホ受付用の通話workerは未登録です。必要になったら -RegisterPhoneWorker で導入し直してください。'
+}
+exit 0

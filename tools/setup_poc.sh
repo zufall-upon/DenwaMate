@@ -1,13 +1,23 @@
 #!/bin/sh
 # Ubuntu 26.04 amd64 only. Extract pinned packages into a private, reusable tree.
 set -eu
+# --download-only DIR fetches the pinned packages for an offline installer.
+# DENWAMATE_DEBS=DIR extracts those same pinned packages instead of downloading.
+DOWNLOAD_ONLY=
+if [ "${1:-}" = --download-only ]; then
+    if [ $# -ne 2 ] || [ ! -d "$2" ]; then
+        echo "Usage: setup_poc.sh --download-only EXISTING_DIRECTORY" >&2
+        exit 1
+    fi
+    DOWNLOAD_ONLY=$2
+fi
 PRIVATE=${DENWAMATE_PRIVATE:-/home/user/_temp/DenwaMate}
 BASE="$PRIVATE/.sortie-env"
 RUNTIME=${DENWAMATE_RUNTIME:-"$BASE/runtime"}
 DOWNLOADS="$PRIVATE/downloads"
 LIB="$RUNTIME/usr/lib/x86_64-linux-gnu"
 
-if [ -e "$RUNTIME" ] || [ -L "$RUNTIME" ]; then
+if [ -z "$DOWNLOAD_ONLY" ] && { [ -e "$RUNTIME" ] || [ -L "$RUNTIME" ]; }; then
     if [ ! -L "$RUNTIME" ] && [ -d "$RUNTIME" ] &&
        [ -x "$RUNTIME/usr/sbin/asterisk" ] && [ -x "$RUNTIME/usr/lib/rust-1.93/bin/rustc" ] &&
        [ -f "$RUNTIME/usr/lib/x86_64-linux-gnu/asterisk/modules/app_audiosocket.so" ] &&
@@ -27,19 +37,31 @@ if [ "$(dpkg --print-architecture)" != amd64 ] || ! grep -q '^VERSION_ID="26.04"
     echo "This bounded setup requires Ubuntu 26.04 amd64; no system packages changed." >&2
     exit 1
 fi
-mkdir -p "$DOWNLOADS" "$RUNTIME" "$PRIVATE/logs"
-cd "$DOWNLOADS"
 set -- \
   'asterisk=1:22.5.2~dfsg+~cs6.15.60671435-1' \
   'asterisk-modules=1:22.5.2~dfsg+~cs6.15.60671435-1' \
   'rustc-1.93=1.93.1+dfsg-0ubuntu6' \
   'libstd-rust-1.93=1.93.1+dfsg-0ubuntu6' \
   'libstd-rust-1.93-dev=1.93.1+dfsg-0ubuntu6'
-# The private Asterisk binary needs this shared library if it is not installed.
-if ! ldconfig -p | grep -q 'liburiparser.so.1 '; then
-    set -- "$@" 'liburiparser1=0.9.8+dfsg-2build1'
+URIPARSER='liburiparser1=0.9.8+dfsg-2build1'
+if [ -n "$DOWNLOAD_ONLY" ]; then
+    cd "$DOWNLOAD_ONLY"
+    apt-get download "$@" "$URIPARSER"
+    echo "Pinned packages downloaded: $DOWNLOAD_ONLY"
+    exit 0
 fi
-apt-get download "$@"
+mkdir -p "$RUNTIME" "$PRIVATE/logs"
+if [ -n "${DENWAMATE_DEBS:-}" ]; then
+    cd "$DENWAMATE_DEBS"
+else
+    mkdir -p "$DOWNLOADS"
+    cd "$DOWNLOADS"
+    # The private Asterisk binary needs this shared library if it is not installed.
+    if ! ldconfig -p | grep -q 'liburiparser.so.1 '; then
+        set -- "$@" "$URIPARSER"
+    fi
+    apt-get download "$@"
+fi
 for package in asterisk_*.deb asterisk-modules_*.deb rustc-1.93_*.deb libstd-rust-1.93_*.deb libstd-rust-1.93-dev_*.deb; do
     [ -f "$package" ] || { echo "Missing downloaded package: $package" >&2; exit 1; }
     dpkg-deb -x "$package" "$RUNTIME"

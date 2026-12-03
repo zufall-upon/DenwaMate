@@ -18,9 +18,9 @@ PERSONAL_PORT = 8766
 POWERSHELL = Path("/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe")
 
 
-def open_browser():
+def open_browser(url=URL):
     subprocess.run(
-        ["cmd.exe", "/c", "start", "", URL],
+        ["cmd.exe", "/c", "start", "", url],
         check=True,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
@@ -99,6 +99,11 @@ def launch_mode(argv):
     args = list(argv)
     if not args:
         return False, 8765
+    # An installation may select another local console port explicitly.
+    if len(args) == 2 and args[0] == "--port" and re.fullmatch(r"[0-9]{1,5}", args[1]):
+        port = int(args[1])
+        if 1024 <= port <= 65535 and port != PERSONAL_PORT:
+            return False, port
     if args == ["--personal-browser-grant"]:
         return True, PERSONAL_PORT
     if (len(args) == 3 and args[:2] == ["--personal-browser-grant", "--port"]
@@ -134,6 +139,8 @@ def main(argv=()):
     print("DenwaMateを起動しています。通話や有料接続は自動では始まりません。", flush=True)
     restore_headset()
     print("終了するときは、先に画面で通話を終え、この窓でCtrl+Cを押してください。", flush=True)
+    page_url = f"http://127.0.0.1:{port}/"
+    ready_line = f"DenwaMate local PoC http://127.0.0.1:{port} / Ctrl-C to stop"
     env = os.environ.copy()
     env["DENWAMATE_PORT"] = str(port)
     command = ["sh", str(START)]
@@ -190,12 +197,15 @@ def main(argv=()):
                 print("本人専用画面の起動をEdgeへ依頼しました。通話やマイクはまだ開始していません。", flush=True)
                 continue
             print(line, end="", flush=True)
-            if not ready and line.rstrip("\r\n") == READY:
+            if not ready and line.rstrip("\r\n") == ready_line:
                 ready = True
                 try:
-                    open_browser()
+                    if port == 8765:
+                        open_browser()
+                    else:
+                        open_browser(page_url)
                 except (OSError, subprocess.CalledProcessError):
-                    print(f"ブラウザを開けませんでした。手動で {URL} を開いてください。", flush=True)
+                    print(f"ブラウザを開けませんでした。手動で {page_url} を開いてください。", flush=True)
         result = 1 if failed else server.wait()
     except KeyboardInterrupt:
         interrupted = True
@@ -243,7 +253,7 @@ def main(argv=()):
         else:
             print(
                 "画面を起動できませんでした。すでに起動している場合や"
-                "ポート8765を別のアプリが使用している場合は、既存の画面や利用状況を確認してください。",
+                f"ポート{port}を別のアプリが使用している場合は、既存の画面や利用状況を確認してください。",
                 flush=True,
             )
         return result or 1

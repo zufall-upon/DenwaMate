@@ -61,6 +61,19 @@ class WindowsLauncherTests(unittest.TestCase):
         self.assertTrue(start.call_args.kwargs["start_new_session"])
         self.assertFalse(server.terminated)
 
+    def test_explicit_installation_port_opens_only_that_local_page(self):
+        output = io.StringIO()
+        server = FakeServer("DenwaMate local PoC http://127.0.0.1:8791 / Ctrl-C to stop\n")
+        with patch.object(launcher.subprocess, "Popen", return_value=server) as start, \
+             patch.object(launcher, "open_browser") as browser, \
+             patch("sys.stdout", output):
+            result = launcher.main(["--port", "8791"])
+        self.assertEqual(result, 0)
+        browser.assert_called_once_with("http://127.0.0.1:8791/")
+        self.assertEqual(start.call_args.args[0], ["sh", str(launcher.START)])
+        self.assertEqual(start.call_args.kwargs["env"]["DENWAMATE_PORT"], "8791")
+        self.assertFalse(server.terminated)
+
     def test_busy_port_or_failed_start_never_opens_an_existing_service(self):
         for output in ("OSError: [Errno 98] Address already in use\n", launcher.READY + " extra\n"):
             with self.subTest(output=output):
