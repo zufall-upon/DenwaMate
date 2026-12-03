@@ -1969,14 +1969,14 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("legacy-elapsed").hidden = $("legacy-usage").hidden = normalPhone;
   document.body.dataset.phoneNormal = String(normalPhone);
   const gemini = selectedProvider() === "gemini";
-  const proxyConsent = "非公開の指示と必要な会話文字をOpenAI Responsesへ送信し、同じLive通話に音声確認用の接続を追加します。別途料金がかかります。";
+  const proxyConsent = "非公開の指示と必要な会話文字をOpenAI Responsesへ送信し、確認した「相手に伝える文」だけを通話中のAIに話させます。別途料金がかかります。";
   $("beginner-proxy").disabled = gemini || !editable || setupBudget?.mode !== "browser-user-operation";
-  $("beginner-proxy-note").textContent = gemini ? "Geminiには代弁用の音声審査経路がありません。通常の会話は使えます。" :
+  $("beginner-proxy-note").textContent = gemini ? "Geminiでは代弁を使えません。通常の会話は使えます。" :
     setupBudget?.mode !== "browser-user-operation" ? "この試験モードでは通常受付の代弁を選べません。" : proxyConsent;
   $("phone-proxy").disabled = !normalPhone || !editable || !phoneAvailable || gemini ||
     $("api-backend").value !== "responses" || $("api-backend-model").value.trim() !== "gpt-6-luna";
   $("phone-proxy-note").textContent = gemini ? "Geminiのスマホ受付では代弁を使えません。" :
-    `${proxyConsent} 次の1通話のみ。解釈・審査は合計4回まで。枠を使い切っても通話は続きます。追加の代弁は送らず、AIの発話は保留します。`;
+    `${proxyConsent} 次の1通話のみ。解釈・審査は合計4回まで（1指示に2回）。枠を使い切っても通話は続き、追加の代弁は送りません。`;
   if ($("phone-proxy").disabled) $("phone-proxy").checked = false;
   const phoneBackend = $("api-backend").value === "responses" ?
     (gemini ? "受付内容の整理：同じGeminiモデル" : `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}`) :
