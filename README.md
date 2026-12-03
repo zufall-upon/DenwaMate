@@ -1,4 +1,23 @@
-# DenwaMate（仮称）
+# DenwaMate
+
+**出られるときは自分で。出られないときは、AIが電話番。**
+
+いつものスマホ番号はそのまま。DenwaMateは、あなたが出られなかった着信で相手の名前と用件を聞き、あとからブラウザーで読めるようにするAI受付です。
+
+![スマホの着信が、声の波形を通って一枚の伝言になるイラスト](docs/images/denwamate-hero.jpg)
+
+### 会議中に「明日の打ち合わせ、15時に変更できますか？」と電話が来たら
+
+- **自分で出られるなら、いつもどおり。** 待受中も、先にスマホで出ればAIは応答しません。AIに任せるまでの時間は1〜60秒で選べます。
+- **出られなければ、あとで用件を読む。** AIが伝言を預かります。会議が終わったら、受付履歴と会話の文字起こしを見て、どう返事をするか決められます。
+- **今ひと言だけ返したいなら、文字で。** 代弁を選んだ通話では、「15時でお願いします」と入力して、その場でAIに返事を頼めます（OpenAI利用時）。
+
+Windows PCとスマホはBluetoothで接続。追加のUSBドングルを使わず、Windows＋WSLの実機で着信受付と終話後の再待受を確認しています。
+
+**配布予定：Windows版・Ubuntu版のインストーラーを準備中です。** AI受付には外部APIの利用料がかかります。
+
+<details>
+<summary>開発記録・設計資料・検証手順を読む</summary>
 
 既存の会社電話・携帯番号に後付けし、短い電話受付を任せられる、OSS志向のAI電話番。
 
@@ -130,3 +149,5 @@ Mobile profileでは検証済み分離moduleを今回の私有`astmoddir`へ配�
 同じ着信から[模擬backend提案→Rust受付状態→ブラウザ交代](docs/browser-poc.md#incoming-reception)を試せる。第7回相談の方針と限界は[D23](docs/consultation-and-decisions.md#d23)に記録。実API/HGW/HFP・会話理解・聴取は未検証。
 
 固定側も`--technology PJSIP`で同じ受入へ接続する。既存loopback profileとの互換を残しつつ、登録先・client URI・SIP/RTP側アドレス等を明示profileから指定できる。`--accept`等の実行時は指定先への登録が始まるため、実機の対象・許可なしに実行しない。別々のloopbackアドレスのlocal registrarで登録から日本語双方向・交代・終話まで確認したが、**実HGW/実API・Windows/HFP・人の聴取は未検証**。実機対応の残コードと必要情報は[固定側の接続と限界](docs/hardware-trials.md#incoming)に記す。
+
+</details>
