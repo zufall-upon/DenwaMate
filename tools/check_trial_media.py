@@ -229,7 +229,8 @@ class TrialMediaTests(unittest.TestCase):
     def test_elapsed_limit_and_startup_rejection_are_single_attempt_and_cleanup(self):
         server = app.LoopbackLiveServer()
         try:
-            code, result, connections = self.execute(self.arguments(elapsed="3"), server)
+            # A 3 s cap left 0.75 s for cleanup and finished a few ms late; 4 s leaves 1 s.
+            code, result, connections = self.execute(self.arguments(elapsed="4"), server)
             self.assertEqual(result["reason"], "elapsed-limit")
             self.assertEqual(len(connections), 1)
             self.assertTrue(result["sip_bye_confirmed"])
