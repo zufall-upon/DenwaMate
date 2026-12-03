@@ -5,6 +5,13 @@ set -eu
 umask 022
 
 PROG=${0##*/}
+OPEN=0
+for arg in "$@"; do
+    case $arg in
+        --open) OPEN=1 ;;   # open the console page once it answers (desktop entry)
+        *) echo "$PROG: unknown option: $arg" >&2; exit 2 ;;
+    esac
+done
 SELF_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ENV_FILE="$SELF_DIR/denwamate-start.env"
 
@@ -68,10 +75,25 @@ fi
 mkdir -p "$PRIVATE" "$LOGDIR"
 chmod 700 "$PRIVATE" 2>/dev/null || true
 
+URL="http://127.0.0.1:$PORT/"
+open_page() {
+    browser=${DENWAMATE_BROWSER:-xdg-open}
+    if command -v setsid >/dev/null 2>&1; then
+        setsid "$browser" "$URL" </dev/null >/dev/null 2>&1 &
+    else
+        "$browser" "$URL" </dev/null >/dev/null 2>&1 &
+    fi
+    echo "$PROG: opened $URL with $browser" | tee -a "$LOG"
+}
+
 # already running?
 if [ -f "$PIDFILE" ]; then
     oldpid=$(sed -n '1p' "$PIDFILE" 2>/dev/null || true)
     if [ -n "$oldpid" ] && kill -0 "$oldpid" 2>/dev/null; then
+        if [ "$OPEN" -eq 1 ]; then
+            open_page
+            exit 0
+        fi
         echo "$PROG: already running (pid $oldpid); not starting a second copy" >&2
         exit 1
     fi
@@ -86,4 +108,31 @@ pid=$!
 printf '%s\n' "$pid" > "$PIDFILE"
 chmod 644 "$PIDFILE" 2>/dev/null || true
 
-echo "$PROG: started pid $pid on http://127.0.0.1:$PORT/ (log: $LOG, pidfile: $PIDFILE)"
+echo "$PROG: started pid $pid on $URL (log: $LOG, pidfile: $PIDFILE)"
+
+if [ "$OPEN" -eq 1 ]; then
+    # Wait for the console page (the bridge is built at start), then open it.
+    if "$PRIVATE/.sortie-env/python/bin/python" - "$URL" "$pid" <<'PY'
+import os, sys, time, urllib.request
+url, pid = sys.argv[1], int(sys.argv[2])
+for _ in range(240):
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        sys.exit(1)
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            if response.status == 200:
+                sys.exit(0)
+    except OSError:
+        pass
+    time.sleep(0.5)
+sys.exit(1)
+PY
+    then
+        open_page
+    else
+        echo "$PROG: the console did not answer; see $LOG" >&2
+        exit 1
+    fi
+fi
