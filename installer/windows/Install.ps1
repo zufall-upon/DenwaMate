@@ -99,6 +99,9 @@ try {
     Copy-Item -LiteralPath (Join-Path $payload 'windows-phone') -Destination $InstallRoot -Recurse
     Copy-Item -LiteralPath (Join-Path $payload 'wsl') -Destination $InstallRoot -Recurse
     foreach ($name in 'Uninstall.ps1', 'Uninstall.cmd') { Copy-Item -LiteralPath (Join-Path $bundle $name) -Destination $InstallRoot }
+    foreach ($name in 'PhoneWorker.ps1', 'Enable-PhoneReception.ps1', 'Enable-PhoneReception.cmd') {
+        Copy-Item -LiteralPath (Join-Path $payload ('phone-entry\' + $name)) -Destination $InstallRoot
+    }
     $scripts = WslPath (Join-Path $InstallRoot 'wsl')
     $receipt.wsl_scripts = $scripts
 
@@ -122,6 +125,7 @@ try {
         $links = @(
             @('DenwaMate.lnk', 'DenwaMate.cmd', 'DenwaMateを起動します'),
             @('DenwaMateを停止.lnk', 'DenwaMate-Stop.cmd', 'このPCで起動したDenwaMateを停止します'),
+            @('スマホ受付を有効にする.lnk', 'Enable-PhoneReception.cmd', 'スマホの着信を受付で扱う通話workerを登録します'),
             @('DenwaMateをアンインストール.lnk', 'Uninstall.cmd', 'DenwaMateを削除します(履歴とAPIキーは残します)'))
         foreach ($link in $links) {
             $path = Join-Path $shortcutDir $link[0]
@@ -135,24 +139,8 @@ try {
     }
 
     if ($RegisterPhoneWorker) {
-        $xml = New-Object Xml.XmlDocument
-        $xml.XmlResolver = $null
-        $xml.Load((Join-Path $InstallRoot 'windows-phone\AppxManifest.xml'))
-        $name = $xml.SelectSingleNode("/*[local-name()='Package']/*[local-name()='Identity']").GetAttribute('Name')
-        $receipt.phone_package_name = $name
-        if (Get-AppxPackage -Name $name) {
-            Write-Host '通話workerは既に別の場所で登録済みです。既存の登録は変更しません。' -ForegroundColor Yellow
-        } else {
-            Write-Host '通話worker(スマホ受付用)をこのユーザーに登録します。'
-            Write-Host '登録すると、Phone Linkでつながったスマホの着信を受付で扱えるようになります。開発者モードが必要です。'
-            $answer = Read-Host '登録する場合は yes と入力してください'
-            if ($answer -ceq 'yes') {
-                Add-AppxPackage -Register (Join-Path $InstallRoot 'windows-phone\AppxManifest.xml')
-                $receipt.phone_worker_registered = $true
-            } else {
-                Write-Host '通話workerは登録しませんでした。'
-            }
-        }
+        . (Join-Path $InstallRoot 'PhoneWorker.ps1')
+        $null = Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $InstallRoot
     }
     [IO.File]::WriteAllText((Join-Path $InstallRoot 'install.json'), ($receipt | ConvertTo-Json -Depth 4), $NoBom)
 } catch {
@@ -170,6 +158,8 @@ Write-Host "  起動: $(Join-Path $InstallRoot 'DenwaMate.cmd')  (画面 http://
 Write-Host "  停止: $(Join-Path $InstallRoot 'DenwaMate-Stop.cmd')"
 Write-Host "  削除: $(Join-Path $InstallRoot 'Uninstall.cmd')"
 if (!$receipt.phone_worker_registered) {
-    Write-Host '  スマホ受付用の通話workerは未登録です。必要になったら -RegisterPhoneWorker で導入し直してください。'
+    $entry = Join-Path $InstallRoot 'Enable-PhoneReception.cmd'
+    if ($shortcutDir) { $entry = 'スタートメニューの「スマホ受付を有効にする」' }
+    Write-Host "  スマホ受付は未登録です。使うときは $entry を実行してください。"
 }
 exit 0

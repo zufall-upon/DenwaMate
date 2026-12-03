@@ -35,15 +35,30 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 ## 仕組みと動作環境
 
 - **Windows＋Bluetooth**：いつものスマホとPCをBluetoothでつなぎ、[Windowsの通話ワーカー](tools/windows_phone/worker.cpp)が着信と通話音声を扱います。追加のUSBドングルは不要です。
+  - スマホは、Windowsの「設定」の「Bluetooth」でふつうにペアリングします。
+  - Phone Link（スマホ連携）の通話機能はオフにしておきます。同じ電話回線を2つのアプリで取り合わないためです。Phone Link自体の削除は不要です。
 - **WSL＋ブラウザー**：WSL側で、設定したAIサービスと音声をやり取りし、[受付履歴](tools/reception_history.py)をこのPCに保存します。名前・用件・会話の文字起こしはブラウザーで読み返せます。
 
 ## 導入
 
-[GitHub Releases（v0.2.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.0)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.2.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.1)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.0-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.0-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.1-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.1-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 スマホの着信受付はWindows側の通話ワーカーを使います。Ubuntu版は受付画面をPC内で動かすもので、スマホの着信には対応していません。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
+
+### スマホ受付を有効にする（Windows版）
+
+スマホの着信を受付で扱うには、導入後に一度、通話ワーカーを登録します。通話ワーカーのパッケージには署名がないため、Windowsの開発者モードが必要です。
+
+1. Windowsの「設定」を開きます。
+2. 「システム」を選びます。
+3. 「開発者向け」を選びます。
+4. 「開発者モード」をオンにし、表示される確認に同意します（管理者の操作です）。
+5. スタートメニューの「DenwaMate」フォルダにある「スマホ受付を有効にする」を開きます。
+6. 内容を読み、登録する場合は `yes` と入力します。
+
+開発者モードがオフのまま開いた場合は、登録せずに手順を表示し、「開発者向け」の設定画面を開きます。

@@ -48,6 +48,11 @@ foreach ($name in 'Install.ps1','Uninstall.ps1','Install.cmd','Uninstall.cmd') {
 foreach ($name in 'wsl-setup.sh','wsl-stop.sh','wsl-uninstall.sh') {
     Copy-Item -LiteralPath (Join-Path $from $name) -Destination (Join-Path $payload 'wsl')
 }
+# Start menu entry that registers the phone worker; under payload, so the manifest hashes it.
+$null = New-Item -ItemType Directory -Path (Join-Path $payload 'phone-entry')
+foreach ($name in 'PhoneWorker.ps1','Enable-PhoneReception.ps1','Enable-PhoneReception.cmd') {
+    Copy-Item -LiteralPath (Join-Path $from $name) -Destination (Join-Path $payload 'phone-entry')
+}
 
 # Phone worker: an existing build_package.ps1 output or a fresh build, accepted
 # only when every file matches the pinned normal release of this commit.

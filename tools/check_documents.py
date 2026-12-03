@@ -254,6 +254,9 @@ allowed = EXPECTED | {
     "installer/ubuntu/install.sh", "installer/ubuntu/uninstall.sh",
     "installer/windows/Build-WindowsInstaller.ps1", "installer/windows/Install.cmd", "installer/windows/Install.ps1",
     "installer/windows/Uninstall.cmd", "installer/windows/Uninstall.ps1", "installer/windows/build-bridge.sh",
+    "installer/windows/PhoneWorker.ps1", "installer/windows/Enable-PhoneReception.ps1", "installer/windows/Enable-PhoneReception.cmd",
+    # Windows用スクリプトのCRLFを行末空白と数えないための指定
+    ".gitattributes",
     "installer/windows/wsl-setup.sh", "installer/windows/wsl-stop.sh", "installer/windows/wsl-uninstall.sh",
 }
 # Git管理領域は成果物ではない。.gitignoreはGit管理前の配布物にはない場合もある。

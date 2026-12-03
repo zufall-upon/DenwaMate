@@ -2,7 +2,7 @@
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.0-windows.zip` は [GitHub Releases（v0.2.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.0) から入手します。
+配布zip `DenwaMate-v0.2.1-windows.zip` は [GitHub Releases（v0.2.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.1) から入手します。
 
 ## 配布物の中身
 
@@ -17,6 +17,7 @@ Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物
 | `payload/linux/bridge` | 同じコミットの `src/main.rs` を固定版rustcでビルドしたブリッジと、そのソースのハッシュ |
 | `payload/python/` | websockets 15.0.1（固定ハッシュの純Python wheel） |
 | `payload/wsl/` | WSL側の導入・停止・削除スクリプト |
+| `payload/phone-entry/` | 「スマホ受付を有効にする」の入口（`Enable-PhoneReception.cmd` / `.ps1`）と登録処理（`PhoneWorker.ps1`）。導入先にコピーされます |
 
 WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）をrustcでビルドし、通話にはAsteriskを使います。まっさらなUbuntuにはビルドに必要なCコンパイラが無いため、配布物には**同じソースからビルド済みのブリッジ**を同梱し、起動入口が `DENWAMATE_BRIDGE` でそれを渡します。受付アプリは、ソースのハッシュが一致するときだけこれを使い、一致しなければ従来どおりその場でビルドします。
 
@@ -25,11 +26,13 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 - Windows 10/11、WSL2、**Ubuntu 26.04 (amd64) のWSLディストリビューション**（例: `wsl --install -d Ubuntu-26.04`）
 - そのディストリビューションに `python3`（3.12以上、標準で入っています）。Cコンパイラや追加パッケージは不要で、導入中にダウンロードはしません（まっさらなUbuntu 26.04で確認、下記。ただし通信を遮断した状態での確認はしていません）。Asteriskが使う共有ライブラリが足りない場合は、導入時に不足名を表示して止まります。
 - `Install.cmd` はWindows PowerShell 5.1を、それ自身のモジュール設定で起動します（PowerShell 7の端末から実行しても動きます）。
-- 管理者権限は不要です（通話workerの登録には開発者モードが必要）。
+- 導入に管理者権限は不要です。スマホ受付には開発者モードが必要で、オンにする操作は管理者が行います。
+- スマホ受付を使う場合、スマホはWindowsの「設定」の「Bluetooth」でふつうにペアリングします。
+- Phone Link（スマホ連携）の通話機能はオフにしておきます。同じ電話回線を2つのアプリで取り合わないためです。Phone Link自体の削除は不要です。
 
 ## 導入
 
-[GitHub Releases（v0.2.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.0) から `DenwaMate-v0.2.0-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.2.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.1) から `DenwaMate-v0.2.1-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -42,9 +45,9 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 | WSL側のアプリ | `~/.local/share/denwamate/app` | `-WslAppDir` |
 | WSL側の履歴・APIキー等 | `~/.local/share/denwamate/private` | `-WslPrivateDir` |
 | 画面のポート | 8765（8766は本人専用画面用に予約） | `-Port` |
-| スタートメニュー | `DenwaMate` フォルダに起動・停止・アンインストール | `-ShortcutDirectory` / `-NoShortcuts` |
+| スタートメニュー | `DenwaMate` フォルダに起動・停止・スマホ受付を有効にする・アンインストール | `-ShortcutDirectory` / `-NoShortcuts` |
 | ヘッドセットのハンズフリー切替 | 有効 | `-DisableHeadsetSwitch` |
-| 通話worker（スマホ受付）の登録 | **しない** | `-RegisterPhoneWorker`（確認で yes を入力したときだけ登録） |
+| 通話worker（スマホ受付）の登録 | **しない**（導入後に「スマホ受付を有効にする」から登録） | `-RegisterPhoneWorker`（導入中に同じ確認をする） |
 
 例（PowerShellから）:
 
@@ -55,6 +58,19 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 導入先が既にある場合は上書きせず止まります。途中で失敗した場合は、その回に作ったものだけを取り消します。既存のWSL側データ置き場（履歴・APIキー）を指定した場合は中身を変えずに再利用します。
 
 作ったものは導入先の `install.json` に記録され、WSL側の作成物には導入IDの目印を置きます。
+
+## スマホ受付を有効にする
+
+通話workerのパッケージには署名がないため、登録には開発者モードが必要です。
+
+1. Windowsの「設定」を開きます。
+2. 「システム」を選びます。
+3. 「開発者向け」を選びます。
+4. 「開発者モード」をオンにし、表示される確認に同意します。
+5. スタートメニューの「DenwaMate」フォルダにある「スマホ受付を有効にする」を開きます（`-NoShortcuts` で導入した場合は導入先の `Enable-PhoneReception.cmd`）。
+6. 内容を読み、登録する場合は `yes` と入力します。それ以外の入力では何も登録しません。
+
+開発者モードがオフの場合は登録を試さずに止まり、上の手順を表示して「開発者向け」の設定画面（`ms-settings:developers`）を開きます。この導入とは別の場所の通話workerが登録済みの場合、既存の登録は変更しません。登録した内容は `install.json` に記録します。
 
 ## 起動・停止
 
@@ -68,7 +84,7 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 - 先に停止を確認し、確認できなければ削除しません。
 - `install.json` に記録したファイル・ショートカット、WSL側のアプリとこの導入で作ったPython環境・ランタイムだけを削除します。記録にないものは残して表示します。
 - 履歴とAPIキー（WSL側のデータ置き場）は残します。消す場合は `Uninstall.ps1 -RemoveUserData`（この導入で作ったデータ置き場だけが対象）。
-- 通話workerは、この導入で登録した場合だけ登録を解除します。
+- 通話workerは、この導入で登録した場合（「スマホ受付を有効にする」または `-RegisterPhoneWorker`）だけ登録を解除します。
 
 ## 配布物を作る（開発者向け）
 
@@ -91,12 +107,21 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 
 新しいUbuntuには起動時のブリッジのビルドに必要なCコンパイラが無いため、配布物に同梱したビルド済みブリッジと固定版 `libxslt1.1` を使います。
 
+「スマホ受付を有効にする」の入口は、テスト用に作ったUbuntu 26.04のディストリビューションと、別の導入先・ショートカット作成先で確認しました。通話workerは登録していません。
+
+- 入口のショートカットが作られ、導入先の `Enable-PhoneReception.cmd` を指すこと
+- 開発者モードがオフと判定した場合（判定を差し替えて確認）は、手順を表示して登録を試さないこと
+- 確認で `yes` 以外を入力した場合は、登録状態が変わらないこと
+- 削除で入口が消えること
+
 ## 未確認・未対応
 
 - 通信を遮断した状態（オフライン）での導入
 - エクスプローラーからのダブルクリックでの実行、スタートメニューからの起動
 - 既定の導入先（`%LOCALAPPDATA%`）と既定のスタートメニューへの導入
-- `-RegisterPhoneWorker`（通話workerの登録）と、その登録解除
+- 「スマホ受付を有効にする」または `-RegisterPhoneWorker` による実際の通話workerの登録と、その登録解除
+- 開発者モードがオフのときに設定画面が自動で開くこと
+- Phone Linkを使ったことのないPCで、Bluetoothのペアリングだけで電話回線が使えること
 - 実際の着信・通話・有料API接続
 - 別のWindows PC・別のユーザー（ユーザー名に空白や日本語、OneDrive配下のフォルダ、組織のポリシー）
 - WSLが未導入、または仮想化が無効なPCでの導入
