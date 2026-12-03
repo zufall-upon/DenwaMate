@@ -78,10 +78,15 @@ if ($DebDirectory) {
     & wsl.exe -d $BuildDistro -e sh (WslPath (Join-Path $scratch 'tools\setup_poc.sh')) --download-only (WslPath $debs)
     if ($LASTEXITCODE) { throw 'Pinned package download failed' }
 }
-$expected = 'asterisk_*','asterisk-modules_*','rustc-1.93_*','libstd-rust-1.93_*','libstd-rust-1.93-dev_*','liburiparser1_*'
+$expected = 'asterisk_*','asterisk-modules_*','rustc-1.93_*','libstd-rust-1.93_*','libstd-rust-1.93-dev_*','liburiparser1_*','libxslt1.1_*'
 foreach ($pattern in $expected) {
     if (@(Get-ChildItem -LiteralPath $debs -Filter ($pattern + '.deb')).Count -ne 1) { throw "Pinned package missing: $pattern" }
 }
+
+# Prebuilt bridge, so a fresh WSL needs no C toolchain at console start.
+$linux = Join-Path $payload 'linux'
+& wsl.exe -d $BuildDistro -e sh (WslPath (Join-Path $from 'build-bridge.sh')) (WslPath $tar) (WslPath $debs) (WslPath $linux)
+if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $linux 'bridge'))) { throw 'Bridge build failed' }
 
 $wheel = Join-Path $payload ('python\' + $WheelName)
 if ($WebsocketsWheel) { Copy-Item -LiteralPath $WebsocketsWheel -Destination $wheel }

@@ -44,9 +44,10 @@ set -- \
   'libstd-rust-1.93=1.93.1+dfsg-0ubuntu6' \
   'libstd-rust-1.93-dev=1.93.1+dfsg-0ubuntu6'
 URIPARSER='liburiparser1=0.9.8+dfsg-2build1'
+XSLT='libxslt1.1=1.1.45-0.1'
 if [ -n "$DOWNLOAD_ONLY" ]; then
     cd "$DOWNLOAD_ONLY"
-    apt-get download "$@" "$URIPARSER"
+    apt-get download "$@" "$URIPARSER" "$XSLT"
     echo "Pinned packages downloaded: $DOWNLOAD_ONLY"
     exit 0
 fi
@@ -56,9 +57,12 @@ if [ -n "${DENWAMATE_DEBS:-}" ]; then
 else
     mkdir -p "$DOWNLOADS"
     cd "$DOWNLOADS"
-    # The private Asterisk binary needs this shared library if it is not installed.
+    # The private Asterisk binary needs these shared libraries if they are not installed.
     if ! ldconfig -p | grep -q 'liburiparser.so.1 '; then
         set -- "$@" "$URIPARSER"
+    fi
+    if ! ldconfig -p | grep -q 'libxslt.so.1 '; then
+        set -- "$@" "$XSLT"
     fi
     apt-get download "$@"
 fi
@@ -68,6 +72,9 @@ for package in asterisk_*.deb asterisk-modules_*.deb rustc-1.93_*.deb libstd-rus
 done
 if ! ldconfig -p | grep -q 'liburiparser.so.1 '; then
     for package in liburiparser1_*.deb; do dpkg-deb -x "$package" "$RUNTIME"; done
+fi
+if ! ldconfig -p | grep -q 'libxslt.so.1 '; then
+    for package in libxslt1.1_*.deb; do dpkg-deb -x "$package" "$RUNTIME"; done
 fi
 LD_LIBRARY_PATH="$LIB" "$RUNTIME/usr/sbin/asterisk" -V
 LD_LIBRARY_PATH="$LIB" "$RUNTIME/usr/lib/rust-1.93/bin/rustc" --version

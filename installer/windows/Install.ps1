@@ -102,7 +102,7 @@ try {
     $scripts = WslPath (Join-Path $InstallRoot 'wsl')
     $receipt.wsl_scripts = $scripts
 
-    $envs = 'DENWAMATE_PRIVATE="' + $private + '"'
+    $envs = 'DENWAMATE_PRIVATE="' + $private + '" DENWAMATE_BRIDGE="' + $app + '/.denwamate/bridge"'
     if ($DisableHeadsetSwitch) { $envs += ' DENWAMATE_HEADSET_SWITCH=0' }
     $portArg = ''
     if ($Port -ne 8765) { $portArg = ' --port ' + $Port }

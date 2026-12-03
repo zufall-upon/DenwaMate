@@ -13,9 +13,11 @@ import copy
 from collections import deque
 import hashlib
 import json
+import os
 from pathlib import Path
 import queue
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -39,6 +41,25 @@ from speech_media import ClipCycle, load_clip
 
 WEB = lab.ROOT / "web"
 _UNCONFIRMED_COMPILERS = []
+
+
+def prebuilt_bridge():
+    """An installer-provided bridge built from this exact src/main.rs, if any.
+
+    A fresh Ubuntu has no C toolchain for rustc to link with. The installer
+    ships a bridge built from the same source; a stale or unlabelled binary
+    is ignored and the bridge is compiled as before.
+    """
+    path = os.environ.get("DENWAMATE_BRIDGE")
+    if not path:
+        return None
+    binary = Path(path)
+    try:
+        label = Path(path + ".source-sha256").read_text(encoding="ascii").strip()
+        source = hashlib.sha256((lab.ROOT / "src/main.rs").read_bytes()).hexdigest()
+    except (OSError, UnicodeError):
+        return None
+    return binary if label == source and binary.is_file() else None
 
 
 def compiler_workspace_held(directory):
@@ -1002,16 +1023,21 @@ class Console:
         self.pending_processes = []
         self.binary = workspace / "bridge"
         try:
-            args = [str(lab.RUSTC), "--edition=2021", str(lab.ROOT / "src/main.rs"), "-o", str(self.binary)]
-            compiler = subprocess.Popen(args, env=lab.ENV)
-            try:
-                code = compiler.wait(timeout=90)
-            except subprocess.TimeoutExpired:
-                _UNCONFIRMED_COMPILERS.append((compiler, workspace))
-                print("compiler exit unconfirmed; held pid=" + str(compiler.pid) + " workspace=" + str(workspace), file=sys.stderr)
-                raise
-            if code:
-                raise subprocess.CalledProcessError(code, args)
+            prebuilt = prebuilt_bridge()
+            if prebuilt is not None:
+                shutil.copyfile(prebuilt, self.binary)
+                self.binary.chmod(0o700)
+            else:
+                args = [str(lab.RUSTC), "--edition=2021", str(lab.ROOT / "src/main.rs"), "-o", str(self.binary)]
+                compiler = subprocess.Popen(args, env=lab.ENV)
+                try:
+                    code = compiler.wait(timeout=90)
+                except subprocess.TimeoutExpired:
+                    _UNCONFIRMED_COMPILERS.append((compiler, workspace))
+                    print("compiler exit unconfirmed; held pid=" + str(compiler.pid) + " workspace=" + str(workspace), file=sys.stderr)
+                    raise
+                if code:
+                    raise subprocess.CalledProcessError(code, args)
         except BaseException:
             self.human.close()
             raise

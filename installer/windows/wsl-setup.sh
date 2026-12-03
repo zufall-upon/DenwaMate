@@ -78,15 +78,17 @@ fi
 DENWAMATE_PRIVATE=$PRIVATE DENWAMATE_RUNTIME=$RUNTIME DENWAMATE_DEBS=$PAYLOAD/linux/debs sh "$APP/tools/setup_poc.sh"
 [ -z "$made_runtime" ] || printf '%s\n' "$ID" > "$RUNTIME/.denwamate-install-id"
 
-# The console compiles this bridge at every start; prove it can here.
+# Prebuilt bridge from the same src/main.rs; the console uses it via DENWAMATE_BRIDGE.
 LIB=$RUNTIME/usr/lib/x86_64-linux-gnu
-CHECK=$(mktemp -d)
-if ! LD_LIBRARY_PATH=$LIB "$RUNTIME/usr/lib/rust-1.93/bin/rustc" --edition=2021 "$APP/src/main.rs" -o "$CHECK/bridge" > "$CHECK/log" 2>&1; then
-    tail -n 20 "$CHECK/log" >&2
-    rm -rf "$CHECK"
-    fail "ブリッジをビルドできません。Cコンパイラが必要です: sudo apt install gcc"
+mkdir -p "$APP/.denwamate"
+cp "$PAYLOAD/linux/bridge" "$PAYLOAD/linux/bridge.source-sha256" "$APP/.denwamate/"
+chmod 755 "$APP/.denwamate/bridge"
+[ "$(sha256sum "$APP/src/main.rs" | cut -d ' ' -f 1)" = "$(cat "$APP/.denwamate/bridge.source-sha256")" ] ||
+    fail "同梱ブリッジのソースが一致しません。"
+if ldd "$APP/.denwamate/bridge" | grep -q 'not found'; then
+    ldd "$APP/.denwamate/bridge" >&2
+    fail "ブリッジに必要な共有ライブラリが不足しています。"
 fi
-rm -rf "$CHECK"
 MISSING=$(LD_LIBRARY_PATH=$LIB ldd "$RUNTIME/usr/sbin/asterisk" | grep 'not found' || true)
 if [ -n "$MISSING" ]; then
     echo "$MISSING" >&2
