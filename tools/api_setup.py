@@ -1086,7 +1086,9 @@ class TrialSetup:
                                 return GeminiLiveAdapter.connect_authorized(**kw)
                             adapter = live_trial.OpenAILiveAdapter.connect_authorized(**kw)
                             if private_budget is not None:
-                                adapter.configure_private_services(kw['api_key'], private_budget)
+                                # Normal phone proxy reviews outward words as text only.
+                                adapter.configure_private_services(kw['api_key'], private_budget,
+                                    allow_sideband=mode != api_budget.PHONE_USER_OPERATION)
                             return adapter
                         return connector(**kw)
                     if connector is None:

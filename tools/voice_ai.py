@@ -855,6 +855,8 @@ class OpenAILiveAdapter:
         self.private_proxy_proposal = None
         self.private_proxy_enabled = False
         self.review_private_proposals = False
+        # Audio review of reflected Live output; off on the normal entries.
+        self.review_private_audio = False
         self.private_output_pending = False
         # Installed only by a separately admitted application-side Responses
         # capability. The ordinary Live connector does not provide one.

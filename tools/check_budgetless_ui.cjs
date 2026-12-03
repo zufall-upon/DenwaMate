@@ -103,7 +103,7 @@ assert(html.indexOf('id="call-panel"') < html.indexOf('class="conversation-and-i
   "private controls must remain beside conversation, inside the call panel, not in settings");
 const privatePanel = html.match(/<section id="private-proxy"[\s\S]*?<\/section>/)[0];
 assert.match(privatePanel, /外部に送信.*追加料金/);
-assert.match(privatePanel, /私的事情を話さないことは未検証/);
+assert.match(privatePanel, /本人の原文は通話中のAIに渡さず/);
 assert.match(privatePanel, /未送出.*送信済み処理の取消は確認できず.*送出済み音声は取り消せません/);
 assert.doesNotMatch(privatePanel, /試作|観測用接続/);
 assert.match(html, /合計最大4回/);

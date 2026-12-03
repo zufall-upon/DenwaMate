@@ -370,17 +370,18 @@ class IncomingConsole(app.Console):
                   "revision": None, "state": "unavailable", "held": True, "uncertain": False,
                   "media_sent": False,
                   "reflected_audio_after_dispatch": False,
+                  "direct": bool(available and peer.ai.review_private_proposals and not peer.ai.review_private_audio),
                   "recovery_capable": bool(available and getattr(peer, 'reflection_selected', False) and
                                            getattr(peer, 'reflection', None) is not None and
                                            not peer.reflection.stopped.is_set())}
-        if available and peer.ai.review_private_proposals and not result['recovery_capable']:
+        if available and peer.ai.review_private_audio and not result['recovery_capable']:
             result['available'] = False
         if not result['available'] or call["bridge"].poll() is not None:
             return result
         try:
             parts = lab.send_control(call["control_port"], "RPROXYSTATUS " + self.reception_identity).split(":")
             if (len(parts) not in {5, 6} or parts[0] != "proxy" or parts[2] not in
-                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "failed", "cancelled", "uncertain", "waiting", "reviewing", "not-sent", "media-sent", "frozen"} or
+                    {"idle", "pending", "sent", "ready", "requested", "holding", "clarify", "failed", "cancelled", "uncertain", "waiting", "reviewing", "not-sent", "media-sent", "frozen", "resumed"} or
                     parts[3] not in {"0", "1"} or parts[4] not in {"0", "1"} or
                     (len(parts) == 6 and parts[5] not in {"0", "1"})):
                 raise ValueError("invalid proxy state")
@@ -413,7 +414,7 @@ class IncomingConsole(app.Console):
             prefix = self.reception_identity + " "
             control = lambda value: lab.send_control(call["control_port"], value)
             if action in {"proxy-stage", "proxy-send"}:
-                if adapter.review_private_proposals and not self.proxy_status(call, peer)['recovery_capable']:
+                if adapter.review_private_audio and not self.proxy_status(call, peer)['recovery_capable']:
                     raise ValueError("private review unavailable")
                 if action == "proxy-send" and (adapter._pending_reception or
                         any(state["response"] is not None for state in adapter.delegations.values())):
@@ -495,7 +496,8 @@ class IncomingConsole(app.Console):
                     if self.call is not call or self.cancel.is_set() or self.reception_identity != identity:
                         return
                     state = self.proxy_status(call, call['ai'])
-                    if state['revision'] != revision or state['state'] != 'sent' or not state['recovery_capable']:
+                    if (state['revision'] != revision or state['state'] != 'sent' or
+                            (adapter.review_private_audio and not state['recovery_capable'])):
                         return
                     directives = list(self._proxy_private_context)
                 speech = proposal['speech']
@@ -854,6 +856,14 @@ class IncomingConsole(app.Console):
             missing_reminded_turn = [None]
             def observe_with_confirmation_reminder(event):
                 ai._observe_transcript(event)
+                if (event.kind == 'caller_text' and not event.received_after_gate and
+                        ai.ai.review_private_proposals and not ai.ai.review_private_audio):
+                    # A failed, cancelled or interrupted instruction must not
+                    # leave the AI silent: the caller speaking resumes replies.
+                    try:
+                        lab.send_control(control_port, "RPROXYRESUME " + identity)
+                    except (OSError, ValueError, UnicodeError):
+                        pass
                 if event.kind != 'caller_text' or event.received_after_gate or ai.ai.delegation_mode != 'responses':
                     return
                 with ai.lock:
@@ -1410,14 +1420,14 @@ class IncomingConsole(app.Console):
                 try:
                     if recovering:
                         reflected.begin(revision, args['speech'], context, control, review,
-                                        ai.ai.record_written_proxy if ai.ai.review_private_proposals else None)
+                                        ai.ai.record_written_proxy if ai.ai.review_private_audio else None)
                     with ai.ai._transcript_lock:
                         if ai.ai._audio_gated or ai.ai.state != "active":
                             raise ValueError("AI segment retired")
                         if lab.send_control(control_port, f"RPROXYDISPATCH {identity} {revision}") != "proxy:dispatching":
                             raise ValueError("private proxy dispatch rejected")
                         dispatching = True
-                        if ai.ai.review_private_proposals:
+                        if ai.ai.review_private_audio:
                             ai.ai.private_output_pending = True
                         ai.ai.send({"type": "session.commentary.append", "event_id": "proxy_" + uuid.uuid4().hex,
                                      "delegation_id": None, "content": args["speech"]})
@@ -2181,6 +2191,9 @@ permit=127.0.0.1/255.255.255.255
                 lab.check(ai.reflection is not None and not ai.reflection.stopped.is_set(), 'reflected Live route unavailable')
                 lab.check(lab.send_control(control_port, 'RPROXYREFLECT ' + self.reception_identity) == 'proxy:reflected',
                           'reflected Live route binding failed')
+            elif ai.ai.review_private_proposals and not ai.ai.review_private_audio:
+                lab.check(lab.send_control(control_port, 'RPROXYDIRECT ' + self.reception_identity) == 'proxy:direct',
+                          'private proxy route binding failed')
             with self.lock:
                 self.call = {**self.resources, "caller": None, "incoming": True, "endpoint": endpoint,
                              "call_record_id": self.call_record_id, "mock_transport": self.transport_mode(),
@@ -2722,10 +2735,15 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             adapters.append(adapter)
             adapter.managed_response_stop = managed_stop
             if private_budget is not None:
+                # The normal entries review the outward words as text only. On
+                # the real API, reflected-audio review held nearly every segment
+                # (transcript deltas do not cover every voiced frame), so the
+                # AI went silent. Live never receives the private instruction.
                 adapter.configure_private_services(api_key, private_budget, managed_stop,
-                                                   allow_sideband=connector_kind != 'injected-test')
+                                                   allow_sideband=connector_kind != 'injected-test' and
+                                                   not (normal_phone or browser_user_operation))
             if (normal_phone or browser_user_operation) and args.incoming_private_proxy:
-                if not callable(adapter.private_reflection_connect) or not callable(adapter.private_response_create):
+                if not callable(adapter.private_response_create):
                     raise ValueError('private review route unavailable')
                 adapter.review_private_proposals = True
             del api_key

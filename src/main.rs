@@ -109,6 +109,7 @@ struct Session {
     proxy_tainted: bool,
     proxy_dispatched: bool,
     proxy_reflected: bool,
+    proxy_direct: bool,
     proxy_candidate_last: u64,
     proxy_candidate: Option<ProxyCandidate>,
     proxy_pcm_sent: bool,
@@ -162,7 +163,7 @@ impl Session {
             semantic_context_version: 0,
             proxy_revision: 0, proxy_state: "idle", proxy_text: None,
             proxy_held: false, proxy_tainted: false, proxy_dispatched: false,
-            proxy_reflected: false, proxy_candidate_last: 0, proxy_candidate: None, proxy_pcm_sent: false,
+            proxy_reflected: false, proxy_direct: false, proxy_candidate_last: 0, proxy_candidate: None, proxy_pcm_sent: false,
             caller_fragments: VecDeque::new(), caller_evicted_sequence: None, reception_calls: HashMap::new(), input: VecDeque::new(),
             output: [VecDeque::new(), VecDeque::new()], output_tags: [VecDeque::new(), VecDeque::new()],
             output_tracking: false, output_receipts: HashMap::new(), output_receipt_order: VecDeque::new(),
@@ -476,8 +477,28 @@ impl Session {
         if self.reception_frozen || self.human || self.stopping || !self.media_available || !self.identity_authorized {
             return "error:frozen".into();
         }
+        if p[0] == "RPROXYDIRECT" && p.len() == 4 {
+            // Normal entry: Live only ever receives reviewed outward words, so
+            // later instructions may be dispatched without an audio review.
+            if self.proxy_reflected || self.proxy_direct || self.proxy_state != "idle" || self.proxy_held {
+                return "error:state".into();
+            }
+            self.proxy_direct = true;
+            return "proxy:direct".into();
+        }
+        if p[0] == "RPROXYRESUME" && p.len() == 4 {
+            // Direct mode only: the caller spoke after a failed, cancelled or
+            // interrupted instruction, so ordinary replies may play again.
+            if !self.proxy_direct || !self.proxy_held ||
+                !matches!(self.proxy_state, "failed" | "cancelled" | "uncertain" | "clarify") {
+                return "error:state".into();
+            }
+            self.proxy_held = false;
+            self.proxy_state = "resumed";
+            return "proxy:resumed".into();
+        }
         if p[0] == "RPROXYREFLECT" && p.len() == 4 {
-            if self.proxy_reflected || self.proxy_state != "idle" || self.proxy_held {
+            if self.proxy_reflected || self.proxy_direct || self.proxy_state != "idle" || self.proxy_held {
                 return "error:state".into();
             }
             self.proxy_reflected = true;
@@ -582,7 +603,7 @@ impl Session {
                 ("RPROXYAPPLY", 6) if self.proxy_state == "sent" => {
                     // A new private interpretation may finish even while old
                     // Live output is uncertain. Do not reopen the media gate.
-                    if p[5] == "say" && self.proxy_tainted && !self.proxy_reflected {
+                    if p[5] == "say" && self.proxy_tainted && !self.proxy_reflected && !self.proxy_direct {
                         self.proxy_state = "waiting";
                         return "proxy:waiting".into();
                     }
@@ -593,7 +614,8 @@ impl Session {
                     self.proxy_state = "failed";
                     return "proxy:failed".into();
                 }
-                ("RPROXYDISPATCH", 5) if self.proxy_state == "ready" && (!self.proxy_tainted || self.proxy_reflected) && (!self.proxy_dispatched || self.proxy_reflected) => {
+                ("RPROXYDISPATCH", 5) if self.proxy_state == "ready" && (!self.proxy_tainted || self.proxy_reflected || self.proxy_direct) &&
+                    (!self.proxy_dispatched || self.proxy_reflected || self.proxy_direct) => {
                     // Mark before attempting the outward send: a lost reply or
                     // transport error is not proof that Live received nothing.
                     self.proxy_dispatched = true;
@@ -605,7 +627,7 @@ impl Session {
                     self.proxy_state = "reviewing";
                     return "proxy:reviewing".into();
                 }
-                ("RPROXYRELEASE", 5) if self.proxy_state == "ready" && self.proxy_dispatched && !self.proxy_tainted => {
+                ("RPROXYRELEASE", 5) if self.proxy_state == "ready" && self.proxy_dispatched && (!self.proxy_tainted || self.proxy_direct) => {
                     self.proxy_state = "requested";
                     self.proxy_held = false;
                     return "proxy:requested".into();
@@ -2041,6 +2063,39 @@ mod tests {
         assert_eq!(wait.command(&format!("RPROXYRELEASE {id} 1")), "error:state");
         assert_eq!(wait.command(&format!("RPROXYSET {id} 1 {}", hex_encode("訂正"))), "proxy:pending:2");
         assert!(wait.proxy_tainted);
+    }
+
+    #[test]
+    fn private_proxy_direct_mode_releases_every_reviewed_instruction() {
+        let mut s = Session::new();
+        s.strict_identity = true;
+        let id = "12345678-1234-1234-1234-123456789abc 3 87654321-4321-4321-4321-cba987654321";
+        assert_eq!(s.command(&format!("RINIT {id}")), "reception:ready");
+        assert_eq!(s.command(&format!("RPROXYDIRECT {id}")), "proxy:direct");
+        assert_eq!(s.command(&format!("RPROXYREFLECT {id}")), "error:state");
+        for revision in [0u64, 2] {
+            assert_eq!(s.command(&format!("RPROXYSET {id} {revision} {}", hex_encode("指示"))), format!("proxy:pending:{}", revision + 1));
+            assert!(s.proxy_held);
+            assert!(s.command(&format!("RPROXYREASON {id} {}", revision + 1)).starts_with("proxy:sent:"));
+            assert_eq!(s.command(&format!("RPROXYAPPLY {id} {} say", revision + 1)), "proxy:ready");
+            assert_eq!(s.command(&format!("RPROXYDISPATCH {id} {}", revision + 1)), "proxy:dispatching");
+            assert_eq!(s.command(&format!("RPROXYRELEASE {id} {}", revision + 1)), "proxy:requested");
+            assert!(!s.proxy_held);
+            if revision == 0 {
+                assert_eq!(s.command(&format!("RPROXYCANCEL {id} 1")), "proxy:uncertain:2");
+                assert!(s.proxy_held && s.proxy_tainted);
+                assert_eq!(s.command(&format!("RPROXYRESUME {id}")), "proxy:resumed");
+                assert!(!s.proxy_held);
+                assert_eq!(s.command(&format!("RPROXYRESUME {id}")), "error:state");
+            }
+        }
+        assert_eq!(s.command(&format!("RPROXYHOLD {id} 3")), "proxy:uncertain:4");
+        let mut reflected = Session::new();
+        reflected.strict_identity = true;
+        assert_eq!(reflected.command(&format!("RINIT {id}")), "reception:ready");
+        assert_eq!(reflected.command(&format!("RPROXYSET {id} 0 {}", hex_encode("指示"))), "proxy:pending:1");
+        assert_eq!(reflected.command(&format!("RPROXYCANCEL {id} 1")), "proxy:cancelled:2");
+        assert_eq!(reflected.command(&format!("RPROXYRESUME {id}")), "error:state");
     }
 
     #[test]

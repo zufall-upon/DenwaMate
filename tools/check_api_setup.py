@@ -1515,7 +1515,7 @@ if __name__ == "__main__":
                     self.assertIn('追加費用も含めた確認と明示許可が必要', html)
                     self.assertIn('ブラウザー発信の費用は本人がアプリ外で管理します', html)
                     self.assertIn('AIへの指示は外部に送信され、追加料金が生じる場合があります', html)
-                    self.assertIn('取消後の復帰や相手の聴取、AIが私的事情を話さないことは未検証', html)
+                    self.assertIn('相手の聴取や言い回しの正確さは未確認', html)
                     self.assertIn('実APIでの復帰は未検証', html)
                     self.assertIn('観測用接続を1本追加', html)
                     self.assertIn('id="api-cost-text"', html)
