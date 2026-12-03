@@ -19,7 +19,15 @@ function Stop-Install([string]$message) {
     Write-Host $message -ForegroundColor Red
     exit 1
 }
-function Hash([string]$path) { (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant() }
+# .NET directly: Get-FileHash is unavailable when Windows PowerShell inherits
+# PowerShell 7's module path (for example when started from a pwsh terminal).
+function Hash([string]$path) {
+    $stream = [IO.File]::OpenRead($path)
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { return (-join ($sha.ComputeHash($stream) | ForEach-Object { $_.ToString('x2') })) } finally { $sha.Dispose() }
+    } finally { $stream.Dispose() }
+}
 function WslPath([string]$path) {
     $converted = & wsl.exe -d $Distro -e wslpath -a $path
     if ($LASTEXITCODE -or !$converted) { throw "WSLのパスに変換できません: $path" }
