@@ -11282,7 +11282,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 peer.primary_started.wait.return_value = primary
                 peer.startup_ready.wait.return_value = sideband
                 self.assertEqual(trial.wait_for_peer_startup(peer), primary and sideband)
-                peer.primary_started.wait.assert_called_once_with(2)
+                peer.primary_started.wait.assert_called_once_with(trial.PRIMARY_STARTUP_WAIT_SECONDS)
                 if primary: peer.startup_ready.wait.assert_called_once_with(2)
                 else: peer.startup_ready.wait.assert_not_called()
                 self.assertEqual(diagnostic.snapshot()['failure'], expected)
@@ -11292,6 +11292,35 @@ class IncomingAcceptanceTests(unittest.TestCase):
         peer.startup_ready.wait.return_value = False
         self.assertFalse(trial.wait_for_peer_startup(peer))
         self.assertEqual(diagnostic.snapshot()['failure'], 'timeout')
+        peer.startup_ready.wait.assert_called_once_with(trial.PRIMARY_STARTUP_WAIT_SECONDS)
+
+    def test_slow_session_started_still_starts_the_answered_call(self):
+        # The failed real call sent session.start and saw no ack within 2 s.
+        transport = app.MockLiveTransport()
+        original_send = transport.send
+        timers = []
+        def send(value):
+            if json.loads(value)['type'] == 'session.start':
+                timer = threading.Timer(3.0, lambda: transport.emit(
+                    {'type': 'session.started', 'session': {'id': 'slow-start'}}))
+                timers.append(timer)
+                timer.start()
+                return
+            return original_send(value)
+        transport.send = send
+        adapter = app.OpenAILiveAdapter(transport)
+        peer = app.LiveMediaPeer(adapter_factory=lambda: adapter, wait_started=False,
+                                 backend_model='gpt-6-luna', live_greeting=False)
+        try:
+            started = time.monotonic()
+            self.assertTrue(trial.wait_for_peer_startup(peer))
+            self.assertGreater(time.monotonic() - started, 2.5)
+            self.assertEqual(peer.ai.state, 'active')
+            self.assertTrue(peer.active and peer.route_error is None)
+            self.assertIsNone(peer.ai.startup_diagnostic.snapshot()['failure'])
+        finally:
+            peer.close()
+            for timer in timers: timer.join()
 
     def test_short_private_incoming_deadlines_include_admission_and_gate_startup(self):
         args = live_trial.parser().parse_args(self.live_arguments())

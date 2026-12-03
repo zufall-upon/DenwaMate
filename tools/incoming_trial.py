@@ -97,17 +97,23 @@ def callback_in_caller_quote(value, quote):
     return observed == value
 
 
+# Real phone calls acknowledged session.start in 0.9-1.4 s and then once not
+# within 2 s; the call had already been answered. Wait longer than that
+# observed spread before abandoning the only connection for this call.
+PRIMARY_STARTUP_WAIT_SECONDS = 8
+
+
 def wait_for_peer_startup(peer):
     """Bound primary start and the one optional attachment separately."""
     if getattr(peer, 'reflection_selected', False):
-        if not peer.primary_started.wait(2):
+        if not peer.primary_started.wait(PRIMARY_STARTUP_WAIT_SECONDS):
             peer.ai.startup_diagnostic.fail(code='primary_start_timeout')
             return False
         if not peer.startup_ready.wait(2):
             peer.ai.startup_diagnostic.fail(code='sideband_start_timeout')
             return False
         return True
-    if not peer.startup_ready.wait(2):
+    if not peer.startup_ready.wait(PRIMARY_STARTUP_WAIT_SECONDS):
         peer.ai.startup_diagnostic.fail(code='timeout')
         return False
     return True
