@@ -347,6 +347,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
         caller.external_lock = threading.RLock()
         caller.source, caller.external_attached = "external-pcm", True
         caller.external_gated, caller.external_failed, caller.fixed_closing = False, False, None
+        caller.phone_closing_ack = False
         token = caller.request_fixed_closing()
         self.assertFalse(caller.fixed_closing_reply(token, "played"))
         self.assertEqual(caller.fixed_closing_message(), {"type": "fixed-closing", "token": token})
@@ -6214,7 +6215,10 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertIs(console.call, call)
                     self.assertTrue(peer.active)
                     self.assertEqual(console.endpoint["owner"], "ai")
-                    self.assertIn("交代の準備に失敗", driver.text("#mode-tag"))
+                    if via_ui:
+                        # The CLI runner serves no /setup, so the page rightly
+                        # leads with the missing settings connection there.
+                        self.assertIn("交代の準備に失敗", driver.text("#mode-tag"))
                     self.assertIn("ローカル試験connector",
                                   driver.js("return document.querySelector('#mode-notice').textContent"))
                     self.assertIn("ローカル試験connector",
@@ -6740,7 +6744,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                           } catch (error) { return error.name + ': ' + error.message; }
                         """)
                         self.assertEqual(projected, 'ok')
-                        lab.wait_for(lambda: "次の受付を待っています" in driver.text("#journey-state"), 5,
+                        lab.wait_for(lambda: "次の会話を始められます" in driver.text("#journey-state"), 5,
                                      "fictional next-waiting projection not rendered")
                         self.assertFalse(driver.js("return document.querySelector('#beginner-start').hidden"))
                         self.assertFalse(driver.js("return document.querySelector('#beginner-results').hidden"))
@@ -8537,6 +8541,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     self.assertIsNone(console.reception_finish_request)
             console.backend_model = None
             self.assertEqual(peer.ai.delegation_mode, 'responses')
+            # Confirmation reminders are sent at most once per 4 s; let the
+            # window opened by the contrary recaps above pass first.
+            time.sleep(4.1)
             reminders = sum(c.get("event_id", "").startswith("reception_reminder_") for c in commands)
             answer = "はい、架空の内容で問題ありません、それでお願いします"
             answer_parts = ['はい', '、架', '空', 'の', '内容で', '問題', 'ありません', '、それ', 'で', 'お願いします']
@@ -11122,7 +11129,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
         from api_setup import TrialSetup
         from check_api_setup import settings
         setup = TrialSetup(Mock(), connector=lambda **_: None, key_store=Mock(), budget_ledger=Mock())
-        setup.prepare('owner', settings(model='gpt-live-1', voice='harema', backend_model='gpt-6-luna',
+        setup.prepare('owner', settings(model='gpt-live-1.1', voice='harema', backend_model='gpt-6-luna',
             elapsed=0, usage=0, source='external-pcm', external_audio_consent=True,
             managed_audio=False, browser_audio=True, budget_mode='browser-user-operation',
             external_cost_confirmed=True))
@@ -12240,7 +12247,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 driver.js("document.querySelector('#history-list details').open=true;return true")
                 self.assertIn('架空の春野でよろしいですか', driver.text('#history-list'))
                 self.assertIn('架空の春野で合っています', driver.text('#history-list'))
-                self.assertIn('受聴の証明ではありません', driver.text('#history-list'))
+                self.assertIn('相手の聴取を証明しません', driver.text('#history-list'))
                 legacy = [{'id': 'old-browser-fixture', 'observedAt': 'fixture-time', 'summary': '以前のブラウザ履歴'},
                           {'id': console.call_record_id, 'observedAt': 'fixture-time', 'summary': '重複する古い画面結果'}]
                 driver.js("localStorage.setItem('denwamate.reception-history.v1', " + json.dumps(json.dumps(legacy, ensure_ascii=False)) + ");return true")
@@ -12608,11 +12615,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 self.assertIn('受付中・通話終了は未確認', active_label)
                 self.assertNotIn('通話の終了を記録', active_label)
                 driver.js('showWorkspace("history");document.querySelector(' + json.dumps(active_selector + ' > details') +
-                          ').open=true;document.querySelector(' + json.dumps(active_selector + ' details details') + ').open=true;return true')
+                          ').open=true;document.querySelectorAll(' + json.dumps(active_selector + ' details details') + ').forEach(d=>d.open=true);return true')
                 semantic_text = driver.text(active_selector)
                 self.assertIn('確認対象の値: ' + active_ui['fields']['name']['value'], semantic_text)
                 self.assertIn('AIの確認内容（AIの解釈）: 直前に整理した氏名', semantic_text)
-                self.assertIn('AIによる意味の判断（音声の送出・相手の聴取は未検証）', semantic_text)
+                self.assertIn('確認方法: AIによる意味の判断', semantic_text)
                 self.assertNotIn('AIの確認文（生成文字）: 直前に整理した氏名', semantic_text)
                 self.assertNotIn('送出区間: null', semantic_text)
                 self.assertTrue(driver.js('showWorkspace("history");const e=document.querySelector(' +
