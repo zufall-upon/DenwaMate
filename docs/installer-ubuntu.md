@@ -56,6 +56,8 @@ sh installer/ubuntu/install.sh \
 
 ### 導入時にすること
 
+- 途中で失敗した場合や Ctrl+C で中断した場合は、**この回に作ったもの(導入先・新規の私的領域・Python環境・desktop entry)だけを自動で取り消す**。原因を直してそのまま再実行できる。既存の内容は消さない。
+
 1. リポジトリの **git archive 相当**を導入先へ展開。`tools/ web/ fixtures/ src/ docs/`
    等の実行に必要な追跡ファイルを展開し、`.git`・私的情報・未追跡物は含めない。
    `git` があれば `git archive HEAD` を使う。git が無い/非gitなら tar-copy にfallback

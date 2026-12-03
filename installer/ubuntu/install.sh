@@ -156,6 +156,38 @@ fi
 # above by requiring empty PREFIX).
 
 # ---------------------------------------------------------------------------
+# Undo this run's own changes if anything below fails or is interrupted, so a
+# failed install can simply be retried. Pre-existing content is never removed.
+# ---------------------------------------------------------------------------
+MADE_PREFIX= MADE_PRIVATE= MADE_SORTE_ENV= MADE_LOGS= MADE_VENV= MADE_APPS_DIR= MADE_DESKTOP= INSTALLED=
+[ -e "$PREFIX" ] || MADE_PREFIX=1
+[ -e "$PRIVATE" ] || MADE_PRIVATE=1
+[ -e "$SORTE_ENV" ] || MADE_SORTE_ENV=1
+[ -e "$PRIVATE/logs" ] || MADE_LOGS=1
+[ -e "$APPS_DIR" ] || MADE_APPS_DIR=1
+cleanup() {
+    [ -z "$INSTALLED" ] || return 0
+    echo "$PROG: install did not complete; undoing this run's changes" >&2
+    [ -z "$MADE_DESKTOP" ] || rm -f "$DESKTOP_FILE"
+    [ -z "$MADE_APPS_DIR" ] || rmdir "$APPS_DIR" 2>/dev/null || true
+    if [ -n "$MADE_PRIVATE" ]; then
+        rm -rf "$PRIVATE"
+    else
+        [ -z "$MADE_VENV" ] || rm -rf "$VENV"
+        [ -z "$MADE_SORTE_ENV" ] || rm -rf "$SORTE_ENV"
+        [ -z "$MADE_LOGS" ] || rmdir "$PRIVATE/logs" 2>/dev/null || true
+    fi
+    if [ -n "$MADE_PREFIX" ]; then
+        rm -rf "$PREFIX"
+    elif [ -d "$PREFIX" ]; then
+        # The prefix was an existing empty directory: empty it again.
+        find "$PREFIX" -mindepth 1 -delete 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM HUP
+
+# ---------------------------------------------------------------------------
 # Track created artifacts
 # ---------------------------------------------------------------------------
 CREATED_TMP="$PREFIX/.install-created.tmp"
@@ -210,6 +242,7 @@ done
 # Prepare Python environment at $DENWAMATE_PRIVATE/.sortie-env/python
 #   python3 -m venv --system-site-packages ... + websockets==15.0.1
 # ---------------------------------------------------------------------------
+MADE_VENV=1
 "$PYTHON" -m venv --system-site-packages "$VENV"
 [ -x "$VENV/bin/python" ] || die "venv python missing: $VENV/bin/python"
 
@@ -273,6 +306,7 @@ printf '%s\t%s\n' file "$LOGFILE" >> "$CREATED_TMP"
 # ---------------------------------------------------------------------------
 if [ "$DESKTOP" -eq 1 ]; then
     mkdir -p "$APPS_DIR"
+    MADE_DESKTOP=1
     {
         printf '[Desktop Entry]\n'
         printf 'Type=Application\n'
@@ -344,6 +378,7 @@ with open(receipt, "w", encoding="utf-8") as fh:
 PY
 
 rm -f "$CREATED_TMP"
+INSTALLED=1
 
 # ---------------------------------------------------------------------------
 # Done
