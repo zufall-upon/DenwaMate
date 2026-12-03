@@ -10,6 +10,7 @@ started = time.monotonic()
 ROOT = Path(__file__).resolve().parents[1]
 EXPECTED = {
     "README.md",
+    "docs/requirements-map.md",
     "docs/vision-and-scope.md",
     "docs/architecture.md",
     "docs/phase-1-plan.md",
@@ -33,7 +34,7 @@ for name in sorted(EXPECTED):
     documents[name] = text
     if not text.startswith("# ") or not text.endswith("\n"):
         errors.append(f"見出しまたは末尾改行: {name}")
-    if "2026-11-10" not in text:
+    if name != "README.md" and "2026-11-10" not in text:
         errors.append(f"基準日なし: {name}")
     fences = re.findall(r"^```.*$", text, flags=re.MULTILINE)
     if len(fences) % 2:
@@ -77,9 +78,9 @@ for name, text in documents.items():
                 errors.append(f"明示アンカーなし: {name}: {destination}")
         link_count += 1
 
-readme = documents.get("README.md", "")
+requirements = documents.get("docs/requirements-map.md", "")
 for number in range(1, 12):
-    if not re.search(rf"^\| R{number} \|", readme, re.MULTILINE):
+    if not re.search(rf"^\| R{number} \|", requirements, re.MULTILINE):
         errors.append(f"要求対応表不足: R{number}")
 
 scope = documents.get("docs/vision-and-scope.md", "")
@@ -220,7 +221,7 @@ allowed = EXPECTED | {
     "tools/make_windows_bundle.py", "tools/start_wsl_poc.sh", "tools/budget_transfer.py", "tools/plan_browser_trial.py", "tools/private_browser_short_trial.py",
     "web/index.html", "web/app.js", "web/audio-worklet.js", "web/style.css",
     "docs/images/poc-desktop.png", "docs/images/poc-narrow.png",
-    "docs/images/denwamate-hero.jpg",
+    "docs/images/denwamate-hero.jpg", "docs/images/denwamate-meeting.svg", "docs/images/denwamate-message.svg",
     "docs/images/poc-320.png", "docs/images/poc-speech-ended.png", "docs/images/poc-incoming.png",
     "docs/images/poc-incoming-live-local.png",
     "tools/make_speech_fixtures.py", "tools/speech_media.py", "tools/check_speech_scenario.py",
