@@ -221,7 +221,7 @@ allowed = EXPECTED | {
     "tools/make_windows_bundle.py", "tools/start_wsl_poc.sh", "tools/budget_transfer.py", "tools/plan_browser_trial.py", "tools/private_browser_short_trial.py",
     "web/index.html", "web/app.js", "web/audio-worklet.js", "web/style.css",
     "docs/images/poc-desktop.png", "docs/images/poc-narrow.png",
-    "docs/images/denwamate-hero.jpg", "docs/images/denwamate-history.png", "docs/images/denwamate-meeting.svg", "docs/images/denwamate-message.svg",
+    "docs/images/denwamate-stack.svg", "docs/images/denwamate-hero.jpg", "docs/images/denwamate-history.png", "docs/images/denwamate-meeting.svg", "docs/images/denwamate-message.svg",
     "docs/images/poc-320.png", "docs/images/poc-speech-ended.png", "docs/images/poc-incoming.png",
     "docs/images/poc-incoming-live-local.png",
     "tools/make_speech_fixtures.py", "tools/speech_media.py", "tools/check_speech_scenario.py",

@@ -1,10 +1,14 @@
 # DenwaMate
 
+![AI受付：OpenAI・Gemini／動作環境：Windows＋WSL／スマホ接続：Bluetooth](docs/images/denwamate-stack.svg)
+
 **出られない電話だけ、AIが用件を預かる。**
 
 仕事の手を止められず、スマホに不在着信が一件。留守電はない。急ぎの依頼なのか、明日の予定の話なのか。番号だけでは、今すぐ折り返したほうがいいか分かりません。
 
 DenwaMateは、いつものスマホ番号に後付けするAI電話番です。まずは自分で出られます。出られないときだけAIが相手の名前と用件を聞き、あとで読めるようにPCに残します。
+
+AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えます。APIの利用料は別途かかります。Geminiで電話を受けるには、課金を設定したプロジェクトのキーが必要です。
 
 ![仕事机で鳴るスマホ。架空の受付例：青木さんから「明日の打ち合わせ、15時にずらせますか？」](docs/images/denwamate-hero.jpg)
 
@@ -32,8 +36,9 @@ DenwaMateは、いつものスマホ番号に後付けするAI電話番です。
 
 代弁は初期設定ではオフ。OpenAI利用時に選べ、次にAIが応答する1通話だけに使えます。
 
-## 利用に必要なもの・配布状況
+## 仕組みと動作環境
 
-スマホ受付には、Bluetooth対応のWindows PCとWSLを使います。新しい電話番号は不要で、追加のUSBドングルなしで利用できます。AI受付には自分のOpenAIまたはGeminiのAPIキーを使い、利用料は別途かかります（Geminiは有料枠のキーが必要です）。
+- **Windows＋Bluetooth**：いつものスマホとPCをBluetoothでつなぎ、[Windowsの通話ワーカー](tools/windows_phone/worker.cpp)が着信と通話音声を扱います。追加のUSBドングルは不要です。
+- **WSL＋ブラウザー**：WSL側で、設定したAIサービスと音声をやり取りし、[受付履歴](tools/reception_history.py)をこのPCに保存します。名前・用件・会話の文字起こしはブラウザーで読み返せます。
 
-**Windows版・Ubuntu版のインストーラーは準備中です。**
+**配布状況：** Windows版・Ubuntu版のインストーラーは準備中です。
