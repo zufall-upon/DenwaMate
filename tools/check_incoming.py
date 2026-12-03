@@ -5890,7 +5890,8 @@ class IncomingAcceptanceTests(unittest.TestCase):
                      any(c.get("event_id", "").startswith("proxy_") for c in commands),
                      5, "private proposal not applied")
         utterances = [c["content"] for c in commands if c.get("event_id", "").startswith("proxy_")]
-        self.assertEqual(utterances, ["明日17時までにお返事いたします。"])
+        from voice_ai import proxy_speech_request
+        self.assertEqual(utterances, [proxy_speech_request("明日17時までにお返事いたします。")])
         release_first.set()
         lab.wait_for(lambda: console.proxy_slots._value == 4, 5, "late interpretation did not finish")
         self.assertEqual([c["content"] for c in commands if c.get("event_id", "").startswith("proxy_")], utterances)

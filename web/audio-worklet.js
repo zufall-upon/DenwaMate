@@ -13,6 +13,9 @@ class DenwaAudio extends AudioWorkletProcessor {
     this.index = 0;
     this.playPhase = 0;
     this.capturePhase = 0;
+    // Average the microphone over each 8 kHz period instead of picking one
+    // sample: plain decimation folded 4-24 kHz noise into the speech band.
+    this.captureSum = 0; this.captureCount = 0;
     this.input = [];
     this.position = 0;
     this.enabled = true;
@@ -43,12 +46,15 @@ class DenwaAudio extends AudioWorkletProcessor {
     const out = outputs[0][0], mic = inputs[0] && inputs[0][0];
     if (!this.enabled) { out.fill(0); return false; }
     for (let i = 0; i < out.length; i++) {
+      if (this.mode === "microphone" && mic) { this.captureSum += mic[i]; this.captureCount++; }
       this.capturePhase += 8000;
       if (this.capturePhase >= sampleRate) {
         this.capturePhase -= sampleRate;
         if (this.mode !== "listen") {
+        const averaged = this.captureCount ? this.captureSum / this.captureCount : 0;
+        this.captureSum = 0; this.captureCount = 0;
         const v = this.mode === "speech" ? this.clip[this.position++ % this.clip.length] / 32768 :
-          this.mode === "synthetic" ? 0.275 * Math.sin(2 * Math.PI * 900 * this.position++ / 8000) : (mic ? mic[i] : 0);
+          this.mode === "synthetic" ? 0.275 * Math.sin(2 * Math.PI * 900 * this.position++ / 8000) : averaged;
         this.input.push(Math.round(Math.max(-1, Math.min(1, v)) * 32767));
         if (this.input.length === 160) {
           const pcm = Int16Array.from(this.input); this.input = [];

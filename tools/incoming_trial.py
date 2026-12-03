@@ -854,6 +854,9 @@ class IncomingConsole(app.Console):
             # Rust still requires the original question, output and reply.
             reminded_question = [0]
             missing_reminded_turn = [None]
+            # Each caller fragment could re-send both reminders (paired bursts
+            # in a real test); allow each kind at most once per few seconds.
+            reminder_at = {'missing': 0.0, 'confirm': 0.0}
             def observe_with_confirmation_reminder(event):
                 ai._observe_transcript(event)
                 if (event.kind == 'caller_text' and not event.received_after_gate and
@@ -883,6 +886,7 @@ class IncomingConsole(app.Console):
                         missing = (not snapshot or any(snapshot["fields"][field]["state"] == "missing"
                                                        for field in ("name", "purpose")))
                         if (missing and missing_reminded_turn[0] != previous_assistant and self.call and
+                                time.monotonic() - reminder_at['missing'] >= 4.0 and
                                 self.call.get('ai') is ai and self.browser_owner() == 'ai'):
                             with ai.ai._transcript_lock:
                                 if not ai.ai._audio_gated and ai.ai.state == 'active':
@@ -893,6 +897,7 @@ class IncomingConsole(app.Console):
                                             '発話に根拠のない内容や番号を作らないでください。',
                                             'reception_missing_' + uuid.uuid4().hex)
                                         missing_reminded_turn[0] = previous_assistant
+                                        reminder_at['missing'] = time.monotonic()
                                     except (OSError, ValueError, RuntimeError):
                                         ai.ai.delegation_diagnostics.append('missing reception reminder send failed')
                 # The backend decides whether this is a confirmation, a new
@@ -900,7 +905,7 @@ class IncomingConsole(app.Console):
                 if not question_parts:
                     return
                 question_id = question_parts[-1][1]
-                if question_id <= reminded_question[0]:
+                if question_id <= reminded_question[0] or time.monotonic() - reminder_at['confirm'] < 4.0:
                     return
                 with self.lock:
                     if (not self.call or self.call.get('ai') is not ai or self.browser_owner() != 'ai' or
@@ -911,6 +916,7 @@ class IncomingConsole(app.Console):
                         if ai.ai._audio_gated or ai.ai.state != 'active':
                             return
                         reminded_question[0] = question_id
+                        reminder_at['confirm'] = time.monotonic()
                         try:
                             ai.ai.append_instructions(
                                 '直前の確認質問への発信者の返答が終わったら、対象が明確な肯定・訂正・辞退を受付更新へ委譲してください。'
