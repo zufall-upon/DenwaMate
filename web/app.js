@@ -1739,6 +1739,9 @@ const providerDefaults = {
 function selectedProvider() { return $("api-provider").value === "gemini" ? "gemini" : "openai"; }
 function storedProvider() { try { return localStorage.getItem(providerKey) === "gemini" ? "gemini" : "openai"; } catch (_) { return "openai"; } }
 function syncProviderKeyState() { setupKeyState = selectedProvider() === "gemini" ? geminiKeyState : openaiKeyState; }
+// The dropdown's onchange already shows the new provider, so compare with
+// the last applied one, not the current selection.
+let appliedProvider = selectedProvider();
 function applyProvider(provider, persist = true) {
   provider = provider === "gemini" ? "gemini" : "openai";
   const d = providerDefaults[provider];
@@ -1752,7 +1755,10 @@ function applyProvider(provider, persist = true) {
   $("customer-model-voice").textContent = d.text;
   $("beginner-send-note").textContent = d.send;
   $("gemini-paid-label").hidden = provider !== "gemini";
-  $("api-key").value = "";
+  // Clear only on a real switch: a key typed for this provider must reach
+  // the start request instead of silently falling back to the saved key.
+  if (provider !== appliedProvider) $("api-key").value = "";
+  appliedProvider = provider;
   syncProviderKeyState();
   if (persist) { try { localStorage.setItem(providerKey, provider); } catch (_) {} }
 }
