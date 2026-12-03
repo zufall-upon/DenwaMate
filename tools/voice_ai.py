@@ -13,6 +13,8 @@ import hashlib
 import http.client
 import json
 import math
+import os
+from pathlib import Path
 import re
 import socket
 import ssl
@@ -92,7 +94,18 @@ RESPONSES_DELEGATION_POLICY = ("\nDelegation policy:\n"
     "対象を明確に確認する返答は、短い肯定でも単なる相槌と混同しない。\n"
     "Do not generate <|SpawnThinking|> when:\n"
     "- 挨拶、単なる相槌、AIの復唱、不足項目を尋ねるだけのとき。\n"
+    # Real PC test: after each delegation only a bare はい was spoken, then
+    # silence until the whole backend chain finished (10-17 s).
+    "受付更新は記録のための委譲で、相手への返事はその結果を必要としない。委譲するときの最初の応答は『はい』だけにせず、"
+    "受け止めの一言と次に伺うことまでその場で話す（例：『大場様ですね。ご用件をお聞かせください』）。"
+    "受付更新の結果が返っても、相手に新しく伝えることがなければ繰り返して話さない。\n"
     "受付更新の結果を得る前に受付完了を断言しない。")
+# The backend's final output reaches the live conversation as material to say.
+BACKEND_RESULT_POLICY = ("会話担当はすでに相手に応答済みである。最後の出力は相手への発話の材料になるため、"
+    "受付記録の更新だけなら『相手への追加の発話は不要』とだけ書く。相手に新たに伝える必要がある場合だけ、その内容を一文で書く。")
+# Opt in by creating this 0700 directory: content-free event timing per call.
+TIMING_DIRECTORY = Path(os.environ.get('DENWAMATE_PRIVATE', '/home/user/_temp/DenwaMate')) / 'proxy-diag'
+_SAFE_CODE = re.compile(r'[A-Za-z0-9_.-]{1,64}')
 RECEPTION_TOOL = {"type": "function", "name": "record_reception_update",
     "description": "両側の会話と現在の受付情報を意味で理解し、用件・補足・訂正・確認状態を更新する。内容の判断はあなたが行い、アプリは通話・revision・保存を管理する。",
     "parameters": {"type": "object", "properties": {
@@ -872,6 +885,9 @@ class OpenAILiveAdapter:
         self.review_private_proposals = False
         # Audio review of reflected Live output; off on the normal entries.
         self.review_private_audio = False
+        self._timing = deque(maxlen=4000)
+        self._timing_started = time.monotonic()
+        self._timing_audio_at = None
         self.private_output_pending = False
         # Installed only by a separately admitted application-side Responses
         # capability. The ordinary Live connector does not provide one.
@@ -1104,8 +1120,51 @@ class OpenAILiveAdapter:
             safe_error._sideband_failure = (category, status, close_code)
             raise safe_error from None
 
+    def _timing_note(self, *item):
+        timing = getattr(self, '_timing', None)
+        if timing is not None:
+            timing.append((round(time.monotonic() - self._timing_started, 3),) + item)
+
+    def _timing_event(self, kind, event):
+        """Event kinds, nested lifecycle types, error codes and times only."""
+        if kind == 'session.output_audio.delta':
+            now = time.monotonic()
+            if self._timing_audio_at is None or now - self._timing_audio_at > 0.5:
+                self._timing_note('audio-start')
+            self._timing_audio_at = now
+            return
+        detail = None
+        if kind == 'response.event' and isinstance(event.get('event'), dict):
+            nested = event['event']
+            detail = str(nested.get('type'))[:64]
+            if isinstance(nested.get('item'), dict):
+                detail += ':' + str(nested['item'].get('type'))[:32]
+        elif kind == 'error' and isinstance(event.get('error'), dict):
+            detail = ':'.join(v if isinstance(v, str) and _SAFE_CODE.fullmatch(v) else '?'
+                              for v in (event['error'].get('type'), event['error'].get('code')))
+        elif kind in ('session.input_transcript.delta', 'session.output_transcript.delta'):
+            detail = event.get('start_ms') if type(event.get('start_ms')) is int else None
+        self._timing_note('recv', kind if isinstance(kind, str) and _SAFE_CODE.fullmatch(kind) else '?', detail)
+
+    def _write_timing(self):
+        if getattr(self, '_timing_written', False) or not getattr(self, '_timing', None):
+            return
+        self._timing_written = True
+        try:
+            info = os.stat(TIMING_DIRECTORY)
+            if info.st_uid != os.getuid() or info.st_mode & 0o077:
+                return
+            name = TIMING_DIRECTORY / f"live-{time.strftime('%Y%m%d-%H%M%S')}-{id(self):x}.json"
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, 'w', encoding='utf-8') as out:
+                json.dump(list(self._timing), out)
+        except Exception:
+            pass
+
     def send(self, event, *, continuation_context=None):
         kind = event.get('type')
+        if kind != 'session.input_audio.append':
+            self._timing_note('send', kind if isinstance(kind, str) else '?')
         generated = type(kind) is str and kind in md.LIVE_CLIENT_COMMANDS and 'event_id' not in event
         if generated:
             event = {**event, 'event_id': SentLiveCommands.GENERATED_PREFIX + uuid.uuid4().hex}
@@ -1164,7 +1223,7 @@ class OpenAILiveAdapter:
         if backend_model is not None:
             self.delegation_mode = "responses"
             delegation = {"type": "responses", "responses": {"model": backend_model,
-                "instructions": reception_policy(pc_fixed) + reception,
+                "instructions": reception_policy(pc_fixed) + BACKEND_RESULT_POLICY + reception,
                 "tools": [reception_tool], "tool_choice": "auto", "parallel_tool_calls": False,
                 "max_output_tokens": OUTPUT_TOKENS}}
         session = {
@@ -1273,6 +1332,7 @@ class OpenAILiveAdapter:
             if not isinstance(event, dict):
                 raise ValueError("Live event must be a JSON object")
             kind = event.get("type")
+            self._timing_event(kind, event)
             if kind in {"session.input_transcript.delta", "session.output_transcript.delta"}:
                 # Primary output has no binding to released sideband PCM.
                 # Keep arrival/count semantics for history without publishing
@@ -1734,6 +1794,12 @@ class OpenAILiveAdapter:
             self.delegation_diagnostics.append("pending result delivery failed after gate")
 
     def close(self, timeout=2):
+        try:
+            return self._close(timeout)
+        finally:
+            self._write_timing()
+
+    def _close(self, timeout=2):
         with self._close_lock:
             self.stop_audio()
             if self.finalized:
