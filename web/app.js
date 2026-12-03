@@ -561,6 +561,7 @@ function render(s) {
   const proxySelected = proxySelectedAuthoritative === null ?
     (proxySelectedForCall || proxySeenAvailable) : proxySelectedAuthoritative;
   $("private-proxy").hidden = !identity || !proxy || !proxySelected;
+  placePrivateProxy();
   const showStaged = !!(connected && proxySelected && knownStagedProxy(s));
   $("private-proxy-staged").hidden = !showStaged && proxy?.state !== "pending";
   $("private-proxy-staged").textContent = showStaged ?
@@ -1106,10 +1107,22 @@ function placeStopControl() {
   const destination = $(inCall ? "call-end-slot" : inPreparation ? "preparation-stop-slot" : "activity-actions");
   if ($("beginner-stop").parentElement !== destination) destination.append($("beginner-stop"));
 }
+// Both views share one call-bound composer. Don't reparent a focused input
+// on transcript or status updates; doing so interrupts typing.
+function placePrivateProxy() {
+  const panel = $("private-proxy"), card = $("phone-state-card"), conversation = $("conversation");
+  if (document.body.dataset.view === "settings" && document.body.dataset.phoneNormal === "true" &&
+      !card.hidden && !panel.hidden && lastStatus?.state === "mock-ai" && lastStatus.binding?.owner === "ai") {
+    if (card.nextElementSibling !== panel) card.parentElement?.insertBefore(panel, card.nextSibling);
+  } else if (panel.parentElement !== conversation.parentElement) {
+    conversation.parentElement?.insertBefore(panel, conversation);
+  }
+}
 function showWorkspace(view) {
   if (!["reception", "history", "settings"].includes(view)) return;
   if (document.body.dataset.workActive !== "true") document.body.dataset.phoneSetup = "false";
   document.body.dataset.view = view;
+  placePrivateProxy();
   const audioHome = view === "reception" ? $("journey") : $("call-panel");
   const audioBefore = view === "reception" ? $("recent-reception") : document.querySelector("#call-panel .media-details");
   if (audioHome.insertBefore && audioBefore) audioHome.insertBefore($("human-audio"), audioBefore);
@@ -2175,6 +2188,7 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("api-check").textContent = "設定を確認（通信なし）";
   $("api-check").hidden = normalPhone;
   renderPhoneStatus();
+  placePrivateProxy();
   dotsRender();
   // Setup and control can arrive in either order after a reload.
   if (lastStatus && previousBrowserCallerSelected !== browserCallerSelected) render(lastStatus);

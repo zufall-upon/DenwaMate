@@ -284,7 +284,7 @@ def exercise(phone, demo, check_limit):
             wait(lambda: locked_proxy(True), "standby lost the accepted private choice")
             assert not connected and not server.setup.budget_ledger.snapshot()["attempt_observations"]
             os.write(signal, b"I")
-            click("nav-reception")
+            # Keep using the page where standby was started.
         elif demo:
             print("Firefoxで「このPCで会話する」→「この会話で文字による代弁を使う」と利用条件・費用を選び、会話を開始して模擬マイクを接続してください。", flush=True)
         else:
@@ -297,6 +297,10 @@ def exercise(phone, demo, check_limit):
             click("beginner-mic")
         wait(lambda: enabled("private-proxy-input"), "private field unavailable: " + driver.text("#journey-next"),
              300 if demo else 25)
+        if phone:
+            assert driver.js("""return document.body.dataset.view === 'settings' &&
+                document.querySelector('#phone-state-card').nextElementSibling === document.querySelector('#private-proxy') &&
+                document.querySelectorAll('#private-proxy-input').length === 1""")
         console = server.setup.current
         binding = console.status()["binding"]
         caller_line = "架空の春野です。見積の相談です。折返し先は辞退します。"
@@ -340,6 +344,15 @@ def exercise(phone, demo, check_limit):
         assert server.setup.private_budget.count() == 3  # A, B, proposed words; no audio review.
         assert sideband.call_count == 0 and console.status()["private_proxy"]["direct"]
         capture("sent")
+        if phone:
+            # Switching views must keep the same unsent draft, not send it.
+            driver.fill("#private-proxy-input", A)
+            for nav in ("nav-reception", "nav-settings"):
+                click(nav)
+                assert enabled("private-proxy-input")
+                assert driver.js("return document.querySelector('#private-proxy-input').value") == A
+            driver.fill("#private-proxy-input", "")
+            assert len(https_requests) == 3
         if check_limit:
             budget = server.setup.private_budget
             peer = console.call["ai"]
