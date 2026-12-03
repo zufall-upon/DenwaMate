@@ -47,6 +47,7 @@ sh installer/ubuntu/install.sh \
     --prefix  /path/to/denwamate/app \      # 導入先
     --private /path/to/denwamate/private \  # 私的データ (DENWAMATE_PRIVATE)
     --port 8795 \                           # 起動ポート (1-65535; 既定8765)
+    --browser firefox \                     # 画面を開くブラウザ (既定: xdg-open = 既定ブラウザ)
     --no-desktop-entry                      # desktop entry を作らない
 #  --prefix=DIR / --private=DIR / --port=N  の = 形式も可。-h/--help
 ```
@@ -169,12 +170,22 @@ DENWAMATE_PRIVATE=<app.../private> sh <app>/tools/setup_poc.sh
 
 ## 5. desktop entry
 
-`--no-desktop-entry` で省略。省略しなければ
-`${XDG_DATA_HOME:-$HOME/.local/share}/applications/denwamate.desktop` を作る(`update-desktop-database` は
-あれば実行、無くても可)。既にファイルがあれば**上書きせず止まる**。内容:
-`Type=Application`, `Name=DenwaMate`, `Exec=<app>/bin/denwamate-start`, `Terminal=false`, `Categories=Utility;Network;`。
-**電話の着信待受を自動で始める意味ではない**(コンソール起動のみ。ブラウザは自動で開かない)。
-Kubuntu/Plasma では `kbuildsycoca5/6` 等でキャッシュ更新できるが、本手順では必須としない(**Kubuntu 実機での表示は未検証**)。
+- `--no-desktop-entry` が無ければ `${XDG_DATA_HOME:-$HOME/.local/share}/applications/denwamate.desktop` を作る(既存なら上書きせず停止。`update-desktop-database` はあれば実行)。
+- `Exec=<app>/bin/denwamate-start --open`: メニューから選ぶと受付を起動し、画面が応答したらブラウザで `http://127.0.0.1:<port>/` を開く。すでに起動中なら画面を開くだけ。**電話の着信待受を自動で始める意味ではない**。
+- 使うブラウザは `install.sh --browser CMD` で選べる(既定は `xdg-open`、つまりデスクトップの既定ブラウザ)。既定ブラウザがWebブラウザ以外のアプリになっている環境では `--browser firefox` などを指定する。
+- 右クリックの操作に「DenwaMateを停止」(`denwamate-stop`)がある。
+- receipt に記録され、`uninstall.sh` で削除される。
+
+### Kubuntu(Plasma)での確認(2026-12-03、本人の了承のうえ)
+
+Kubuntu 26.04 の Plasma(Wayland)セッションで、隔離ディレクトリ(`/home/user/_temp/DenwaMate-installer-test/desktop`)、ポート8796、APIキーなしで確認した(`run-ubuntu-desktop-check.sh`、リポジトリ外の検証スクリプト)。
+
+1. `install.sh --browser firefox` で導入し、メニュー項目(`~/.local/share/applications/denwamate.desktop`)ができた。
+2. Plasma のメニュー起動と同じ `kioclient exec` で起動し、受付画面が本人の Firefox に表示された(画面写真で確認)。
+3. 自動操作した Firefox の窓で「非課金の模擬体験」→「合成音で準備」(マイク不使用)→「人間側へ模擬交代」を行い、ブラウザが通話音を再生し、PipeWire に Firefox の再生ストリームが出た。**本人が耳で聞こえたことを確認した。**
+4. 停止し、`uninstall.sh --remove-private-data`(テスト専用データ)でメニュー項目と導入物が消えた。
+
+見つかって直したこと: 以前の起動入口はサーバーを裏で起動するだけで画面を開かなかった(メニューから選んでも何も見えない)。また、この環境の既定ブラウザは ChatGPT アプリだったため、ブラウザを選べるようにした。
 
 ## 6. 削除 `uninstall.sh`
 
@@ -298,9 +309,8 @@ DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools
 
 ## 9. 未確認・今回未実施
 
-- **Kubuntu(Plasma) 実機**での desktop entry 表示・PipeWire/音声・Firefox snap・KDE連携は**未検証**
-  (本環境は Ubuntu 26.04.1 LTS; Kubuntu としては未実測)。**Ubuntu 26.04 以外**の版での動作も**未確認**
-  (`tools/setup_poc.sh` は 26.04 amd64 固定)。
+- Plasma の画面上でメニューを人の手でクリックする操作そのもの(確認は同じ仕組みの `kioclient exec`)、既定ブラウザ(`xdg-open`)での表示、マイクを使う模擬体験は未確認。**Ubuntu 26.04 以外**の版での動作も**未確認**(`tools/setup_poc.sh` は 26.04 amd64 固定)。
+- Cコンパイラ(gcc)が無い Ubuntu では、受付の起動時のブリッジのビルドに失敗する見込み(Ubuntu版はビルド済みブリッジを同梱しない。未確認)。
 - `tools/check_poc.py`(全体)、`tools/check_console.py`、`tools/check_browser.py`(全体、caller-only 以外)、
   `tools/check_incoming.py`、`check_registration.py`、`check_trial_media.py` の**完全通過は未確認**(Asterisk/Rust + Firefox +
   多数のシナリオ; 重い)。本検証では `check_voice_contract` + `check_readiness` + `check_browser --caller-only` を実測。
