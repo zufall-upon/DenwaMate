@@ -119,6 +119,9 @@ class Session:
                 if first is not None and first is not error:
                     self.error["during"] = describe(first)
                 self.error["trace"] = dict(self.trace)
+                counts = getattr(self.peer, "input_counts", None)
+                if isinstance(counts, dict):
+                    self.error["input"] = dict(counts)
             finally:
                 self.finished.set()
 

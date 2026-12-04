@@ -2,7 +2,7 @@
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.1-windows.zip` は [GitHub Releases（v0.2.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.1) から入手します。
+配布zip `DenwaMate-v0.2.2-windows.zip` は [GitHub Releases（v0.2.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.2) から入手します。
 
 ## 配布物の中身
 
@@ -32,7 +32,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.2.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.1) から `DenwaMate-v0.2.1-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.2.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.2) から `DenwaMate-v0.2.2-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 

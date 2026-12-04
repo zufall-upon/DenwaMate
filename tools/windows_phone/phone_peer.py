@@ -23,12 +23,24 @@ class Clock:
         self.latest = received
 
     def stamp(self, native_tick, now):
+        return self.judge(native_tick, now)[0]
+
+    def judge(self, native_tick, now):
+        """(earliest WSL time, None) for a fresh frame, else (None, reason)."""
         delta = native_tick - self.native
-        earliest, latest = self.earliest + delta, self.latest + delta
+        earliest = self.earliest + delta
         # Never turn backlogged or pre-ownership audio into a fresh frame.
-        if not (delta >= 0 and now - .200 <= earliest <= latest <= now):
-            return None
-        return earliest
+        if delta < 0:
+            return None, "early"
+        if earliest < now - .200:
+            return None, "stale"
+        # The frame was captured no later than the clock reply arrived plus
+        # delta, but that bound includes the ping's return latency. Requiring
+        # it to be in the past discarded every frame younger than that latency.
+        # The stamp sent is the earliest bound, which must not be in the future.
+        if earliest > now:
+            return None, "future"
+        return earliest, None
 
 
 class PhonePeer:
@@ -48,6 +60,9 @@ class PhonePeer:
         self.closing_token = None
         self.closing_state = None
         self.cancel_requested = False
+        # Local counts only (no audio or identifiers): phone frames from the
+        # worker, and why any were not forwarded to the reception.
+        self.input_counts = {"received": 0, "sent": 0, "stale": 0, "future": 0, "early": 0, "repeat": 0}
 
     def live(self):
         try:
@@ -101,11 +116,16 @@ class PhonePeer:
         self.live()
         if not self.ready or not isinstance(pcm, bytes) or len(pcm) != 320:
             raise ValueError("unbound or malformed phone frame")
-        stamp = clock.stamp(first_native_sample_tick, self.now())
-        if stamp is None or stamp <= self.last_input:
+        stamp, reason = clock.judge(first_native_sample_tick, self.now())
+        self.input_counts["received"] += 1
+        if reason is None and stamp <= self.last_input:
+            reason = "repeat"
+        if reason is not None:
+            self.input_counts[reason] += 1
             return False
         self.ws.send(struct.pack("!d", stamp) + pcm)
         self.last_input = stamp
+        self.input_counts["sent"] += 1
         return True
 
     def receive(self, clock, enqueue, closing, timeout=.02):

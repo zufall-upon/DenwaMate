@@ -35,6 +35,11 @@ class StandbyStartFailed(RuntimeError):
 # Native cleanup has one 30s budget, plus cancellation, media retirement and
 # finish-handshake bounds. Allow additional time for process/pipe propagation.
 CLEANUP_WAIT_SECONDS = 50
+# One bulk pipe read, and the most whole worker messages handled per duplex pass.
+READ_CHUNK = 65536
+DRAIN_MESSAGES = 64
+# Whole messages the worker can still send after output readiness.
+_LATE_SIZES = {b"A": 328, b"K": 33, b"O": 108}
 
 
 def decode_failure_detail(packet):
@@ -97,9 +102,32 @@ def decode_media_outcome(packet):
             **({"seen": seen} if seen else {}), **({"audio": audio} if audio else {})}
 
 
+def late_outcome(buffer):
+    """Parse whole messages left after the exchange stopped; keep only O.
+
+    Diagnostic only: returns (outcome or None, parsable). An unknown tag ends
+    parsing rather than guessing a message boundary.
+    """
+    outcome = None
+    while buffer:
+        size = _LATE_SIZES.get(bytes(buffer[:1]))
+        if size is None:
+            return outcome, False
+        if len(buffer) < size + 1:
+            break
+        if buffer[:1] == b"O":
+            outcome = decode_media_outcome(bytes(buffer[1:size + 1]))
+        del buffer[:size + 1]
+    return outcome, True
+
+
 def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds=None, retention=None,
-             on_start_failed=None):
-    """Does not own the process. Caller must reap it before admitting another."""
+             on_start_failed=None, tail=None):
+    """Does not own the process. Caller must reap it before admitting another.
+
+    tail, when a list, receives the unread bytes at a message boundary (or
+    None) so the owner can still observe a late native media outcome.
+    """
     rd, wr = reader.fileno(), writer.fileno()
     os.set_blocking(rd, False)
     os.set_blocking(wr, False)
@@ -130,22 +158,32 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
                     raise TimeoutError("worker control pipe remained full") from None
                 select.select([], [wr], [], min(.02, remaining))
 
+    def fill(timeout):
+        # Bulk read: one 20 ms frame per system call falls behind whenever this
+        # process is briefly busy, and the frames already queued then age past
+        # the freshness bound before they are read.
+        if select.select([rd], [], [], timeout)[0]:
+            chunk = os.read(rd, READ_CHUNK)
+            if not chunk:
+                raise EOFError("worker disconnected")
+            pending.extend(chunk)
+            return True
+        return False
+
     def read(n, until):
         while len(pending) < n:
             check()
             remaining = until - now()
-            if remaining <= 0:
+            # Take bytes that already arrived before judging the deadline: a
+            # reader that was descheduled past it has not seen a short message.
+            if not fill(max(0, min(.02, remaining))) and remaining <= 0:
                 raise TimeoutError("incomplete worker message")
-            if select.select([rd], [], [], min(.02, remaining))[0]:
-                chunk = os.read(rd, n-len(pending))
-                if not chunk:
-                    raise EOFError("worker disconnected")
-                pending.extend(chunk)
         packet = bytes(pending[:n])
         del pending[:n]
         return packet
 
     remote_end_at = blocked_since = None
+    aligned = False
 
     def enqueue(expiry, pcm):
         nonlocal blocked_since
@@ -256,12 +294,21 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
         if ready != b"R":
             raise ValueError("worker output unavailable")
         peer.output_opened()
+        aligned = True
         while not peer.stopped:
             check()
             if remote_end_at is not None and now() - remote_end_at > 20:
                 raise RuntimeError("reception did not finish after caller hang-up")
-            if select.select([rd], [], [], .002)[0]:
+            if not pending:
+                fill(.002)
+            # Handle every complete message already received, not one per pass,
+            # so a backlog drains instead of being discarded as stale audio.
+            # Bounded, so the return direction below is still serviced.
+            for _ in range(DRAIN_MESSAGES):
+                if not pending or peer.stopped:
+                    break
                 until = min(deadline, now()+.05)
+                aligned = False
                 kind = read(1, until)
                 if kind == b"A":
                     data = read(328, until)
@@ -283,6 +330,7 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
                     peer.closing_result(data[1:].decode("ascii"), states[data[:1]])
                 else:
                     raise ValueError("invalid worker message")
+                aligned = True
             peer.receive(clock, enqueue, closing, timeout=.002)
         stopped_by_peer = True
         return "stopped"
@@ -296,6 +344,8 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
                 if packet:
                     send(packet, cleanup=True)
         finally:
+            if tail is not None:
+                tail.append(bytes(pending) if aligned else None)
             peer.close()
 
 
@@ -318,6 +368,7 @@ class OwnedWorker:
         self.proxy_failure = False
         self.outcome = None
         self.phone_ended = False
+        self.late_outcome = None
 
     def run(self, peer, deadline, *, call_seconds=None):
         if self.used:
@@ -326,6 +377,7 @@ class OwnedWorker:
         stopped = False
         start_failed = False
         code = None
+        tail = []
         try:
             try:
                 def note_start_failed():
@@ -333,7 +385,7 @@ class OwnedWorker:
 
                 self.outcome = exchange(peer, self.child.stdout, self.child.stdin, deadline,
                                         call_seconds=call_seconds, retention=self.retention,
-                                        on_start_failed=note_start_failed)
+                                        on_start_failed=note_start_failed, tail=tail)
                 stopped = True
             except StandbyStartFailed:
                 start_failed = True
@@ -342,13 +394,22 @@ class OwnedWorker:
             try:
                 self.child.stdin.close()
                 # In-flight capture can precede the native stop. Drain and discard
-                # until exit rather than breaking its pipe before it sees S.
+                # until exit rather than breaking its pipe before it sees S. The
+                # native media outcome can follow a WSL-side stop; keep it so a
+                # failed reception still records how the phone audio ended.
                 end = time.monotonic()+CLEANUP_WAIT_SECONDS
+                scan = bytearray(tail[0]) if tail and tail[0] is not None else None
+                if scan is not None:
+                    scan = self._late(scan, b"")
                 try:
                     fd = self.child.stdout.fileno()
                     while self.child.poll() is None and time.monotonic()<end:
-                        if select.select([fd], [], [], .02)[0] and not os.read(fd,4096):
-                            break
+                        if select.select([fd], [], [], .02)[0]:
+                            chunk = os.read(fd, 4096)
+                            if not chunk:
+                                break
+                            if scan is not None:
+                                scan = self._late(scan, chunk)
                     code = self.child.wait(timeout=max(0,end-time.monotonic()))
                     self.exit_confirmed = True
                     self.proxy_failure = code in PROXY_FAILURE_EXITS
@@ -371,3 +432,15 @@ class OwnedWorker:
                         self.retention.close()
         if not self.completed:
             raise RuntimeError("phone worker cleanup unconfirmed")
+
+    def _late(self, scan, chunk):
+        scan.extend(chunk)
+        try:
+            outcome, parsable = late_outcome(scan)
+        except ValueError:
+            return None
+        if outcome is not None and self.retention is not None and self.retention.pending_outcome is None:
+            self.retention.pending_outcome = outcome
+        if outcome is not None:
+            self.late_outcome = outcome
+        return scan if parsable else None

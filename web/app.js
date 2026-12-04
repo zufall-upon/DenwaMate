@@ -1652,7 +1652,9 @@ function phoneStatusView() {
       "\n経過 " + (phoneLastOutcome.elapsed_ms / 1000).toFixed(1) + "秒・受信ブロック " + phoneLastOutcome.reads +
       "・送信ブロック " + phoneLastOutcome.writes + "・受信サンプル " + phoneLastOutcome.samples : "", phoneSessionError ? "受付処理（PC側）のエラー：" + phoneSessionError.type + " " + (phoneSessionError.message || "") + (phoneSessionError.where ? "（" + phoneSessionError.where + "）" : "") +
       (phoneSessionError.during ? "\n先に起きたエラー：" + phoneSessionError.during.type + " " + (phoneSessionError.during.message || "") + (phoneSessionError.during.where ? "（" + phoneSessionError.during.where + "）" : "") : "") +
-      (phoneSessionError.trace ? "\n経過（秒）：" + Object.entries(phoneSessionError.trace).map(([k, v]) => k + "=" + v).join(" / ") : "") : "", phoneMediaText(), $("api-status").textContent].filter(Boolean).join("\n\n"), warning: setupResult?.finalization === "unconfirmed"};
+      (phoneSessionError.trace ? "\n経過（秒）：" + Object.entries(phoneSessionError.trace).map(([k, v]) => k + "=" + v).join(" / ") : "") +
+      (phoneSessionError.input ? "\nPC側で受けた相手音声（20msフレーム）：受信 " + phoneSessionError.input.received + "・転送 " + phoneSessionError.input.sent +
+        "・遅延で破棄 " + phoneSessionError.input.stale + "・時刻不整合 " + (phoneSessionError.input.future + phoneSessionError.input.early) + "・重複 " + phoneSessionError.input.repeat : "") : "", phoneMediaText(), $("api-status").textContent].filter(Boolean).join("\n\n"), warning: setupResult?.finalization === "unconfirmed"};
   if (setupBusy) return {title: "設定を確認しています", next: "完了までお待ちください。まだ待受は開始していません。"};
   if (setupPhase === "prepared") return {title: $("api-start").disabled ? "待受を開始できません" : "設定確認済みです",
     next: $("api-start").disabled ? $("api-start-reason").textContent : "「スマホ受付の待受を開始」を押してください。"};

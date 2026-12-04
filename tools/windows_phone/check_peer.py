@@ -7,7 +7,13 @@ from unittest.mock import Mock, patch
 
 from phone_peer import Clock, PhonePeer
 from standby import Standby
-from worker_link import StandbyStartFailed, decode_media_outcome, exchange
+from worker_link import OwnedWorker, StandbyStartFailed, decode_media_outcome, exchange, late_outcome
+
+
+def outcome_packet():
+    return (struct.pack("<BBBBIIIII", 3, 3, 3, 0, 0, 1000, 4000, 480000, 35500)
+            + b"stream".ljust(24, b"\0") + b"authorization-stopped".ljust(24, b"\0")
+            + struct.pack("<IIIIIIIII", 5000, 25000, 200, 100, 300, 960000, 30000, 2, 12))
 
 
 class PhonePeerTest(unittest.TestCase):
@@ -75,6 +81,69 @@ class PhonePeerTest(unittest.TestCase):
 
     def test_slow_clock(self):
         with self.assertRaises(ValueError): Clock(1., 800., 1.5)
+
+    def test_frame_younger_than_clock_reply_is_forwarded(self):
+        # The clock reply took 40 ms. A 20 ms old frame cannot be from the
+        # future even though the reply bound (latest) is still ahead of now.
+        clock = Clock(40., 700., 40.04)
+        self.peer.output_opened()
+        self.assertTrue(self.peer.capture(clock, 700.98, bytes(320)))
+        self.assertAlmostEqual(struct.unpack("!d", self.ws.send.call_args.args[0][:8])[0], 40.98)
+        self.assertFalse(self.peer.capture(clock, 701.01, bytes(320)))
+        self.assertFalse(self.peer.capture(clock, 700.70, bytes(320)))
+        self.assertFalse(self.peer.capture(clock, 699.99, bytes(320)))
+        self.assertFalse(self.peer.capture(clock, 700.98, bytes(320)))
+        self.assertEqual(self.peer.input_counts, {"received": 5, "sent": 1, "stale": 1, "future": 1,
+                                                  "early": 1, "repeat": 1})
+
+    def test_backlog_is_drained_before_the_return_direction(self):
+        rd, native_out = os.pipe()
+        native_in, wr = os.pipe()
+        peer = Mock(stopped=False)
+        captured = []
+        def capture(clock, tick, pcm):
+            captured.append(tick)
+        def live():
+            # A briefly descheduled reader: every check is slower than the
+            # 50 ms bound of one message. Data that already arrived is whole.
+            if peer.output_opened.called:
+                time.sleep(.06)
+        def receive(clock, enqueue, closing, timeout):
+            peer.stopped = True
+        peer.capture.side_effect = capture
+        peer.live.side_effect = live
+        peer.receive.side_effect = receive
+        peer.finish_packet.return_value = b""
+        try:
+            start = time.monotonic()
+            frames = b"".join(b"A" + struct.pack("<d", start + i * .02) + bytes(320) for i in range(20))
+            os.write(native_out, b"HT" + struct.pack("<d", start) + b"IR" + frames)
+            with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+                self.assertEqual(exchange(peer, reader, writer, time.monotonic()+5), "stopped")
+            self.assertEqual(len(captured), 20)
+            self.assertEqual(peer.receive.call_count, 1)
+        finally:
+            os.close(native_out)
+            os.close(native_in)
+
+    def test_late_media_outcome_is_kept_after_wsl_stop(self):
+        packet = outcome_packet()
+        frame = b"A" + bytes(328)
+        buffer = bytearray(frame + b"K" + bytes(33) + b"O" + packet + frame[:10])
+        outcome, parsable = late_outcome(buffer)
+        self.assertTrue(parsable)
+        self.assertEqual(outcome["version"], 3)
+        self.assertEqual(bytes(buffer), frame[:10])
+        self.assertEqual(late_outcome(bytearray(b"?" + frame)), (None, False))
+        child = Mock()
+        child.poll.return_value = None
+        child.phone_retention = Mock(pending_outcome=None)
+        owner = OwnedWorker(child)
+        scan = owner._late(bytearray(frame[:100]), frame[100:] + b"O" + packet[:50])
+        self.assertIsNone(child.phone_retention.pending_outcome)
+        self.assertIsNone(owner._late(scan, packet[50:] + b"?"))
+        self.assertEqual(child.phone_retention.pending_outcome["version"], 3)
+        self.assertEqual(owner.late_outcome["version"], 3)
 
     def test_owned_worker_failure_requests_stop_and_preserves_decisions(self):
         for packets, commands, attached, waiting, error, result in (
