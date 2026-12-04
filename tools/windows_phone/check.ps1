@@ -28,6 +28,8 @@ try {
         & powershell.exe -NoProfile -NonInteractive -Command "`$e=`$null; [void][Management.Automation.Language.Parser]::ParseFile('$path',[ref]`$null,[ref]`$e); if (`$e) { `$e | ForEach-Object { `$_.Message }; exit 1 }"
         if ($LASTEXITCODE) { throw "$name does not parse in Windows PowerShell" }
     }
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check_worker_update.ps1') | Select-String '^(ok|FAIL|PASS)' | ForEach-Object { $_.Line }
+    if ($LASTEXITCODE) { throw 'worker update checks failed' }
     & '.\media_selftest.exe'
     if ($LASTEXITCODE) { throw 'media self-test failed' }
     $wsl = @('-d', 'DenwaMate-Ubuntu-26.04', '-u', 'user', '--exec')

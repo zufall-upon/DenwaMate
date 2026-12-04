@@ -29,7 +29,12 @@ if ($r.phone_worker_registered) {
     foreach ($package in @(Get-AppxPackage -Name $r.phone_package_name)) {
         if ([IO.Path]::GetFullPath($package.InstallLocation) -eq $expected) {
             Write-Host '通話workerの登録を解除しています...'
-            Remove-AppxPackage -Package $package.PackageFullName
+            # The worker's own records stay with the history unless user data is removed.
+            if (!$RemoveUserData -and $package.IsDevelopmentMode) {
+                Remove-AppxPackage -Package $package.PackageFullName -PreserveApplicationData
+            } else {
+                Remove-AppxPackage -Package $package.PackageFullName
+            }
         }
     }
 }

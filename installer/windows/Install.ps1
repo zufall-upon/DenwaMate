@@ -110,7 +110,10 @@ try {
     if ($DisableHeadsetSwitch) { $envs += ' DENWAMATE_HEADSET_SWITCH=0' }
     $portArg = ''
     if ($Port -ne 8765) { $portArg = ' --port ' + $Port }
+    # Before starting, offer to replace an older phone worker registration.
     $start = "@echo off`r`nchcp 65001 >nul`r`ntitle DenwaMate`r`n" +
+        "setlocal`r`nset `"PSModulePath=`"`r`n" +
+        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0Enable-PhoneReception.ps1`" -OnlyIfOutdated`r`nendlocal`r`n" +
         'wsl.exe -d ' + $Distro + ' --cd "' + $app + '" -e env ' + $envs + ' "' + $private +
         '/.sortie-env/python/bin/python" -B "' + $app + '/tools/windows_launcher.py"' + $portArg + "`r`n"
     $stop = "@echo off`r`nchcp 65001 >nul`r`n" +
@@ -141,7 +144,8 @@ try {
 
     if ($RegisterPhoneWorker) {
         . (Join-Path $InstallRoot 'PhoneWorker.ps1')
-        if ((Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $InstallRoot) -eq 'registered') {
+        $worker = Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $InstallRoot
+        if ($worker -eq 'registered' -or $worker -eq 'current-elsewhere') {
             try { $null = Add-DenwaMateHeadsetSwitch -Receipt $receipt -InstallRoot $InstallRoot }
             catch { Write-Host "ヘッドセット切替を登録できませんでした: $($_.Exception.Message)" -ForegroundColor Yellow }
         }
@@ -161,7 +165,14 @@ Write-Host 'DenwaMateを導入しました。' -ForegroundColor Green
 Write-Host "  起動: $(Join-Path $InstallRoot 'DenwaMate.cmd')  (画面 http://127.0.0.1:$Port/ )"
 Write-Host "  停止: $(Join-Path $InstallRoot 'DenwaMate-Stop.cmd')"
 Write-Host "  削除: $(Join-Path $InstallRoot 'Uninstall.cmd')"
-if (!$receipt.phone_worker_registered) {
+$outdated = $false
+try {
+    . (Join-Path $InstallRoot 'PhoneWorker.ps1')
+    $outdated = (Get-DenwaMateWorkerStatus -InstallRoot $InstallRoot).State -eq 'outdated'
+} catch { Write-Host "通話workerの登録状態を確認できませんでした: $($_.Exception.Message)" -ForegroundColor Yellow }
+if ($outdated) {
+    Write-Host '  古い版の通話workerが登録されています。DenwaMateを起動すると入れ替えの案内が出るので、内容を読んで yes と入力してください。' -ForegroundColor Yellow
+} elseif (!$receipt.phone_worker_registered) {
     $entry = Join-Path $InstallRoot 'Enable-PhoneReception.cmd'
     if ($shortcutDir) { $entry = 'スタートメニューの「スマホ受付を有効にする」' }
     Write-Host "  スマホ受付は未登録です。使うときは $entry を実行してください。"

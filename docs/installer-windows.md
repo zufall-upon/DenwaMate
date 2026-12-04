@@ -2,7 +2,7 @@
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.3-windows.zip` は [GitHub Releases（v0.2.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.3) から入手します。
+配布zip `DenwaMate-v0.2.4-windows.zip` は [GitHub Releases（v0.2.4）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.4) から入手します。
 
 ## 配布物の中身
 
@@ -32,7 +32,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.2.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.3) から `DenwaMate-v0.2.3-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.2.4）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.4) から `DenwaMate-v0.2.4-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -70,7 +70,23 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 5. スタートメニューの「DenwaMate」フォルダにある「スマホ受付を有効にする」を開きます（`-NoShortcuts` で導入した場合は導入先の `Enable-PhoneReception.cmd`）。
 6. 内容を読み、登録する場合は `yes` と入力します。それ以外の入力では何も登録しません。
 
-開発者モードがオフの場合は登録を試さずに止まり、上の手順を表示して「開発者向け」の設定画面（`ms-settings:developers`）を開きます。この導入とは別の場所の通話workerが登録済みの場合、既存の登録は変更しません。登録した内容は `install.json` に記録します。
+開発者モードがオフの場合は登録を試さずに止まり、上の手順を表示して「開発者向け」の設定画面（`ms-settings:developers`）を開きます。登録した内容は `install.json` に記録します。
+
+### 登録済みの通話workerがある場合
+
+| 登録の状態 | 動作 |
+| --- | --- |
+| この導入の通話worker | そのまま使います |
+| 別の場所だが、版と全ファイルのハッシュが今回と同じ | そのまま使います（登録は変えません） |
+| 同じパッケージ名で、版またはファイルが今回と違う（古い版） | 下の手順で入れ替えます |
+| 発行元が違う登録、または複数の登録 | 変更しません |
+
+古い版の入れ替えは、「スマホ受付を有効にする」のほか、起動入口 `DenwaMate.cmd` でも受付を起動する前に検出して案内します。`-RegisterPhoneWorker` を付けた導入でも同じです。
+
+1. 元の版に戻すための情報（開発モードの登録で、元の場所にマニフェストと実行ファイルがあること）を確かめます。そろっていなければ入れ替えません。
+2. 通話workerの処理と、起動中のWSLディストリビューション内のDenwaMate受付が止まっていることを確かめます。動いている場合や確認できない場合は、入れ替えずに止まります（停止中のWSLは起動しません）。
+3. `yes` と一度入力すると、古い登録を外して今回の版を登録します。通話workerがPC内に持つ記録は残します（`-PreserveApplicationData`）。
+4. 今回の版を登録できなかった場合は、元の場所のマニフェストを登録し直し、結果を表示します。
 
 通話workerが登録された（または登録済みの）場合は、続けて下の「ヘッドセット切替」に進みます。
 
@@ -118,7 +134,7 @@ AIが応対している通話で受付がエラーで止まったときは、通
 - 先に停止を確認し、確認できなければ削除しません。
 - `install.json` に記録したファイル・ショートカット、WSL側のアプリとこの導入で作ったPython環境・ランタイムだけを削除します。記録にないものは残して表示します。
 - 履歴とAPIキー（WSL側のデータ置き場）は残します。消す場合は `Uninstall.ps1 -RemoveUserData`（この導入で作ったデータ置き場だけが対象）。
-- 通話workerは、この導入で登録した場合（「スマホ受付を有効にする」または `-RegisterPhoneWorker`）だけ登録を解除します。
+- 通話workerは、この導入で登録した場合（「スマホ受付を有効にする」または `-RegisterPhoneWorker`）だけ登録を解除します。`-RemoveUserData` を付けない削除では、通話workerがPC内に持つ記録は残します。
 - ヘッドセット切替も、この導入で登録した場合だけ削除します（管理者の確認が1回出ます）。ハンズフリーを元に戻してから、タスクと `C:\ProgramData\DenwaMate\HeadsetSwitch` を消します。以前から登録されていたものは残します。
 
 ## 配布物を作る（開発者向け）
@@ -163,5 +179,7 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 - ブラウザでダウンロードしたzipをエクスプローラーで展開する操作と、その際の警告表示
 - Windowsのバージョン・言語の違い、Edge以外の既定ブラウザ
 - Bluetooth・Phone Link・ヘッドセットなど、PCごとに異なる機器
+- 古い通話workerの実際の入れ替えと、失敗時の登録し直し。確認したのは、Appx・処理一覧・WSLのコマンドを関数に置き換えたデスクチェック（`tools/windows_phone/check_worker_update.ps1`）です
+- 通話workerを入れ替えた後も、電話回線の登録がそのまま使えること
 - ヘッドセット切替の、実際の管理者確認を通した登録と削除（登録のないPCでの確認）。確認したのは、スクリプトの構文、対象の読取り（`-Detect`）、既存の登録を再利用する判定、登録・削除の呼出しを差し替えた分岐までです
 - AI受付がエラーで止まったときの切断は、合成の通話workerで確認しただけで、実際の電話では確認していません

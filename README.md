@@ -41,12 +41,12 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 
 ## 導入
 
-[GitHub Releases（v0.2.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.3)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.2.4）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.4)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.3-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.3-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.4-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.4-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 スマホの着信受付はWindows側の通話ワーカーを使います。Ubuntu版は受付画面をPC内で動かすもので、スマホの着信には対応していません。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -62,6 +62,14 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 6. 内容を読み、登録する場合は `yes` と入力します。
 
 開発者モードがオフのまま開いた場合は、登録せずに手順を表示し、「開発者向け」の設定画面を開きます。
+
+#### 更新して通話ワーカーが古くなった場合
+
+以前の版の通話ワーカーが登録されたまま新しい版を導入した場合は、DenwaMateを起動すると入れ替えの案内が出ます（「スマホ受付を有効にする」を開いても同じです）。内容を読んで `yes` と入力すると、古い登録を外して今回の版を登録します。
+
+- DenwaMateの受付や通話ワーカーが動いている間は入れ替えません。通話を終え、DenwaMateを停止してから実行してください。
+- 新しい版の登録に失敗した場合は、元の版を登録し直して結果を表示します。元に戻すための情報がそろっていない場合は、入れ替えずに止まります。
+- 通話ワーカーがPC内に持つ記録は残します。
 
 #### Bluetoothヘッドホンを使っている場合
 
