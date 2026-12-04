@@ -53,22 +53,19 @@ public:
     }
 };
 
-// Ending the one retained call of this reception, after the closing was played
-// or because the reception failed. The values are the byte reported to WSL.
-enum class HangUp : unsigned char { ended=1, already_ended=2, taken_over=3, other_call=4, failed=5 };
+// The one retained call of this reception, after S. Only the played closing of
+// a normally finished reception may end it. A failed reception never does. The
+// values are the byte reported to WSL after a failed reception.
+enum class HangUp : unsigned char { ended=1, already_ended=2, taken_over=3, other_call=4, failed=5, left_connected=6 };
 enum class CallState { talking, held, ended, other };
 
-// True only while the retained call is still ours to end. audio_was_local: the
-// reception had the call audio on this PC (or Windows accepted moving it here),
-// so audio found elsewhere means a person took the call over on the phone.
-// Before that, a phone-side move cannot be told apart from the answered call's
-// first state; the failed reception ends it rather than leave the caller in
-// silence.
-template<class Call> bool may_end_call(Call& call,bool audio_was_local,HangUp& why){
+// Finishing after the played closing: true only while the retained call is
+// still ours, still talking and its audio still on this PC.
+template<class Call> bool may_end_call(Call& call,HangUp& why){
     why=HangUp::failed;
     if(!call.owned())return false;
     auto state=call.state();
-    if(state==CallState::talking && audio_was_local && !call.audio_local()){
+    if(state==CallState::talking && !call.audio_local()){
         // A far-side hang-up can move the audio before the status reaches Ended.
         if(!call.ended_shortly()){why=HangUp::taken_over;return false;}
         state=CallState::ended;
@@ -79,17 +76,31 @@ template<class Call> bool may_end_call(Call& call,bool audio_was_local,HangUp& w
 }
 
 // Never ends another call, never retries, and treats every unknown as failure.
-template<class Call> HangUp end_retained_call(Call& call,bool audio_was_local) noexcept{
+template<class Call> HangUp end_retained_call(Call& call) noexcept{
     try {
         HangUp why=HangUp::failed;
-        if(!may_end_call(call,audio_was_local,why))return why;
+        if(!may_end_call(call,why))return why;
         unsigned same=0,others=0;
         if(!call.active_calls(same,others))return HangUp::failed;
         if(others)return HangUp::other_call;
         if(same!=1)return call.state()==CallState::ended?HangUp::already_ended:HangUp::failed;
-        if(!may_end_call(call,audio_was_local,why))return why;
+        if(!may_end_call(call,why))return why;
         if(!call.end())return call.state()==CallState::ended?HangUp::already_ended:HangUp::failed;
         return call.wait_ended()?HangUp::ended:HangUp::failed;
+    }catch(...){return HangUp::failed;}
+}
+
+// A failed reception never ends the call. Windows ends a call unconditionally:
+// no request means "only while its audio is still on this PC", so the person can
+// move it to the phone after any last check, and the observed audio device can
+// lag behind the phone. Only report: over, still connected, or unknown.
+template<class Call> HangUp observe_failed_call(Call& call) noexcept{
+    try {
+        if(!call.owned())return HangUp::failed;
+        // A far-side hang-up can stop the audio before the status reaches Ended.
+        if(call.state()==CallState::ended || call.ended_shortly())return HangUp::already_ended;
+        auto state=call.state();
+        return state==CallState::talking || state==CallState::held?HangUp::left_connected:HangUp::failed;
     }catch(...){return HangUp::failed;}
 }
 }

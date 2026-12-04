@@ -325,8 +325,10 @@ class ReceptionHistory:
     HANDLING_STATES = {'unhandled', 'in_progress', 'done'}
     MAX_REVISION = 2**53 - 1
     ACTIVE_REASON = 'reception-active'
-    # What happened to the phone call after the reception stopped with an error.
-    PHONE_HANGUP_RESULTS = {'ended', 'already-ended', 'taken-over', 'other-call', 'failed', 'unconfirmed'}
+    # What became of the phone call after the reception stopped with an error.
+    # Current receptions never end it; the others are kept for earlier records.
+    PHONE_HANGUP_RESULTS = {'left-connected', 'state-unknown', 'already-ended',
+                            'ended', 'taken-over', 'other-call', 'failed', 'unconfirmed'}
     PHONE_FAILURE_REASON = 'phone-reception-failed'
 
     def __init__(self, directory=None):

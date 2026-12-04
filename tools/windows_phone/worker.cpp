@@ -663,16 +663,17 @@ int wmain(int argc,wchar_t** argv) try {
         return GetTickCount64()<cleanup_until && medium_user()==user &&
             package.Id().FamilyName()==family && GetTickCount64()<cleanup_until;};
     link.bind_call=[&](auto const& line,auto const& call,auto const& id){
-        link.end_call=[&,line,call,id](bool failed,bool audio_was_local){
+        link.settle_call=[&,line,call,id](bool failed){
             const auto deadline=GetTickCount64()+(failed?5000:2500);
             auto owned=[&]{return GetTickCount64()<deadline && cleanup() &&
                 transport.DeviceId()==target && transport.IsRegistered() &&
                 phone::registration_for(target,user,family)==phone::Registration::ours;};
             Bounded finish_await{owned};
             RetainedPhoneCall<decltype(owned)> retained_call{line,call,id,target,owned,finish_await};
-            // The played closing always requires the audio still on this PC.
-            // No retry. Exit 20 still requires a separately observed Ended and idle cleanup.
-            return phone::end_retained_call(retained_call,failed?audio_was_local:true);
+            // A failed reception only observes. The played closing ends the call,
+            // with its audio still on this PC. No retry. Exit 20 still requires
+            // a separately observed Ended and idle cleanup.
+            return failed?phone::observe_failed_call(retained_call):phone::end_retained_call(retained_call);
         };
     };
     bool ended=false;

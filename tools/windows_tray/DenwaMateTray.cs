@@ -142,6 +142,12 @@ namespace DenwaMate
         // "call", "standby", "stopped", or null when DenwaMate does not answer.
         internal string ReceptionState()
         {
+            ReceptionStatus status = Status();
+            return status == null ? null : status.State;
+        }
+
+        internal ReceptionStatus Status()
+        {
             try
             {
                 var request = (HttpWebRequest)WebRequest.Create(Url + "tray-status");
@@ -151,10 +157,7 @@ namespace DenwaMate
                 request.ReadWriteTimeout = 2000;
                 using (var response = request.GetResponse())
                 using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
-                {
-                    var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(reader.ReadToEnd());
-                    return data["state"] as string;
-                }
+                    return ReceptionStatus.Parse(reader.ReadToEnd());
             }
             catch (Exception) { return null; }
         }
@@ -163,6 +166,46 @@ namespace DenwaMate
         {
             try { Process.Start(new ProcessStartInfo(Url) { UseShellExecute = true }); }
             catch (Exception) { Dialogs.Error("ブラウザを開けませんでした。ブラウザで次のアドレスを開いてください。\n\n" + Url); }
+        }
+    }
+
+    // The /tray-status reply: the state, and a failed reception whose call may
+    // still be connected. DenwaMate never ends a call for such a failure.
+    internal sealed class ReceptionStatus
+    {
+        internal string State, LeftId, LeftResult;
+
+        internal static ReceptionStatus Parse(string json)
+        {
+            var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
+            var status = new ReceptionStatus { State = data["state"] as string };
+            object value;
+            var left = data.TryGetValue("left_call", out value) ? value as Dictionary<string, object> : null;
+            if (left != null)
+            {
+                status.LeftId = left["id"] as string;
+                status.LeftResult = left["result"] as string;
+            }
+            return status;
+        }
+    }
+
+    // One notification for each failed reception that left its call.
+    internal sealed class LeftCallNotice
+    {
+        private string shown;
+
+        internal string Title, Text;
+
+        internal bool Take(ReceptionStatus status)
+        {
+            if (status == null || string.IsNullOrEmpty(status.LeftId) || status.LeftId == shown) return false;
+            shown = status.LeftId;
+            bool connected = status.LeftResult == "left-connected";
+            Title = connected ? "通話がつながったままです" : "通話がつながったままの可能性があります";
+            Text = (connected ? "通話がつながったままです。" : "通話の状態を確認できません。") +
+                "AI受付はエラーで止まりました。DenwaMateは電話を切りません。スマホで通話に出るか、切ってください。";
+            return true;
         }
     }
 
@@ -509,6 +552,8 @@ namespace DenwaMate
         private ScriptWindow preflight;
         private bool ready, stopping, leaving, polling, slowNoted;
         private DateTime started;
+        private readonly LeftCallNotice leftCall = new LeftCallNotice();
+        private string lastState;
 
         private static string Name(Installation install, string kind)
         {
@@ -634,15 +679,17 @@ namespace DenwaMate
             polling = true;
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                string state = install.ReceptionState();
-                try { ui.BeginInvoke((Action)(() => Observe(state))); } catch (InvalidOperationException) { }
+                ReceptionStatus status = install.Status();
+                try { ui.BeginInvoke((Action)(() => Observe(status))); } catch (InvalidOperationException) { }
             });
         }
 
-        private void Observe(string state)
+        private void Observe(ReceptionStatus status)
         {
             polling = false;
             if (stopping || server == null || !server.Running) return;
+            string state = status == null ? null : status.State;
+            if (state != null) lastState = state;
             if (state == null)
             {
                 SetState(ready ? "確認できません" : "起動中");
@@ -660,6 +707,11 @@ namespace DenwaMate
                 Notify(ToolTipIcon.Info, "起動しました。タスクトレイのアイコンから受付画面を開けます。");
             }
             SetState(state == "call" ? "通話中" : state == "standby" ? "待受中" : "停止");
+            if (leftCall.Take(status))
+            {
+                log.Add("tray: " + leftCall.Title);
+                icon.ShowBalloonTip(30000, leftCall.Title, leftCall.Text, ToolTipIcon.Warning);
+            }
         }
 
         private void SetState(string label)
@@ -751,7 +803,8 @@ namespace DenwaMate
                 wait.Start();
                 return;
             }
-            Fail((ready ? "DenwaMateがエラーで停止しました。" : "DenwaMateを起動できませんでした。") +
+            Fail((lastState == "call" ? "通話がつながったままの可能性があります。スマホで確認してください。\n\n" : "") +
+                (ready ? "DenwaMateがエラーで停止しました。" : "DenwaMateを起動できませんでした。") +
                 "\n\n" + log.Tail + "\n\nログ: " + log.FilePath);
         }
 

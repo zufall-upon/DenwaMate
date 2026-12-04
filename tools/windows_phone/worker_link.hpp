@@ -77,15 +77,12 @@ public:
     // Retain the accepted WinRT object through owned registration cleanup.
     // An empty active-call enumeration alone cannot attest its final state.
     std::function<bool()> accepted_ended{};
-    // Supplied by the registration owner; binds end_call to the answered call.
+    // Supplied by the registration owner; binds settle_call to the answered call.
     std::function<void(calls::PhoneLine const&,calls::PhoneCall const&,winrt::hstring const&)> bind_call{};
-    // Set once this worker's call is answered. Ends only that retained call.
-    std::function<HangUp(bool failed,bool audio_was_local)> end_call{};
-    // The reception had this call's audio on this PC at least once, or Windows
-    // accepted its request to move the audio here. Audio found on the phone
-    // after that means a person took the call over.
-    bool local_audio_seen=false;
-    void switch_accepted(){local_audio_seen=true;}
+    // Set once this worker's call is answered. For that retained call only:
+    // after a failed reception it observes the call and never ends it; after
+    // the played closing it ends the call.
+    std::function<HangUp(bool failed)> settle_call{};
     // Set only while an unadmitted retained call still needs an observed Ended.
     // Cleanup must not acquire new observation authority after owner stop.
     bool unadmitted_end_pending=false;
@@ -188,9 +185,7 @@ public:
     }
     bool output_ready(){
         if(stopped_||!accepted_||ready_)return false;
-        ready_=write("R",1);
-        if(ready_)local_audio_seen=true;
-        return ready_;
+        ready_=write("R",1);return ready_;
     }
     // After R: keep the pipe until WSL's own S, so an ended call is finished
     // by the WSL reception (history/closing) rather than by worker exit.
@@ -321,10 +316,10 @@ public:
     void settle(bool media_released) noexcept{
         try{
             auto decision=take_after_stop();
-            if(decision==AfterStop::none || !end_call)return;
+            if(decision==AfterStop::none || !settle_call)return;
             const bool failed=decision==AfterStop::failed;
             if(!failed && !media_released)return;
-            auto result=end_call(failed,local_audio_seen);
+            auto result=settle_call(failed);
             if(!failed)return;
             std::array<unsigned char,2> p{'U',static_cast<unsigned char>(result)};
             (void)write(p.data(),2);
@@ -338,11 +333,9 @@ template<class Current,class Await,class Closing>
 hf_incoming::media::Result exchange_call(RetainedCall& call, WorkerLink& link,
         Current current,Await& await,Closing closing) {
     if(!current() || !link.accepted())return hf_incoming::media::Run({},{});
-    call.switched=[&link]{link.switch_accepted();};
     call.observe=[&link](int seen,int audio){
         if(seen>=0)link.media_seen=seen;
         if(audio>=0)link.media_audio=audio;
-        if(audio==static_cast<int>(calls::PhoneCallAudioDevice::LocalDevice)+1)link.local_audio_seen=true;
     };
     const auto media_started=GetTickCount64();
     auto result=call.media([&]{return !link.stopped() && current();},await,

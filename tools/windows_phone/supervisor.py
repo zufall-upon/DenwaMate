@@ -1,5 +1,6 @@
 """One private worker per prepared phone reception; no shell or discovery."""
 import os
+import secrets
 import threading
 import time
 import traceback
@@ -10,17 +11,20 @@ from .worker_link import CLEANUP_WAIT_SECONDS, OwnedWorker, PhonePeer, StandbySt
 SESSION_JOIN_SECONDS = CLEANUP_WAIT_SECONDS + 10
 # A server-side stop precedes the reception's own record of why it stopped.
 VERDICT_WAIT_SECONDS = 3
+# The worker reports the call it left before its (longer) release finishes.
+REPORT_WAIT_SECONDS = 8
 
 
 def reception_failed(raised, user_stopped, console, *, wait=VERDICT_WAIT_SECONDS):
     """True when an answered call's reception stopped because of a failure.
 
-    A stop the person asked for, or a call the person took over, is never a
-    failure. raised: the phone exchange itself ended with an error.
+    The call is never hung up for it; the worker only reports whether it is
+    still connected, so the person can be told. A stop the person asked for is
+    not a failure. raised: the phone exchange itself ended with an error.
     """
     def kept():
-        # Read again after every wait: either can happen while we look.
-        return user_stopped.is_set() or getattr(console, "handoff_requested", False) is True
+        # Read again after every wait: it can happen while we look.
+        return user_stopped.is_set()
     if kept():
         return False
     judge = getattr(console, "phone_fault_verdict", None)
@@ -77,7 +81,8 @@ class Session:
         self.error = None
         # Set by the owner before it stops this reception on a person's request.
         self.user_stop = threading.Event()
-        self.hangup_requested = False
+        # (random identity, monotonic time) once an answered call's reception failed.
+        self.failure = None
         self.console = None
         # Local timing trace (seconds since launch); no identifiers or audio.
         self.trace = {}
@@ -122,9 +127,9 @@ class Session:
                     failed = reception_failed(raised, self.user_stop, self.console)
                 except Exception:
                     failed = False  # Unknown reason: leave the call alone.
-                self.hangup_requested = failed
                 if failed:
-                    mark("hang-up-requested")
+                    self.failure = (secrets.token_hex(8), time.monotonic())
+                    mark("reception-failed")
                 return failed
             def finish_packet(gate):
                 if self.finish_decided.wait(5) and not stopping.is_set() and not self.retire.is_set() and self.finish_token:
@@ -170,10 +175,19 @@ class Session:
         self.thread.start()
 
     def hangup_result(self):
-        """None unless a hang-up was requested; "unconfirmed" without a report."""
-        if not self.hangup_requested:
+        """None unless the answered call's reception failed; what became of the call."""
+        if self.failure is None:
             return None
-        return getattr(self.owner, "hangup", None) or "unconfirmed"
+        return getattr(self.owner, "hangup", None) or "state-unknown"
+
+    def live_hangup_result(self):
+        """The same while the worker is still being released; None until it is known."""
+        if self.failure is None:
+            return None
+        if (getattr(self.owner, "hangup", None) is None and not self.finished.is_set() and
+                time.monotonic() - self.failure[1] < REPORT_WAIT_SECONDS):
+            return None
+        return self.hangup_result()
 
     def finalize(self, *, end_saved=False):
         if end_saved and self.peer is not None:

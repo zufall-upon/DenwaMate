@@ -23,7 +23,8 @@ try {
     # parse them there (Japanese text needs the files' byte order mark).
     foreach ($name in 'headset_switch.ps1', 'install_headset_switch.ps1', '..\..\installer\windows\PhoneWorker.ps1',
             '..\..\installer\windows\Enable-PhoneReception.ps1', '..\..\installer\windows\Install.ps1',
-            '..\..\installer\windows\Uninstall.ps1', 'check_worker_update.ps1', '..\windows_tray\build_tray.ps1') {
+            '..\..\installer\windows\Uninstall.ps1', 'check_worker_update.ps1', '..\windows_tray\build_tray.ps1',
+            '..\windows_tray\check_notice.ps1') {
         $path = (Join-Path $PSScriptRoot $name).Replace("'", "''")
         & powershell.exe -NoProfile -NonInteractive -Command "`$e=`$null; [void][Management.Automation.Language.Parser]::ParseFile('$path',[ref]`$null,[ref]`$e); if (`$e) { `$e | ForEach-Object { `$_.Message }; exit 1 }"
         if ($LASTEXITCODE) { throw "$name does not parse in Windows PowerShell" }
@@ -44,6 +45,11 @@ try {
     }
     & '.\media_selftest.exe'
     if ($LASTEXITCODE) { throw 'media self-test failed' }
+    # A failed reception never ends a call; only the played closing may.
+    & '.\lifecycle_peer.exe' closing-desk
+    if ($LASTEXITCODE) { throw 'closing desk check failed' }
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot '..\windows_tray\check_notice.ps1') -Tray (Join-Path $outDir 'tray\DenwaMate.exe')
+    if ($LASTEXITCODE) { throw 'tray notification check failed' }
     # Prefer the test distribution; its installed runtime is only read, and every
     # run uses a new temporary private directory.
     $env:WSL_UTF8 = '1'

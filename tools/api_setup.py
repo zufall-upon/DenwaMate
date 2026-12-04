@@ -11,6 +11,7 @@ import secrets
 import stat
 import threading
 import time
+import uuid
 
 import live_trial
 import api_budget
@@ -83,7 +84,8 @@ class TrialSetup:
         self.rearmed_binding = None
         self.phone_last_skip = None
         self.phone_last_session = None
-        self.phone_hangup = None  # Latest hang-up after a failed phone reception.
+        self.phone_hangup = None  # What became of the call after a failed phone reception.
+        self.phone_left_call = None  # The same for the tray, while the call may be connected.
         self.phone_proxy_selected = False  # Display only; never authorizes a private request.
         self.owner = None
         self.current = None
@@ -182,6 +184,34 @@ class TrialSetup:
                 return "standby"
             return "stopped"
 
+    # Outcomes after which the call of a failed reception may still be connected.
+    LEFT_CALL_RESULTS = frozenset({"left-connected", "state-unknown"})
+
+    def _note_left_call(self, session, result):
+        """Keep the tray notice of one failed reception current (lock held)."""
+        if result in self.LEFT_CALL_RESULTS:
+            self.phone_left_call = {"id": session.failure[0], "result": result}
+        elif self.phone_left_call and self.phone_left_call["id"] == session.failure[0]:
+            self.phone_left_call = None
+
+    def _observe_phone_failure(self):
+        """Publish a failed reception's call while its worker is still released (lock held)."""
+        session = self.phone_session
+        live = getattr(session, "live_hangup_result", None)
+        result = live() if callable(live) else None
+        if result is None:
+            return
+        notice = self.phone_hangup
+        if notice is None or (notice["recorded"] is None and notice["result"] != result):
+            self.phone_hangup = {"result": result, "recorded": None, "at": time.strftime("%H:%M:%S")}
+            self._note_left_call(session, result)
+
+    def tray_left_call(self):
+        """A failed reception whose call may still be connected; no call details."""
+        with self.lock:
+            self._observe_phone_failure()
+            return dict(self.phone_left_call) if self.phone_left_call else None
+
     def _rearm_saved_normal_call(self):
         # A worker cannot certify its own termination. Rearm only from a later
         # request, after the thread, target channel, media and both saves are
@@ -211,6 +241,7 @@ class TrialSetup:
         with self.lock:
             from windows_phone.normal_policy import NormalWorker
             self._rearm_saved_normal_call()
+            self._observe_phone_failure()
             test_backend = (self.prepared[2] is not None if self.prepared else
                             self.active_test_backend if self.active_test_backend is not None else self.connector is not None)
             try:
@@ -840,7 +871,8 @@ class TrialSetup:
                 # explicit start; it must not receive the new call's actions.
                 self.current = self.result = None
                 if phone_factory:
-                    self.phone_hangup = None  # An earlier call's notice never describes this start.
+                    # An earlier call's notice never describes this start.
+                    self.phone_hangup = self.phone_left_call = None
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.phone_capability = secrets.token_urlsafe(32) if phone_factory else None
@@ -1275,16 +1307,17 @@ class TrialSetup:
             self.phase = "finished"
 
     def _record_phone_hangup(self, session, visible, connector, runner_active):
-        """Show and keep what happened to the call of a failed phone reception."""
+        """Show and keep what became of the call of a failed phone reception."""
         hangup = session.hangup_result()
         if hangup is None:
             return
         visible["phone_hangup"] = hangup
+        # A reception that failed before it had a record still gets one.
         identity = ((session.binding or {}).get("call_record_id") or
-                    getattr(self.current, "call_record_id", None))
+                    getattr(self.current, "call_record_id", None) or str(uuid.uuid4()))
         saved = False
         # A runner that may still be writing owns its record; do not race it.
-        if identity and not runner_active:
+        if not runner_active:
             try:
                 self.history_store.note_phone_hangup(
                     identity, hangup, source="authorized-live-request" if connector is None else "injected-test")
@@ -1293,6 +1326,7 @@ class TrialSetup:
                 pass
         with self.lock:
             self.phone_hangup = {"result": hangup, "recorded": saved, "at": time.strftime("%H:%M:%S")}
+            self._note_left_call(session, hangup)
 
     def cancel(self, owner, nonce=None):
         caller = peer = private_budget = None

@@ -5,45 +5,81 @@
 #include <fcntl.h>
 #include <io.h>
 
-// A synthetic retained call for end_retained_call, the native worker's own
-// decision. Variants describe what the phone looks like when WSL asks.
+// A synthetic retained call for closing.hpp, the native worker's own decision.
+// Variants describe what the phone looks like after the reception stopped.
 struct SyntheticCall {
     std::string variant;
-    unsigned ends=0;
+    unsigned ends=0,audio_reads=0;
     bool hung_up=false;
-    bool owned(){return true;}
+    bool owned(){return variant!="not-owned";}
     denwamate::phone::CallState state(){
-        return hung_up || variant=="gone"?denwamate::phone::CallState::ended:denwamate::phone::CallState::talking;
+        using denwamate::phone::CallState;
+        if(variant=="throws")throw std::runtime_error("synthetic observation failure");
+        if(hung_up || variant=="gone")return CallState::ended;
+        if(variant=="held")return CallState::held;
+        return variant=="unknown"?CallState::other:CallState::talking;
     }
-    bool audio_local(){return variant!="user" && variant!="preready" && variant!="switched";}
+    bool audio_local(){
+        // moves-late: the person moves the audio right after the first check.
+        if(variant=="moves-late")return !audio_reads++;
+        return variant!="user" && variant!="preready";
+    }
     bool ended_shortly(){return false;}
     bool active_calls(unsigned& same,unsigned& others){
         same=state()==denwamate::phone::CallState::talking?1:0;others=variant=="other"?1:0;return true;
     }
-    bool end(){++ends;if(variant=="failed")return false;hung_up=true;return true;}
+    bool end(){++ends;hung_up=true;return true;}
     bool wait_ended(){return hung_up;}
 };
 
+// closing.hpp alone: a failed reception never ends a call, whatever is observed;
+// the played closing ends only a talking call whose audio is still on this PC.
+static int closing_desk(){
+    using namespace denwamate::phone;
+    struct Row {char const* variant; HangUp failed,closing; unsigned closing_ends;};
+    const Row rows[]={
+        {"live",HangUp::left_connected,HangUp::ended,1},
+        {"preready",HangUp::left_connected,HangUp::taken_over,0},
+        {"user",HangUp::left_connected,HangUp::taken_over,0},
+        {"moves-late",HangUp::left_connected,HangUp::taken_over,0},
+        {"held",HangUp::left_connected,HangUp::taken_over,0},
+        {"other",HangUp::left_connected,HangUp::other_call,0},
+        {"gone",HangUp::already_ended,HangUp::already_ended,0},
+        {"unknown",HangUp::failed,HangUp::failed,0},
+        {"throws",HangUp::failed,HangUp::failed,0},
+        {"not-owned",HangUp::failed,HangUp::failed,0},
+    };
+    int bad=0;
+    for(auto const& row:rows){
+        SyntheticCall failed{row.variant},closing{row.variant};
+        const auto seen=observe_failed_call(failed);
+        const auto finished=end_retained_call(closing);
+        const bool ok=seen==row.failed && !failed.ends && finished==row.closing && closing.ends==row.closing_ends;
+        std::printf("%s closing %s: failed reception=%d ends=%u, played closing=%d ends=%u\n",ok?"ok   ":"FAIL ",
+            row.variant,static_cast<int>(seen),failed.ends,static_cast<int>(finished),closing.ends);
+        bad+=ok?0:1;
+    }
+    return bad?1:0;
+}
+
 // An answered call whose reception fails. Exit 20: that call is over; 5: it is
-// still up; 0: no hang-up was asked for; 99: a call that must be left was ended.
+// still up or unknown; 0: nothing was asked; 99: the call was ended.
 static int reception_fault(std::string const& variant){
     using namespace denwamate::phone;
     WorkerLink link(GetStdHandle(STD_INPUT_HANDLE),GetStdHandle(STD_OUTPUT_HANDLE),nullptr);
     SyntheticCall call{variant};
     bool asked=false;
     HangUp result=HangUp::failed;
-    link.end_call=[&](bool failed,bool audio_was_local){
+    link.settle_call=[&](bool failed){
         asked=failed;
-        // Before output readiness this PC never had the call audio.
-        return result=end_retained_call(call,audio_was_local);
+        return result=failed?observe_failed_call(call):end_retained_call(call);
     };
     if(!link.handshake()||!link.idle_route(true))return 8;
     if(!link.accepted()){
         link.settle(true); // WSL stopped instead of attaching the reception.
-    }else if(variant=="preready" || variant=="switched"){
-        // switched: Windows accepted moving the audio here, then it is found on
-        // the phone before this PC ever played it.
-        if(variant=="switched")link.switch_accepted();
+    }else if(variant=="preready"){
+        // Answered, moved to the phone before this PC ever had the audio: this
+        // cannot be told apart from the answered call's first state.
         if(!link.failure_stop())return 8; // The media failed before output readiness.
         link.settle(true);
     }else{
@@ -75,9 +111,9 @@ static int reception_fault(std::string const& variant){
         if(block==15000 || !link.await_stop(30000))return 11;
         link.settle(true);
     }
-    if(call.ends>1 || ((variant=="user" || variant=="other" || variant=="gone" || variant=="switched") && call.ends))return 99;
-    if(!asked)return call.ends?99:0;
-    return result==HangUp::ended || result==HangUp::already_ended?20:5;
+    if(call.ends)return 99;
+    if(!asked)return 0;
+    return result==HangUp::already_ended?20:5;
 }
 
 // Called only by the isolated local acceptance test; no Windows device APIs.
@@ -96,6 +132,7 @@ int main(int argc,char** argv) {
         for(int i=0;i<1000;++i){if(!link.standby_current())return link.stop_received()?(unconfirmed?4:0):13;Sleep(5);}
         return 14;
     }
+    if(std::string(argv[1])=="closing-desk")return closing_desk();
     if(std::string(argv[1]).rfind("reception-fault-",0)==0)
         return reception_fault(std::string(argv[1]).substr(16));
     if(std::string(argv[1])=="reception-remote-end"){
@@ -122,9 +159,9 @@ int main(int argc,char** argv) {
         link.media_seen=3;link.media_audio=3;
         hf_incoming::media::Result r{};r.stage="stream";r.status="authorization-stopped";
         link.media_outcome(r,6000);
-        // The far side already hung up: a hang-up request here would be wrong.
+        // The far side already hung up: ending a call here would be wrong.
         SyntheticCall call{"gone"};
-        link.end_call=[&](bool,bool audio_was_local){return end_retained_call(call,audio_was_local);};
+        link.settle_call=[&](bool failed){return failed?observe_failed_call(call):end_retained_call(call);};
         if(!link.await_stop(30000))return 19;
         link.settle(true);
         return call.ends?99:20;

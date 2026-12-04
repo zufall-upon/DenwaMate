@@ -47,8 +47,6 @@ public:
     std::function<void(unsigned char)> stage;
     // Numeric media observations for the failure detail (Seen / PhoneCallAudioDevice).
     std::function<void(int,int)> observe;
-    // Windows accepted the request to move this call's audio to this PC.
-    std::function<void()> switched;
     void mark(unsigned char value)const{if(stage)stage(value);}
     RetainedCall(RetainedCall const&)=delete;
     RetainedCall& operator=(RetainedCall const&)=delete;
@@ -113,7 +111,6 @@ public:
             mark(36);
             if(await(call_.ChangeAudioDeviceAsync(calls::PhoneCallAudioDevice::LocalDevice))!=
                     calls::PhoneCallOperationStatus::Succeeded)return hf_incoming::media::Run({},{});
-            if(switched)switched();
             mark(37);
             until=GetTickCount64()+3000;
             while(audio_note()!=calls::PhoneCallAudioDevice::LocalDevice){

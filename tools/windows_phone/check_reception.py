@@ -12,6 +12,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from types import SimpleNamespace
 from websockets.sync.client import connect
 from phone_peer import PhonePeer
@@ -21,29 +22,29 @@ from worker_link import OwnedWorker
 # Desk options (synthetic worker only; never evidence of a real phone call):
 #   --remote-end        the far side hangs up first (worker reports an ended call)
 #   --answer-wait=N     unanswered delay sent with the phone settings (1-60 s)
-#   --ai-error[=NAME]   the AI reception fails during an answered call: only that
-#                       call is hung up, and the result is kept and shown
+#   --ai-error[=NAME]   the AI reception fails during an answered call: the call
+#                       is never hung up; the person is told and it is recorded
 REMOTE_END = "--remote-end" in sys.argv[2:]
 ANSWER_WAIT = next((int(a.split("=", 1)[1]) for a in sys.argv[2:] if a.startswith("--answer-wait=")), None)
 
 
 # NAME: (synthetic worker call, how the reception stops, expected result, worker exit)
+# The synthetic worker exits 99 whenever the failed reception's call was ended.
 AI_ERRORS = {
-    "ai": ("ended", "ai", "ended", 20),          # the AI side closes mid-call
-    "gap": ("gap", "none", "ended", 20),         # phone audio stops reaching WSL
-    "before-audio": ("preready", "none", "ended", 20),
-    "connect": ("ended", "connect", "ended", 20),  # the AI never connects
-    "answered-by-me": ("user", "none", "taken-over", 5),
-    "other-call": ("other", "ai", "other-call", 5),
+    # (a) Moved to the phone before this PC ever had the audio: indistinguishable
+    # from the answered call's first state.
+    "moved-unseen": ("preready", "none", "left-connected", 5),
+    # (b) "Answer myself" pressed, and the AI fails while the person side prepares.
+    "fails-while-taking-over": ("live", "handover", "left-connected", 5),
+    "take-over-not-prepared": ("live", "handover-failed", "left-connected", 5),
+    # (c) A call the AI is plainly receiving (audio on this PC): still never ended.
+    "ai": ("live", "ai", "left-connected", 5),   # the AI side closes mid-call
+    "gap": ("gap", "none", "left-connected", 5),  # phone audio stops reaching WSL
+    "connect": ("live", "connect", "left-connected", 5),  # the AI never connects
+    "moved-mid-call": ("user", "none", "left-connected", 5),
     "already-ended": ("gone", "ai", "already-ended", 20),
-    "hang-up-failed": ("failed", "ai", "failed", 5),
-    "user-stop": ("ended", "cancel", None, 0),   # the person's stop is no failure
-    # The person moved the call to the phone after Windows accepted our switch.
-    "moved-before-audio": ("switched", "none", "taken-over", 5),
-    # "Answer myself" pressed, and the AI fails while the person side prepares.
-    "fails-while-taking-over": ("ended", "handover", None, 0),
-    # The preparation itself fails: the AI reception's failure counts again.
-    "take-over-not-prepared": ("ended", "handover-failed", "ended", 20),
+    "state-unknown": ("unknown", "ai", "state-unknown", 5),
+    "user-stop": ("live", "cancel", None, 0),    # the person's stop is no failure
 }
 
 
@@ -71,7 +72,7 @@ def take_over(setup, live, children, *, prepared):
 
 
 def ai_error(exe, name):
-    """Windows synthetic call -> installed reception -> failure -> that call only."""
+    """Windows synthetic call -> installed reception -> failure -> call left, person told."""
     from unittest.mock import patch
     from check_incoming import app, lab, trial, BoundedWebSocketTransport
     from check_api_setup import settings
@@ -138,6 +139,9 @@ def ai_error(exe, name):
                                 request("cancel",nonce=nonce)
                             else:
                                 take_over(server.setup, live, children, prepared=stop=="handover")
+                        def tray():
+                            with urllib.request.urlopen(f"http://127.0.0.1:{port}/tray-status",timeout=3) as reply:
+                                return json.load(reply)
                         lab.wait_for(lambda:server.setup.phase=="finished",60,"failed reception did not finish")
                         snapshot=server.setup.snapshot()
                         rows=history.read()
@@ -146,7 +150,13 @@ def ai_error(exe, name):
                                 "worker_exit":[c.poll() for c in children],
                                 "history":[{k:r.get(k) for k in ("end_reason","end_status","phone_hangup")} for r in rows]}
                         print("AIERROR",name,json.dumps(report,ensure_ascii=False,default=str),flush=True)
-                        assert len(children)==1 and children[0].poll()==exit_code, "worker call outcome"
+                        assert len(children)==1 and children[0].poll()!=99, "the failed reception's call was ended"
+                        assert children[0].poll()==exit_code, ("worker call outcome",children[0].poll(),snapshot["phone_hangup"])
+                        left=tray()["left_call"]
+                        if expected in {"left-connected","state-unknown"}:
+                            assert left and left["result"]==expected and set(left)=={"id","result"}, ("tray notice",left)
+                        else:
+                            assert left is None, ("unexpected tray notice",left)
                         if expected is None:
                             assert snapshot["phone_hangup"] is None
                             assert all("phone_hangup" not in r for r in rows)
@@ -160,7 +170,7 @@ def ai_error(exe, name):
                 mock.close()
     finally:
         live.close()
-    print("AI reception failure:", name, "->", expected or "call left alone")
+    print("AI reception failure:", name, "->", expected or "stopped by the person", "(call not ended)")
 
 
 def main(exe, selection=False, missing_end=False, auto=False, human=False, inherited=False, production=False, long_call=False):

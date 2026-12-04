@@ -44,8 +44,11 @@ READ_CHUNK = 65536
 DRAIN_MESSAGES = 64
 # Whole messages the worker can still send after it answered the call.
 _LATE_SIZES = {b"A": 328, b"K": 33, b"O": 108, b"M": 61, b"R": 0, b"X": 0, b"U": 1}
-# What happened to the answered call after a failed reception (native HangUp).
-HANGUP_RESULTS = {1: "ended", 2: "already-ended", 3: "taken-over", 4: "other-call", 5: "failed"}
+# What the worker saw of the answered call after a failed reception (native
+# HangUp). A failed reception never ends the call: the pinned worker reports
+# 2, 5 or 6. 1, 3 and 4 name older outcomes and are only displayed.
+HANGUP_RESULTS = {1: "ended", 2: "already-ended", 3: "taken-over", 4: "other-call", 5: "state-unknown",
+                  6: "left-connected"}
 
 
 def decode_failure_detail(packet):

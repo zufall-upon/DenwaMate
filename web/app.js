@@ -117,10 +117,13 @@ function receptionReviewGuidance(fields, provenance = {}) {
     return `未取得または確認待ちの項目があります。会話文字を確認してください。${correction}`;
   return `受付内容を確認してください。${correction}`;
 }
-// What happened to the call after the phone reception stopped with an error.
-// [short label for the history list, sentence]
+// What became of the call after the phone reception stopped with an error.
+// [short label for the history list, sentence]. The call is never hung up for
+// an error; "ended", "failed" and "unconfirmed" only describe earlier records.
 function phoneHangupText(result) {
   const texts = {
+    "left-connected": ["AIエラー・通話はつながったまま", "通話がつながったままです。AI受付がエラーで止まりましたが、本人の通話を切らないよう、DenwaMateは電話を切りません。スマホで通話に出るか、切ってください。"],
+    "state-unknown": ["AIエラー・通話状態は未確認", "通話がつながったままの可能性があります。AI受付がエラーで止まり、通話の状態を確認できません。DenwaMateは電話を切りません。スマホで確認してください。"],
     "ended": ["AIエラー・電話を切断", "AI受付がエラーで止まったため、この受付の電話を切りました。"],
     "already-ended": ["AIエラー・先に通話終了", "AI受付がエラーで止まりました。電話は先に切れていました（切る操作はしていません）。"],
     "taken-over": ["AIエラー・本人側のため切らず", "AI受付がエラーで止まりました。通話が本人側（スマホ・保留など）へ移っていたため、電話は切っていません。"],
@@ -1651,6 +1654,10 @@ function phoneStatusView() {
       detail: failure.detail, warning: true};
   }
   if (!setupToken) return {title: "DenwaMateとの接続が切れています", next: "DenwaMateを起動し、この画面を開き直してください。通話の終了は未確認です。", warning: true};
+  // A failed reception leaves the call up: say so before anything else.
+  const leftCall = ["left-connected", "state-unknown"].includes(phoneHangup?.result);
+  const leftTitle = phoneHangup?.result === "left-connected" ? "通話がつながったままです" : "通話がつながったままの可能性があります";
+  if (leftCall && setupPhase !== "finished") return {title: leftTitle, next: phoneHangupText(phoneHangup.result)[1], warning: true};
   if (setupFailure && setupPhase === "idle") return {title: "設定確認に失敗しました", next: "設定が受け付けられていません。待受は開始していません。下の結果詳細を確認してください。", detail: $("api-status").textContent, warning: true};
   if (["starting", "running"].includes(setupPhase) && phoneCall && !phoneCall.ended && !phoneWaiting)
     return {title: phoneCall.state === "waiting-incoming" ? "通話を受けました（AIを接続中）" : "通話中（AIが応対しています）",
@@ -1667,8 +1674,8 @@ function phoneStatusView() {
   if (setupPhase === "running") return {title: "スマホ受付を処理しています", next: "この画面で応対と終了の状態を確認できます。"};
   if (setupPhase === "stopping") return {title: "停止を確認しています", next: "停止要求を送信しました。まだ停止完了ではありません。"};
   const hangup = phoneHangup ? phoneHangupText(phoneHangup.result) : null;
-  if (setupPhase === "finished") return {title: hangup ? "AI受付がエラーで止まりました" : setupResult?.finalization === "unconfirmed" ? "終了状態を確認できません" : "受付処理が終了しました",
-    next: (hangup ? hangup[1] + (phoneHangup.recorded ? "" : "受付履歴への記録は未確認です。") + " " : "") +
+  if (setupPhase === "finished") return {title: hangup ? leftCall ? leftTitle : "AI受付がエラーで止まりました" : setupResult?.finalization === "unconfirmed" ? "終了状態を確認できません" : "受付処理が終了しました",
+    next: (hangup ? hangup[1] + (phoneHangup.recorded === false ? "受付履歴への記録は未確認です。" : "") + " " : "") +
       "結果は下の詳細で確認できます。「スマホ受付の待受を開始」を押すと次の待受を始めます。", detail: [phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
       (phoneLastOutcome.media_error ? "（エラー " + phoneLastOutcome.media_error + "）" : "") +
       "\n経過 " + (phoneLastOutcome.elapsed_ms / 1000).toFixed(1) + "秒・受信ブロック " + phoneLastOutcome.reads +

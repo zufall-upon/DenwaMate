@@ -299,13 +299,13 @@ class PhonePeerTest(unittest.TestCase):
             os.close(native_out)
             os.close(native_in)
 
-    def test_only_a_failure_hangs_up_the_answered_call(self):
+    def test_only_a_failure_is_reported_for_the_answered_call(self):
         try:
             from windows_phone.supervisor import reception_failed
         except ImportError:
             from supervisor import reception_failed
-        def console(verdict, handoff=False):
-            return types.SimpleNamespace(handoff_requested=handoff, phone_fault_verdict=lambda: verdict)
+        def console(verdict):
+            return types.SimpleNamespace(phone_fault_verdict=lambda: verdict)
         quiet, stopped = threading.Event(), threading.Event()
         stopped.set()
         for raised, user, seen, expected in (
@@ -317,22 +317,57 @@ class PhonePeerTest(unittest.TestCase):
                 (False, quiet, console("normal"), False),
                 (True, quiet, console("normal"), True),
                 (True, quiet, console("user"), False),
-                (True, stopped, console("fault"), False),  # a person's stop
-                (True, quiet, console("fault", handoff=True), False)):  # taken over
+                (True, stopped, console("fault"), False)):  # a person's stop
             with self.subTest(raised=raised, user=user.is_set(), console=seen):
                 self.assertIs(reception_failed(raised, user, seen, wait=.05), expected)
-        # "Answer myself" can arrive while the verdict is still being read.
-        for first, last in ((None, "fault"), ("fault", "fault"), (None, None)):
-            seen = console(None)
-            answers = iter((first,) if first == "fault" else (first, last))
+        # The person's stop can arrive while the verdict is still being read.
+        for first, last in ((None, "fault"), (None, None)):
+            user = threading.Event()
+            answers = iter((first,))
             def verdict():
-                value = next(answers, last)
-                if value == last:
-                    seen.handoff_requested = True
+                value = next(answers, "end")
+                if value == "end":
+                    user.set()
+                    return last
                 return value
+            seen = console(None)
             seen.phone_fault_verdict = verdict
-            with self.subTest(taken_over_while=(first, last)):
-                self.assertIs(reception_failed(last is None, quiet, seen, wait=.05), False)
+            with self.subTest(stopped_while=(first, last)):
+                self.assertIs(reception_failed(False, user, seen, wait=.05), False)
+
+    def test_the_left_call_is_shown_before_the_worker_is_released(self):
+        try:
+            from windows_phone import supervisor
+        except ImportError:
+            import supervisor
+        session = supervisor.Session.__new__(supervisor.Session)
+        session.failure, session.finished = None, threading.Event()
+        session.owner = types.SimpleNamespace(hangup=None)
+        self.assertIsNone(session.hangup_result())
+        self.assertIsNone(session.live_hangup_result())
+        session.failure = ("test", time.monotonic())
+        self.assertIsNone(session.live_hangup_result())  # the report may still arrive
+        session.owner.hangup = "left-connected"
+        self.assertEqual(session.live_hangup_result(), "left-connected")
+        session.owner.hangup = None
+        session.failure = ("test", time.monotonic() - supervisor.REPORT_WAIT_SECONDS)
+        self.assertEqual(session.live_hangup_result(), "state-unknown")
+        session.failure = ("test", time.monotonic())
+        session.finished.set()
+        self.assertEqual(session.live_hangup_result(), "state-unknown")
+        try:
+            from api_setup import TrialSetup
+        except ImportError:
+            self.skipTest("reception runtime unavailable")
+        setup = TrialSetup.__new__(TrialSetup)
+        setup.lock = threading.RLock()
+        setup.phone_session, setup.phone_hangup, setup.phone_left_call = session, None, None
+        session.finished.clear()
+        self.assertIsNone(setup.tray_left_call())
+        session.owner.hangup = "left-connected"
+        self.assertEqual(setup.tray_left_call(), {"id": "test", "result": "left-connected"})
+        self.assertEqual((setup.phone_hangup["result"], setup.phone_hangup["recorded"]),
+                         ("left-connected", None))
 
     def test_the_persons_end_request_wins_over_a_later_cleanup_failure(self):
         try:
@@ -349,7 +384,7 @@ class PhonePeerTest(unittest.TestCase):
         self.assertEqual(verdict("console-action", reason="media-fault"), "fault")
         self.assertEqual(verdict("incoming-runner"), "fault")
 
-    def test_failed_reception_asks_to_hang_up_and_keeps_the_report(self):
+    def test_failed_reception_asks_about_the_call_and_keeps_the_report(self):
         rd, native_out = os.pipe()
         native_in, wr = os.pipe()
         peer = Mock(stopped=False)
@@ -370,6 +405,10 @@ class PhonePeerTest(unittest.TestCase):
         buffer = bytearray(b"A" + bytes(328) + b"U\x03")
         self.assertEqual(late_outcome(buffer, found), (None, True))
         self.assertEqual(found, ["taken-over"])
+        for code, result in ((5, "state-unknown"), (6, "left-connected")):
+            found = []
+            late_outcome(bytearray([ord("U"), code]), found)
+            self.assertEqual(found, [result])
         with self.assertRaises(ValueError):
             late_outcome(bytearray(b"U\x09"), found)
 
