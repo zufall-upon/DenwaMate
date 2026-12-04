@@ -1889,8 +1889,12 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
   });
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const port = server.address().port;
+  // Without these, Edge signs the new profile in with the Windows account and
+  // syncs that person's data into it.
   const proc = spawn(edge, ["--headless=new", "--disable-gpu", "--disable-background-networking",
-    "--no-first-run", "--no-default-browser-check", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
+    "--no-first-run", "--no-default-browser-check", "--disable-sync",
+    "--disable-features=msImplicitSignin,msEdgeSignInWithWindowsAccount,EdgeSync",
+    "--remote-debugging-port=0", `--user-data-dir=${profile}`, "about:blank"],
     {stdio: ["ignore", "ignore", "pipe"], windowsHide: true});
   let browserError = "";
   proc.stderr.on("data", chunk => { browserError = (browserError + chunk.toString()).slice(-4000); });
@@ -2640,12 +2644,23 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
         await Promise.race([new Promise(resolve => proc.once("exit", resolve)), delay(5000)]);
       }
     }
-    // Keep diagnostic profiles on failure or if the browser may still be
-    // running. Successful captures do not need the disposable profile.
-    if (completed && (proc.exitCode !== null || proc.signalCode !== null))
-      console.log("Fixture profile retained: " + profile);
-    else if (completed)
+    // The disposable profile must never hold a synced account.
+    // Edge creates an empty "Sync Data" store even with sync disabled; a
+    // signed-in account shows as an e-mail in Preferences or as Nigori.bin.
+    const synced = ["Nigori.bin", "Bookmarks"].filter(name => fs.existsSync(path.join(profile, "Default", name)));
+    try {
+      const prefs = fs.readFileSync(path.join(profile, "Default", "Preferences"), "utf8");
+      if (/"email"\s*:\s*"[^"]+@/.test(prefs)) synced.push("signed-in account");
+    } catch {}
+    // The disposable profile is removed after every run, also on failure;
+    // only a browser that may still be running keeps it.
+    if (proc.exitCode !== null || proc.signalCode !== null) {
+      fs.rmSync(profile, {recursive: true, force: true, maxRetries: 5, retryDelay: 200});
+      console.log("Fixture profile removed: " + profile);
+    } else
       console.warn(`Browser exit unconfirmed; fixture profile retained: ${profile}`);
+    if (synced.length && completed)
+      throw new Error("isolated Edge profile was signed in or synced (" + synced.join(", ") + ")");
     await new Promise(resolve => server.close(resolve));
   }
 }
