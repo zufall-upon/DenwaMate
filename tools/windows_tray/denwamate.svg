@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="917 -2 470 470">
+  <!-- Source drawing of denwamate.ico: the banner's mint speech bubble and navy silhouette. -->
+  <path fill="#79cbb4" d="M1072 57h162c88 0 148 57 148 142s-60 144-148 144h-65l-79 67 12-67h-30c-87 0-149-59-149-144S985 57 1072 57Z"/>
+  <g transform="translate(1153 170) scale(1.52)" fill="#172e40">
+    <path d="M-65 99V74c0-29 22-46 53-49h24c32 3 53 20 53 49v25c0 6-3 9-9 9H-56c-6 0-9-3-9-9Z"/>
+    <circle cy="-5" r="48"/>
+  </g>
+</svg>

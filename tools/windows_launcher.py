@@ -138,7 +138,10 @@ def main(argv=()):
 
     print("DenwaMateを起動しています。通話や有料接続は自動では始まりません。", flush=True)
     restore_headset()
-    print("終了するときは、先に画面で通話を終え、この窓でCtrl+Cを押してください。", flush=True)
+    if os.environ.get("DENWAMATE_TRAY") == "1":
+        print("終了するときは、先に画面で通話を終え、タスクトレイのDenwaMateで「終了」を選んでください。", flush=True)
+    else:
+        print("終了するときは、先に画面で通話を終え、この窓でCtrl+Cを押してください。", flush=True)
     page_url = f"http://127.0.0.1:{port}/"
     ready_line = f"DenwaMate local PoC http://127.0.0.1:{port} / Ctrl-C to stop"
     env = os.environ.copy()

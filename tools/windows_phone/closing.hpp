@@ -59,8 +59,11 @@ enum class HangUp : unsigned char { ended=1, already_ended=2, taken_over=3, othe
 enum class CallState { talking, held, ended, other };
 
 // True only while the retained call is still ours to end. audio_was_local: the
-// reception had the call audio on this PC, so audio found elsewhere means a
-// person took the call over on the phone.
+// reception had the call audio on this PC (or Windows accepted moving it here),
+// so audio found elsewhere means a person took the call over on the phone.
+// Before that, a phone-side move cannot be told apart from the answered call's
+// first state; the failed reception ends it rather than leave the caller in
+// silence.
 template<class Call> bool may_end_call(Call& call,bool audio_was_local,HangUp& why){
     why=HangUp::failed;
     if(!call.owned())return false;

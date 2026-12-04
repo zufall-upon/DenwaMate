@@ -99,6 +99,7 @@ try {
     Copy-Item -LiteralPath (Join-Path $payload 'windows-phone') -Destination $InstallRoot -Recurse
     Copy-Item -LiteralPath (Join-Path $payload 'wsl') -Destination $InstallRoot -Recurse
     foreach ($name in 'Uninstall.ps1', 'Uninstall.cmd') { Copy-Item -LiteralPath (Join-Path $bundle $name) -Destination $InstallRoot }
+    Copy-Item -LiteralPath (Join-Path $payload 'tray\DenwaMate.exe') -Destination $InstallRoot
     foreach ($name in 'PhoneWorker.ps1', 'Enable-PhoneReception.ps1', 'Enable-PhoneReception.cmd',
             'install_headset_switch.ps1', 'headset_switch.ps1') {
         Copy-Item -LiteralPath (Join-Path $payload ('phone-entry\' + $name)) -Destination $InstallRoot
@@ -106,19 +107,10 @@ try {
     $scripts = WslPath (Join-Path $InstallRoot 'wsl')
     $receipt.wsl_scripts = $scripts
 
-    $envs = 'DENWAMATE_PRIVATE="' + $private + '" DENWAMATE_BRIDGE="' + $app + '/.denwamate/bridge"'
-    if ($DisableHeadsetSwitch) { $envs += ' DENWAMATE_HEADSET_SWITCH=0' }
-    $portArg = ''
-    if ($Port -ne 8765) { $portArg = ' --port ' + $Port }
-    # Before starting, offer to replace an older phone worker registration.
-    $start = "@echo off`r`nchcp 65001 >nul`r`ntitle DenwaMate`r`n" +
-        "setlocal`r`nset `"PSModulePath=`"`r`n" +
-        "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0Enable-PhoneReception.ps1`" -OnlyIfOutdated`r`nendlocal`r`n" +
-        'wsl.exe -d ' + $Distro + ' --cd "' + $app + '" -e env ' + $envs + ' "' + $private +
-        '/.sortie-env/python/bin/python" -B "' + $app + '/tools/windows_launcher.py"' + $portArg + "`r`n"
-    $stop = "@echo off`r`nchcp 65001 >nul`r`n" +
-        'wsl.exe -d ' + $Distro + ' -e sh "' + $scripts + '/wsl-stop.sh" "' + $app + '"' + "`r`n" +
-        "set DENWAMATE_STOP=%ERRORLEVEL%`r`nif /i not `"%~1`"==`"/quiet`" pause`r`nexit /b %DENWAMATE_STOP%`r`n"
+    # DenwaMate.exe reads install.json and runs without a console window; these
+    # files only keep the earlier command names working.
+    $start = "@echo off`r`nstart `"`" `"%~dp0DenwaMate.exe`"`r`n"
+    $stop = "@echo off`r`nstart `"`" /wait `"%~dp0DenwaMate.exe`" --stop %*`r`nexit /b %ERRORLEVEL%`r`n"
     [IO.File]::WriteAllText((Join-Path $InstallRoot 'DenwaMate.cmd'), $start, $NoBom)
     [IO.File]::WriteAllText((Join-Path $InstallRoot 'DenwaMate-Stop.cmd'), $stop, $NoBom)
     $receipt.files = @(Get-ChildItem -LiteralPath $InstallRoot -Recurse -File | ForEach-Object { $_.FullName }) + @((Join-Path $InstallRoot 'install.json'))
@@ -127,14 +119,17 @@ try {
         $null = New-Item -ItemType Directory -Path $shortcutDir
         $shell = New-Object -ComObject WScript.Shell
         $links = @(
-            @('DenwaMate.lnk', 'DenwaMate.cmd', 'DenwaMateを起動します'),
-            @('DenwaMateを停止.lnk', 'DenwaMate-Stop.cmd', 'このPCで起動したDenwaMateを停止します'),
-            @('スマホ受付を有効にする.lnk', 'Enable-PhoneReception.cmd', 'スマホの着信を受付で扱う通話workerを登録します'),
-            @('DenwaMateをアンインストール.lnk', 'Uninstall.cmd', 'DenwaMateを削除します(履歴とAPIキーは残します)'))
+            @('DenwaMate.lnk', '', 'DenwaMateを起動します'),
+            @('DenwaMateを停止.lnk', '--stop', 'このPCで起動したDenwaMateを停止します'),
+            @('スマホ受付を有効にする.lnk', '--enable-phone', 'スマホの着信を受付で扱う通話workerを登録します'),
+            @('DenwaMateをアンインストール.lnk', '--uninstall', 'DenwaMateを削除します(履歴とAPIキーは残します)'))
+        $trayPath = Join-Path $InstallRoot 'DenwaMate.exe'
         foreach ($link in $links) {
             $path = Join-Path $shortcutDir $link[0]
             $shortcut = $shell.CreateShortcut($path)
-            $shortcut.TargetPath = Join-Path $InstallRoot $link[1]
+            $shortcut.TargetPath = $trayPath
+            $shortcut.Arguments = $link[1]
+            $shortcut.IconLocation = "$trayPath,0"
             $shortcut.WorkingDirectory = $InstallRoot
             $shortcut.Description = $link[2]
             $shortcut.Save()
@@ -142,6 +137,7 @@ try {
         }
     }
 
+    $worker = $null
     if ($RegisterPhoneWorker) {
         . (Join-Path $InstallRoot 'PhoneWorker.ps1')
         $worker = Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $InstallRoot
@@ -153,17 +149,39 @@ try {
     [IO.File]::WriteAllText((Join-Path $InstallRoot 'install.json'), ($receipt | ConvertTo-Json -Depth 4), $NoBom)
 } catch {
     Write-Host "導入を中止しました: $($_.Exception.Message)" -ForegroundColor Red
+    # A registration or headset switch made just now must not outlive the folder.
+    $keepRoot = $false
+    if ($receipt.phone_worker_registered -or $receipt.headset_switch_installed) {
+        try {
+            . (Join-Path $InstallRoot 'PhoneWorker.ps1')
+            if (!(Remove-DenwaMateHeadsetSwitch -Receipt $receipt -InstallRoot $InstallRoot)) { $keepRoot = $true }
+            if ($receipt.phone_worker_registered) {
+                $folder = Join-Path $InstallRoot 'windows-phone'
+                foreach ($package in @(Get-AppxPackage -Name $receipt.phone_package_name | Where-Object { Test-DenwaMateSamePath $_.InstallLocation $folder })) {
+                    Remove-AppxPackage -Package $package.PackageFullName -PreserveApplicationData -ErrorAction Stop
+                }
+                if ($receipt.phone_worker_replaced_manifest) {
+                    Add-AppxPackage -Register $receipt.phone_worker_replaced_manifest -ErrorAction Stop
+                    Write-Host '入れ替える前の通話workerを登録し直しました。' -ForegroundColor Yellow
+                }
+            }
+        } catch {
+            Write-Host "通話workerまたはヘッドセット切替を元に戻せませんでした: $($_.Exception.Message)" -ForegroundColor Red
+            $keepRoot = $true
+        }
+    }
     foreach ($path in $receipt.shortcuts) { if (Test-Path -LiteralPath $path) { Remove-Item -LiteralPath $path } }
     if ($shortcutDir -and (Test-Path -LiteralPath $shortcutDir)) { Remove-Item -LiteralPath $shortcutDir -Recurse }
-    if (Test-Path -LiteralPath $InstallRoot) { Remove-Item -LiteralPath $InstallRoot -Recurse }
+    if ($keepRoot) { Write-Host "導入先は残しました: $InstallRoot" -ForegroundColor Yellow }
+    elseif (Test-Path -LiteralPath $InstallRoot) { Remove-Item -LiteralPath $InstallRoot -Recurse }
     & wsl.exe -d $Distro -e sh ((WslPath $payload) + '/wsl/wsl-uninstall.sh') --app $app --private $private --install-id $id
     exit 1
 }
 
 Write-Host ''
 Write-Host 'DenwaMateを導入しました。' -ForegroundColor Green
-Write-Host "  起動: $(Join-Path $InstallRoot 'DenwaMate.cmd')  (画面 http://127.0.0.1:$Port/ )"
-Write-Host "  停止: $(Join-Path $InstallRoot 'DenwaMate-Stop.cmd')"
+Write-Host "  起動: $(Join-Path $InstallRoot 'DenwaMate.exe')  (タスクトレイに常駐します。画面 http://127.0.0.1:$Port/ )"
+Write-Host "  停止: タスクトレイのDenwaMateで「終了」、または $(Join-Path $InstallRoot 'DenwaMate-Stop.cmd')"
 Write-Host "  削除: $(Join-Path $InstallRoot 'Uninstall.cmd')"
 $outdated = $false
 try {
@@ -171,10 +189,14 @@ try {
     $outdated = (Get-DenwaMateWorkerStatus -InstallRoot $InstallRoot).State -eq 'outdated'
 } catch { Write-Host "通話workerの登録状態を確認できませんでした: $($_.Exception.Message)" -ForegroundColor Yellow }
 if ($outdated) {
-    Write-Host '  古い版の通話workerが登録されています。DenwaMateを起動すると入れ替えの案内が出るので、内容を読んで yes と入力してください。' -ForegroundColor Yellow
+    Write-Host '  古い版の通話workerが登録されています。DenwaMateを起動すると入れ替えの確認画面が出るので、内容を読んで「はい」を選んでください。' -ForegroundColor Yellow
 } elseif (!$receipt.phone_worker_registered) {
     $entry = Join-Path $InstallRoot 'Enable-PhoneReception.cmd'
     if ($shortcutDir) { $entry = 'スタートメニューの「スマホ受付を有効にする」' }
     Write-Host "  スマホ受付は未登録です。使うときは $entry を実行してください。"
+}
+if ($worker -eq 'restore-failed') {
+    Write-Host 'DenwaMateは導入しましたが、通話workerが登録されていない状態です。次にDenwaMateを起動すると、登録し直す案内が出ます。' -ForegroundColor Red
+    exit 6
 }
 exit 0

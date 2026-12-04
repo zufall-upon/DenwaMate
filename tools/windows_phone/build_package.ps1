@@ -51,16 +51,18 @@ try {
     try {$hash=$sha.ComputeHash([Text.Encoding]::Unicode.GetBytes($encoded))} finally {$sha.Dispose()}
     $pins+="`nconstexpr unsigned char ParentCommandHash[]={"+($hash -join ',')+'};'
     [IO.File]::WriteAllText((Join-Path $dest 'worker_identity.hpp'),$pins)
-    & cmd.exe /d /c "call `"$bat`" >nul && cl /nologo /std:c++17 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /DWIN32_LEAN_AND_MEAN /DNOMINMAX /FIworker_identity.hpp /I. `"$src`" /Fo:worker.obj /Fe:inspect.exe /link /Brepro /INCREMENTAL:NO windowsapp.lib OneCore.lib crypt32.lib advapi32.lib setupapi.lib ksuser.lib user32.lib"
+    & cmd.exe /d /c "call `"$bat`" >nul && cl /nologo /std:c++17 /EHsc /W4 /WX /permissive- /utf-8 /O2 /MT /DWIN32_LEAN_AND_MEAN /DNOMINMAX /FIworker_identity.hpp /I. `"$src`" /Fo:worker.obj /Fe:inspect.exe /link /Brepro /INCREMENTAL:NO /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup windowsapp.lib OneCore.lib crypt32.lib advapi32.lib setupapi.lib ksuser.lib user32.lib"
     if ($LASTEXITCODE) { throw 'worker build failed' }
-    & '.\inspect.exe'
+    # The worker is a windowless (GUI subsystem) program, so activation opens no
+    # console window; piping makes PowerShell wait for its exit code.
+    & '.\inspect.exe' | Out-Null
     if ($LASTEXITCODE -ne 2) { throw 'worker accepted an unsolicited launch' }
     $null = New-Item -ItemType Directory -Path 'Assets'
     foreach ($name in 'Logo150.png','Logo44.png','StoreLogo.png') {
         Copy-Item -LiteralPath (Join-Path $PSScriptRoot "Assets\$name") -Destination 'Assets'
     }
     Copy-Item -LiteralPath $ClosingFile -Destination 'Assets/reception-closing.wav'
-    & '.\inspect.exe' --check-closing-asset
+    & '.\inspect.exe' --check-closing-asset | Out-Null
     if ($LASTEXITCODE) { throw 'packaged closing format rejected' }
     # Publish the manifest last; a partial build is not an installable package.
     [IO.File]::WriteAllBytes((Join-Path $dest 'AppxManifest.xml'),$manifestBytes)

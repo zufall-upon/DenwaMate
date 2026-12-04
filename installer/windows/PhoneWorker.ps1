@@ -8,6 +8,32 @@ function Set-DenwaMateReceiptValue($Receipt, [string]$Name, $Value) {
     else { $Receipt | Add-Member -NotePropertyName $Name -NotePropertyValue $Value -Force }
 }
 
+# DenwaMate.exe runs these scripts without a console (DENWAMATE_GUI=1) and shows
+# the question in its own window; from a terminal it is typed as before.
+function Test-DenwaMateGui { return $env:DENWAMATE_GUI -eq '1' }
+function Read-DenwaMateAnswer([string]$Prompt) {
+    if (!(Test-DenwaMateGui)) { return Read-Host $Prompt }
+    [Console]::Out.WriteLine('@@ASK:' + $Prompt)
+    [Console]::Out.Flush()
+    return ([string][Console]::In.ReadLine()).Trim([char]0xFEFF, ' ')
+}
+
+# 'standby', 'call' or 'stopped' from the running DenwaMate on this port, or
+# $null when no DenwaMate answers there.
+function Get-DenwaMateReceptionState([int]$Port) {
+    try {
+        $request = [Net.HttpWebRequest]::Create("http://127.0.0.1:$Port/tray-status")
+        $request.Proxy = $null
+        $request.AllowAutoRedirect = $false
+        $request.Timeout = 3000
+        $response = $request.GetResponse()
+        try {
+            $reader = New-Object IO.StreamReader($response.GetResponseStream(), [Text.Encoding]::UTF8)
+            return [string]($reader.ReadToEnd() | ConvertFrom-Json).state
+        } finally { $response.Close() }
+    } catch { return $null }
+}
+
 # 'present', 'partial' or 'absent'. Reading needs no administrator approval.
 function Get-DenwaMateHeadsetSwitchState([string]$SwitchRoot) {
     $targets = Test-Path -LiteralPath (Join-Path $SwitchRoot 'targets.json')
@@ -64,8 +90,18 @@ function Add-DenwaMateHeadsetSwitch {
         return 'failed'
     }
     Write-Host '上のヘッドホンのハンズフリーを、待受中だけ自動でOFFにする仕組みを登録します。'
-    Write-Host '管理者の確認が1回出ます。続けて開く画面で内容を確認し、登録する場合は y を入力してください。'
-    $code = Invoke-DenwaMateHeadsetScript $InstallRoot @('-Owner', $Receipt.install_id)
+    $register = @('-Owner', $Receipt.install_id)
+    if (Test-DenwaMateGui) {
+        Write-Host '登録する場合は、続けて管理者の確認が1回出ます。'
+        if ((Read-DenwaMateAnswer '上のヘッドセット切替を登録しますか') -cne 'yes') {
+            Write-Host 'ヘッドセット切替は登録しませんでした。'
+            return 'declined'
+        }
+        $register += '-Confirmed'
+    } else {
+        Write-Host '管理者の確認が1回出ます。続けて開く画面で内容を確認し、登録する場合は y を入力してください。'
+    }
+    $code = Invoke-DenwaMateHeadsetScript $InstallRoot $register
     if ($code -eq 0) {
         Set-DenwaMateReceiptValue $Receipt 'headset_switch_installed' $true
         Write-Host 'ヘッドセット切替を登録しました。' -ForegroundColor Green
@@ -92,7 +128,9 @@ function Remove-DenwaMateHeadsetSwitch {
         return $true
     }
     Write-Host 'この導入が登録したヘッドセット切替を削除します(管理者の確認が1回出ます)...'
-    return (Invoke-DenwaMateHeadsetScript $InstallRoot @('-Uninstall', '-Owner', $Receipt.install_id)) -eq 0
+    $remove = @('-Uninstall', '-Owner', $Receipt.install_id)
+    if (Test-DenwaMateGui) { $remove += '-Confirmed' }
+    return (Invoke-DenwaMateHeadsetScript $InstallRoot $remove) -eq 0
 }
 
 $DenwaMateWorkerFiles = 'AppxManifest.xml', 'inspect.exe', 'inspect.exe.manifest', 'NormalRelay.dll',
@@ -125,17 +163,30 @@ function Test-DenwaMateSamePath([string]$Left, [string]$Right) {
     return [IO.Path]::GetFullPath($Left).TrimEnd('\') -eq [IO.Path]::GetFullPath($Right).TrimEnd('\')
 }
 
+# The other DenwaMate installation a registered worker folder belongs to, or $null.
+function Get-DenwaMateOwnerInstall([string]$Location) {
+    try {
+        if (!$Location -or (Split-Path -Leaf $Location) -ne 'windows-phone') { return $null }
+        $root = Split-Path -Parent $Location
+        $path = Join-Path $root 'install.json'
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+        if (([IO.File]::ReadAllText($path) | ConvertFrom-Json).product -ne 'DenwaMate') { return $null }
+        return $root
+    } catch { return $null }
+}
+
 # Compares the registered phone worker with this installation's windows-phone
 # folder (verified against the pinned release when it was installed). Read only.
 # State: 'absent', 'here' (this folder), 'current-elsewhere' (same version and
-# files), 'outdated' (same package, other version or files) or 'foreign'.
+# files), 'outdated' (older version), 'newer' (newer version), 'different'
+# (same version, other files) or 'foreign'.
 function Get-DenwaMateWorkerStatus {
     param([Parameter(Mandatory=$true)][string]$InstallRoot)
     $folder = Join-Path $InstallRoot 'windows-phone'
     $manifest = Join-Path $folder 'AppxManifest.xml'
     $wanted = Read-DenwaMateWorkerManifest $manifest
     $existing = @(Get-AppxPackage -Name $wanted.Name)
-    $status = [pscustomobject]@{ State = 'absent'; Folder = $folder; Manifest = $manifest; Wanted = $wanted; Package = $null }
+    $status = [pscustomobject]@{ State = 'absent'; Folder = $folder; Manifest = $manifest; Wanted = $wanted; Package = $null; OtherInstall = $null }
     if (!$existing.Count) { return $status }
     $status.Package = $existing[0]
     if ($existing.Count -ne 1 -or $existing[0].Publisher -cne $wanted.Publisher) {
@@ -144,28 +195,56 @@ function Get-DenwaMateWorkerStatus {
     }
     $location = [string]$existing[0].InstallLocation
     $here = Test-DenwaMateSamePath $location $folder
-    $same = [string]$existing[0].Version -eq $wanted.Version
-    if ($same -and !$here) {
-        foreach ($file in $DenwaMateWorkerFiles) {
-            $old = if ($location) { Join-Path $location $file }
-            if (!$old -or !(Test-Path -LiteralPath $old -PathType Leaf) -or
-                    (Get-DenwaMateFileHash $old) -ne (Get-DenwaMateFileHash (Join-Path $folder $file))) {
-                $same = $false
-                break
-            }
+    if (!$here) { $status.OtherInstall = Get-DenwaMateOwnerInstall $location }
+    $registered = $null
+    $current = $null
+    if (![version]::TryParse([string]$existing[0].Version, [ref]$registered) -or
+            ![version]::TryParse([string]$wanted.Version, [ref]$current)) {
+        $status.State = 'different'
+        return $status
+    }
+    if ($registered -lt $current) { $status.State = 'outdated'; return $status }
+    if ($registered -gt $current) { $status.State = 'newer'; return $status }
+    if ($here) { $status.State = 'here'; return $status }
+    foreach ($file in $DenwaMateWorkerFiles) {
+        $old = if ($location) { Join-Path $location $file }
+        if (!$old -or !(Test-Path -LiteralPath $old -PathType Leaf) -or
+                (Get-DenwaMateFileHash $old) -ne (Get-DenwaMateFileHash (Join-Path $folder $file))) {
+            $status.State = 'different'
+            return $status
         }
     }
-    $status.State = if (!$same) { 'outdated' } elseif ($here) { 'here' } else { 'current-elsewhere' }
+    $status.State = 'current-elsewhere'
     return $status
+}
+
+# Where the registration is, in words a person can act on.
+function Write-DenwaMateRegistration($Status) {
+    $old = $Status.Package
+    Write-Host "  現在の登録: 版 $($old.Version)  $($old.InstallLocation)"
+    Write-Host "  今回の版:   版 $($Status.Wanted.Version)  $($Status.Folder)"
+    if ($Status.OtherInstall) {
+        Write-Host "  この登録は、別の導入先のDenwaMateのものです: $($Status.OtherInstall)" -ForegroundColor Yellow
+    } elseif (!(Test-DenwaMateSamePath $old.InstallLocation $Status.Folder)) {
+        Write-Host '  この登録は、この導入先とは別の場所のものです。' -ForegroundColor Yellow
+    }
+}
+
+# Whether the old registration's files are there to register it again.
+function Test-DenwaMateWorkerFiles([string]$Location) {
+    if (!$Location) { return $false }
+    foreach ($file in $DenwaMateWorkerFiles) {
+        if (!(Test-Path -LiteralPath (Join-Path $Location $file) -PathType Leaf)) { return $false }
+    }
+    return $true
 }
 
 # The manifest that can register the old worker again, or $null when what is
 # needed to restore it is not there.
 function Get-DenwaMateRestoreManifest($Package, $Wanted) {
     try {
-        if (!$Package.IsDevelopmentMode -or !$Package.InstallLocation) { return $null }
+        if (!$Package.IsDevelopmentMode -or !(Test-DenwaMateWorkerFiles $Package.InstallLocation)) { return $null }
         $path = Join-Path $Package.InstallLocation 'AppxManifest.xml'
-        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
         $old = Read-DenwaMateWorkerManifest $path
         if ($old.Name -cne $Wanted.Name -or $old.Publisher -cne $Wanted.Publisher -or
                 $old.Version -ne [string]$Package.Version -or !$old.Executables.Count) { return $null }
@@ -201,7 +280,8 @@ function Get-DenwaMateWorkerUsers([string[]]$WorkerFolders) {
         foreach ($distro in @($running | Where-Object { $all -contains $_ -and $_ -notlike 'docker-desktop*' })) {
             $lines = @(& wsl.exe -d $distro -e ps -eo args)
             if ($LASTEXITCODE) { $users += "WSL ($distro) の処理を確認できません"; continue }
-            if (@($lines | Where-Object { $_ -match 'tools/(windows_launcher|poc_server)\.py' }).Count) {
+            # Also a relative path or another command line that runs the reception.
+            if (@($lines | Where-Object { $_ -match '(^|[\s/])(windows_launcher|poc_server|incoming_trial)\.py(\s|$)' }).Count) {
                 $users += "WSL ($distro) で起動中のDenwaMate"
             }
         }
@@ -215,7 +295,7 @@ function Test-DenwaMateWorkerStopped([string[]]$WorkerFolders) {
     if (!$users.Count) { return $true }
     Write-Host 'DenwaMateが動いているため、通話workerは入れ替えていません。待受中・通話中は入れ替えません。' -ForegroundColor Yellow
     foreach ($user in $users) { Write-Host "  - $user" }
-    Write-Host '通話を終えてから、DenwaMateの窓で Ctrl+C を押すか「DenwaMateを停止」で止め、もう一度実行してください。'
+    Write-Host '通話を終えてから、タスクトレイのDenwaMateで「終了」を選ぶか「DenwaMateを停止」で止め、もう一度実行してください。'
     return $false
 }
 
@@ -247,6 +327,7 @@ function Update-DenwaMatePhoneWorker($Status, [string]$RestoreManifest) {
         Write-Host "今回の版を登録できませんでした: $($_.Exception.Message)" -ForegroundColor Red
     }
     try {
+        if (!$RestoreManifest) { throw '元の版のファイルがそろっていないため、登録し直せません' }
         Write-Host '元の版を登録し直しています...'
         foreach ($left in @(Get-AppxPackage -Name $name)) {
             if (!(Test-DenwaMateSamePath $left.InstallLocation $old.InstallLocation)) {
@@ -275,20 +356,67 @@ function Test-DenwaMateDeveloperMode([string]$Mode) {
     return [bool]($value -and $value.AllowDevelopmentWithoutDevLicense -eq 1)
 }
 
+# What the next start needs to guide the person after a replacement that left no
+# phone worker registered; cleared once a registration exists again.
+function Set-DenwaMateRecovery($Receipt, $Old) {
+    $manifest = $null
+    if ($Old -and $Old.InstallLocation) { $manifest = Join-Path $Old.InstallLocation 'AppxManifest.xml' }
+    Set-DenwaMateReceiptValue $Receipt 'phone_worker_recovery' ([pscustomobject]@{
+        old_location = [string]$Old.InstallLocation; old_manifest = $manifest; at = (Get-Date).ToString('o') })
+    $Receipt.phone_worker_registered = $false
+}
+
+# Registers this version when a failed replacement left none. Returns
+# 'registered', 'declined', 'restored' or 'restore-failed'.
+function Repair-DenwaMatePhoneWorker($Receipt, $Status) {
+    Write-Host '前回の入れ替えで、スマホ受付の通話workerが登録されていないままになっています。' -ForegroundColor Yellow
+    $old = $Receipt.phone_worker_recovery
+    if ($old.old_location) { Write-Host "  前の登録の場所: $($old.old_location)" }
+    if ((Read-DenwaMateAnswer '今回の版を登録し直す場合は yes と入力してください') -cne 'yes') {
+        Write-Host '登録していません。次の起動でもう一度案内します。'
+        return 'declined'
+    }
+    try {
+        Add-AppxPackage -Register $Status.Manifest -ErrorAction Stop
+        if (!@(Get-AppxPackage -Name $Status.Wanted.Name | Where-Object { Test-DenwaMateSamePath $_.InstallLocation $Status.Folder }).Count) {
+            throw '登録後に今回の版を確認できません'
+        }
+        $Receipt.phone_worker_registered = $true
+        Set-DenwaMateReceiptValue $Receipt 'phone_worker_recovery' $null
+        Write-Host '通話workerを登録し直しました。' -ForegroundColor Green
+        return 'registered'
+    } catch { Write-Host "今回の版を登録できませんでした: $($_.Exception.Message)" -ForegroundColor Red }
+    try {
+        if (!$old.old_manifest -or !(Test-DenwaMateWorkerFiles $old.old_location)) { throw '前の版のファイルがそろっていません' }
+        Add-AppxPackage -Register $old.old_manifest -ErrorAction Stop
+        Set-DenwaMateReceiptValue $Receipt 'phone_worker_recovery' $null
+        Write-Host "前の版の通話workerを登録し直しました: $($old.old_location)" -ForegroundColor Yellow
+        return 'restored'
+    } catch {
+        Write-Host "前の版も登録し直せませんでした: $($_.Exception.Message)" -ForegroundColor Red
+        Write-Host '開発者モードがオンかを確かめて、もう一度「スマホ受付を有効にする」を実行してください。'
+        return 'restore-failed'
+    }
+}
+
 # Returns 'registered', 'current-elsewhere', 'declined', 'developer-mode-off',
-# 'elsewhere', 'running', 'unrestorable', 'not-removed', 'restored' or
+# 'elsewhere', 'newer', 'running', 'unrestorable', 'not-removed', 'restored' or
 # 'restore-failed', and records the package in the install receipt. Registering
-# or replacing an older worker needs one typed answer 'yes'.
+# or replacing a worker needs one typed answer 'yes'. -AllowUnrestorable also
+# offers to replace a registration whose old files are gone (the entry a person
+# opens, never the check before a start).
 function Register-DenwaMatePhoneWorker {
     param(
         [Parameter(Mandatory=$true)]$Receipt,
         [Parameter(Mandatory=$true)][string]$InstallRoot,
         [ValidateSet('Auto', 'On', 'Off')][string]$DeveloperMode = 'Auto',
-        [switch]$NoSettings
+        [switch]$NoSettings,
+        [switch]$AllowUnrestorable
     )
     $status = Get-DenwaMateWorkerStatus -InstallRoot $InstallRoot
     $manifest = $status.Manifest
     $Receipt.phone_package_name = $status.Wanted.Name
+    if ($status.State -ne 'absent') { Set-DenwaMateReceiptValue $Receipt 'phone_worker_recovery' $null }
     if ($status.State -eq 'here') {
         Write-Host 'この導入の通話workerは登録済みです。' -ForegroundColor Green
         $Receipt.phone_worker_registered = $true
@@ -296,7 +424,13 @@ function Register-DenwaMatePhoneWorker {
     }
     if ($status.State -eq 'current-elsewhere') {
         Write-Host "今回と同じ版の通話workerが別の場所に登録済みです。そのまま使います: $($status.Package.InstallLocation)" -ForegroundColor Green
+        if ($status.OtherInstall) { Write-Host "  別の導入先のDenwaMateの登録です: $($status.OtherInstall)" }
         return 'current-elsewhere'
+    }
+    if ($status.State -eq 'newer') {
+        Write-Host '今回より新しい版の通話workerが登録されています。古い版には入れ替えません。' -ForegroundColor Yellow
+        Write-DenwaMateRegistration $status
+        return 'newer'
     }
     if (!(Test-DenwaMateDeveloperMode $DeveloperMode)) {
         Write-Host '開発者モードがオフのため、通話workerは登録していません。' -ForegroundColor Yellow
@@ -312,20 +446,27 @@ function Register-DenwaMatePhoneWorker {
         Write-Host '同じ名前で発行元の違う登録、または複数の登録があります。既存の登録は変更しません。' -ForegroundColor Yellow
         return 'elsewhere'
     }
-    if ($status.State -eq 'outdated') {
+    if ($status.State -eq 'outdated' -or $status.State -eq 'different') {
         $old = $status.Package
         $folders = @([string]$old.InstallLocation, $status.Folder) | Where-Object { $_ }
-        Write-Host '古い版の通話workerが登録されています。' -ForegroundColor Yellow
-        Write-Host "  現在の登録: 版 $($old.Version)  $($old.InstallLocation)"
+        if ($status.State -eq 'outdated') { Write-Host '古い版の通話workerが登録されています。' -ForegroundColor Yellow }
+        else { Write-Host '同じ版番号で中身が違う通話workerが登録されています。' -ForegroundColor Yellow }
+        Write-DenwaMateRegistration $status
         $restore = Get-DenwaMateRestoreManifest $old $status.Wanted
         if (!$restore) {
-            Write-Host '元の版に戻すための情報(元の場所のマニフェストと実行ファイル)がそろっていないため、入れ替えていません。' -ForegroundColor Yellow
-            return 'unrestorable'
+            # Files that are gone cannot be registered again by anyone.
+            $broken = $old.IsDevelopmentMode -and !(Test-DenwaMateWorkerFiles $old.InstallLocation)
+            if (!$AllowUnrestorable -or !$broken) {
+                Write-Host '元の版に戻すための情報(元の場所のマニフェストと実行ファイル)がそろっていないため、入れ替えていません。' -ForegroundColor Yellow
+                if ($broken) { Write-Host '入れ替えるには、スタートメニューの「スマホ受付を有効にする」を開いてください。' }
+                return 'unrestorable'
+            }
+            Write-Host '元の版のファイルがそろっていないため、元の版には戻せません。今回の版の登録に失敗した場合は、通話workerが未登録になります。' -ForegroundColor Yellow
         }
         if (!(Test-DenwaMateWorkerStopped $folders)) { return 'running' }
-        Write-Host '古い登録を外して、今回の版を登録します。登録に失敗した場合は元の版を登録し直します。'
+        if ($restore) { Write-Host '古い登録を外して、今回の版を登録します。登録に失敗した場合は元の版を登録し直します。' }
         Write-Host 'スマホはWindowsの設定(Bluetooth)でペアリングし、Phone Link(スマホ連携)の通話機能はオフにしておいてください。'
-        $answer = Read-Host '入れ替える場合は yes と入力してください'
+        $answer = Read-DenwaMateAnswer '入れ替える場合は yes と入力してください'
         if ($answer -cne 'yes') {
             Write-Host '通話workerは入れ替えませんでした。'
             return 'declined'
@@ -333,12 +474,18 @@ function Register-DenwaMatePhoneWorker {
         # Reception may have started while the question was open.
         if (!(Test-DenwaMateWorkerStopped $folders)) { return 'running' }
         $result = Update-DenwaMatePhoneWorker $status $restore
-        if ($result -eq 'registered') { $Receipt.phone_worker_registered = $true }
+        if ($result -eq 'registered') {
+            $Receipt.phone_worker_registered = $true
+            Set-DenwaMateReceiptValue $Receipt 'phone_worker_replaced_from' $status.OtherInstall
+            Set-DenwaMateReceiptValue $Receipt 'phone_worker_replaced_manifest' $restore
+        }
+        if ($result -eq 'restore-failed') { Set-DenwaMateRecovery $Receipt $old }
         return $result
     }
+    if ($Receipt.phone_worker_recovery) { return Repair-DenwaMatePhoneWorker $Receipt $status }
     Write-Host '通話worker(スマホ受付用)をこのユーザーに登録します。開発者モードが必要です。'
     Write-Host 'スマホはWindowsの設定(Bluetooth)でペアリングし、Phone Link(スマホ連携)の通話機能はオフにしておいてください。'
-    $answer = Read-Host '登録する場合は yes と入力してください'
+    $answer = Read-DenwaMateAnswer '登録する場合は yes と入力してください'
     if ($answer -cne 'yes') {
         Write-Host '通話workerは登録しませんでした。'
         return 'declined'

@@ -7,12 +7,14 @@
 #
 # -Owner <install id> is used by the Windows installer: registration then never
 # overwrites an existing one (exit 4), and removal only removes its own.
+# -Confirmed is used when the caller already asked: the approval is the only
+# prompt and the elevated part runs without a console window.
 #
 # Registration records the headset Hands-Free AG devices present now (paired
 # headsets such as Bose). The phone's Hands-Free HF device is excluded by
 # design. Removal first re-enables any headset this switch disabled.
 param([switch]$Uninstall, [string]$User, [switch]$Elevated, [switch]$Detect,
-    [ValidatePattern('^[0-9a-f]{32}$|^$')][string]$Owner)
+    [ValidatePattern('^[0-9a-f]{32}$|^$')][string]$Owner, [switch]$Confirmed, [string]$ResultFile)
 $ErrorActionPreference = 'Stop'
 $root = Join-Path $env:ProgramData 'DenwaMate\HeadsetSwitch'
 $taskPath = '\DenwaMate\'
@@ -52,8 +54,15 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         '-Elevated', '-User', "`"$env:USERDOMAIN\$env:USERNAME`"")
     if ($Uninstall) { $arguments += '-Uninstall' }
     if ($Owner) { $arguments += @('-Owner', $Owner) }
+    $window = 'Normal'
+    $result = Join-Path $stage 'result.txt'
+    if ($Confirmed) {
+        $window = 'Hidden'
+        $arguments = @('-WindowStyle', 'Hidden') + $arguments + @('-Confirmed', '-ResultFile', "`"$result`"")
+    }
     try {
-        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -ArgumentList $arguments -Wait -PassThru
+        $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -WindowStyle $window -ArgumentList $arguments -Wait -PassThru
+        if ($Confirmed -and (Test-Path -LiteralPath $result)) { Write-Host ([IO.File]::ReadAllText($result, [Text.Encoding]::UTF8)) }
         exit $p.ExitCode
     } finally {
         Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
@@ -62,7 +71,8 @@ if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 
 function Finish([int]$code, [string]$message) {
     Write-Host $message
-    if ($Elevated) { Read-Host 'Enterキーで閉じます' | Out-Null }
+    if ($ResultFile) { [IO.File]::WriteAllText($ResultFile, $message, (New-Object System.Text.UTF8Encoding($false))) }
+    if ($Elevated -and !$Confirmed) { Read-Host 'Enterキーで閉じます' | Out-Null }
     exit $code
 }
 
@@ -81,6 +91,11 @@ try {
         foreach ($name in $tasks.Values) {
             Unregister-ScheduledTask -TaskPath $taskPath -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
         }
+        foreach ($name in $tasks.Values) {
+            if (Get-ScheduledTask -TaskPath $taskPath -TaskName $name -ErrorAction SilentlyContinue) {
+                Finish 1 ('タスク ' + $taskPath + $name + ' を削除できませんでした。登録は残しています。')
+            }
+        }
         if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
         Finish 0 '登録を削除しました。ヘッドセットのハンズフリーは元の状態です。'
     }
@@ -92,9 +107,10 @@ try {
     Write-Host '待受中にハンズフリーをOFFにするヘッドセット:'
     foreach ($f in $found) { Write-Host ('  - ' + $f.name) }
     Write-Host '（スマホのハンズフリーは対象外です）'
-    if ((Read-Host 'この内容で登録しますか？ (y/N)') -notmatch '^[yY]$') { Finish 3 '登録を中止しました。' }
+    if (!$Confirmed -and (Read-Host 'この内容で登録しますか？ (y/N)') -notmatch '^[yY]$') { Finish 3 '登録を中止しました。' }
 
     $created = [bool]$Owner
+    $rootExisted = Test-Path -LiteralPath $root
     New-Item -ItemType Directory -Path $root -Force | Out-Null
     # Administrators and SYSTEM may change the files; users may only read them.
     & icacls.exe $root /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-545:(OI)(CI)RX' | Out-Null
@@ -103,6 +119,8 @@ try {
     [IO.File]::WriteAllText((Join-Path $root 'targets.json'), (ConvertTo-Json -InputObject @($found) -Depth 3),
         (New-Object System.Text.UTF8Encoding($false)))
     if ($Owner) { [IO.File]::WriteAllText($ownerPath, $Owner) }
+    # A registration made by hand belongs to no installation.
+    elseif (Test-Path -LiteralPath $ownerPath) { Remove-Item -LiteralPath $ownerPath -Force }
 
     $taskPrincipal = New-ScheduledTaskPrincipal -UserId $User -LogonType Interactive -RunLevel Highest
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
@@ -121,7 +139,13 @@ try {
         foreach ($name in $tasks.Values) {
             Unregister-ScheduledTask -TaskPath $taskPath -TaskName $name -Confirm:$false -ErrorAction SilentlyContinue
         }
-        Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
+        # A folder that was already there can hold the switch state: keep it.
+        if (!$rootExisted) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+        else {
+            foreach ($file in 'targets.json', 'switch.ps1', 'owner.txt') {
+                Remove-Item -LiteralPath (Join-Path $root $file) -Force -ErrorAction SilentlyContinue
+            }
+        }
     }
     Finish 1 ('登録または削除に失敗しました: ' + $message)
 }

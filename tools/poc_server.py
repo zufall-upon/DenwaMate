@@ -1318,18 +1318,24 @@ class Console:
             if self.mobile_media_interrupted(call):
                 return
             self.state, self.handoff = "preparing", "準備中"
-        self.event("交代準備", "ブラウザ音声の準備・キュー破棄の応答を待機")
-        prepared = self.human.prepare()
+            # From here a person is taking the call over: a failure, also one
+            # during the preparation below, must never hang up their call. Only
+            # a failed preparation takes this back.
+            self.handoff_requested = True
+        try:
+            self.event("交代準備", "ブラウザ音声の準備・キュー破棄の応答を待機")
+            prepared = self.human.prepare()
+        except BaseException:
+            self.handoff_requested = False
+            raise
         with self.lock:
             if self.mobile_media_interrupted(call):
                 return
             if not prepared:
+                self.handoff_requested = False  # The AI reception continues.
                 self.state, self.handoff = "mock-ai", "準備失敗・元応対を維持"
                 self.event("交代失敗", f"人側音声を確認できず、{self.ai_description()}を維持")
                 return
-        # From here a person is taking the call over: a failure after this must
-        # never hang up their call.
-        self.handoff_requested = True
         try:
             lab.check(self.control(call, "PREPARE") == "prepared:human", "Rust preparation failed")
         except (OSError, ValueError, AssertionError):
@@ -1702,6 +1708,16 @@ def _serve_console(console, port, setup=None, history_store=None):
                 return None
         if parsed.path in {"/control", "/audio"}:
             return None
+        if parsed.path == "/tray-status":
+            # The Windows tray application only: no browser Origin, no details.
+            if (connection.remote_address[0] != "127.0.0.1" or parsed.query or
+                    request.headers.get("Host") != f"127.0.0.1:{port}" or
+                    request.headers.get("Origin") is not None or setup is None):
+                return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
+            body = json.dumps({"state": setup.tray_state(console.status().get("state"))}).encode()
+            return Response(200, "OK", Headers({"Content-Type": "application/json; charset=utf-8",
+                "Content-Length": str(len(body)), "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"}), body)
         files = {"/": ("index.html", "text/html; charset=utf-8"),
                  "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                  "/audio-worklet.js": ("audio-worklet.js", "text/javascript; charset=utf-8"),

@@ -1880,10 +1880,15 @@ class IncomingConsole(app.Console):
             faults = (faults or getattr(caller, 'first_external_fault', None) or
                       getattr(peer, 'first_route_fault', None))
             return "fault" if faults else None
-        if (self.runner_failed or request['reason'] == 'media-fault' or
-                request['trigger'] == 'media-fault' or self.media_fault_precedes_finish()):
+        media = (request['reason'] == 'media-fault' or request['trigger'] == 'media-fault' or
+                 self.media_fault_precedes_finish())
+        # The person ended the conversation first: a later cleanup failure is
+        # not a reason to hang up their call.
+        if request['source'] == 'console-action' and not media:
+            return "user"
+        if self.runner_failed or media:
             return "fault"
-        return "user" if request['source'] == 'console-action' else "normal"
+        return "normal"
 
     def request_finish(self, reason, source, trigger=None):
         # The runner also reports a start that failed before any call existed.

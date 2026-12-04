@@ -81,8 +81,11 @@ public:
     std::function<void(calls::PhoneLine const&,calls::PhoneCall const&,winrt::hstring const&)> bind_call{};
     // Set once this worker's call is answered. Ends only that retained call.
     std::function<HangUp(bool failed,bool audio_was_local)> end_call{};
-    // The reception had this call's audio on this PC at least once.
+    // The reception had this call's audio on this PC at least once, or Windows
+    // accepted its request to move the audio here. Audio found on the phone
+    // after that means a person took the call over.
     bool local_audio_seen=false;
+    void switch_accepted(){local_audio_seen=true;}
     // Set only while an unadmitted retained call still needs an observed Ended.
     // Cleanup must not acquire new observation authority after owner stop.
     bool unadmitted_end_pending=false;
@@ -335,6 +338,7 @@ template<class Current,class Await,class Closing>
 hf_incoming::media::Result exchange_call(RetainedCall& call, WorkerLink& link,
         Current current,Await& await,Closing closing) {
     if(!current() || !link.accepted())return hf_incoming::media::Run({},{});
+    call.switched=[&link]{link.switch_accepted();};
     call.observe=[&link](int seen,int audio){
         if(seen>=0)link.media_seen=seen;
         if(audio>=0)link.media_audio=audio;

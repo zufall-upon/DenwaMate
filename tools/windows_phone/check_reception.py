@@ -38,7 +38,36 @@ AI_ERRORS = {
     "already-ended": ("gone", "ai", "already-ended", 20),
     "hang-up-failed": ("failed", "ai", "failed", 5),
     "user-stop": ("ended", "cancel", None, 0),   # the person's stop is no failure
+    # The person moved the call to the phone after Windows accepted our switch.
+    "moved-before-audio": ("switched", "none", "taken-over", 5),
+    # "Answer myself" pressed, and the AI fails while the person side prepares.
+    "fails-while-taking-over": ("ended", "handover", None, 0),
+    # The preparation itself fails: the AI reception's failure counts again.
+    "take-over-not-prepared": ("ended", "handover-failed", "ended", 20),
 }
+
+
+def take_over(setup, live, children, *, prepared):
+    """Answer myself, with the AI failing while the person side prepares."""
+    from check_incoming import lab
+    console=setup.current
+    lab.wait_for(lambda:console.state=="mock-ai",20,"reception never became answerable")
+    def prepare(timeout=2):
+        live.close()
+        if prepared:
+            # Slow preparation: the failed reception is judged inside it.
+            lab.wait_for(lambda:children[0].poll() is not None,40,"worker was not released while preparing")
+        return prepared
+    console.human.prepare=prepare
+    def run():
+        try:
+            console.handover()
+        except (OSError, ValueError, AssertionError, InterruptedError):
+            pass  # The failed reception may already have removed the old route.
+    thread=threading.Thread(target=run,daemon=True)
+    thread.start()
+    thread.join(timeout=45)
+    assert not thread.is_alive(), "take-over did not return"
 
 
 def ai_error(exe, name):
@@ -96,7 +125,7 @@ def ai_error(exe, name):
                         config.update(source="windows-phone",phone_audio_consent=True,phone_cost_consent=True)
                         nonce=request("prepare",settings=config)["preparation_nonce"]
                         request("start",nonce=nonce)
-                        if stop in {"ai","cancel"}:
+                        if stop in {"ai","cancel","handover","handover-failed"}:
                             def flowing():
                                 if server.setup.phase=="finished":
                                     raise RuntimeError("reception ended early: "+repr(server.setup.result))
@@ -105,8 +134,10 @@ def ai_error(exe, name):
                             lab.wait_for(flowing,25,"no reception output")
                             if stop=="ai":
                                 live.close()
-                            else:
+                            elif stop=="cancel":
                                 request("cancel",nonce=nonce)
+                            else:
+                                take_over(server.setup, live, children, prepared=stop=="handover")
                         lab.wait_for(lambda:server.setup.phase=="finished",60,"failed reception did not finish")
                         snapshot=server.setup.snapshot()
                         rows=history.read()

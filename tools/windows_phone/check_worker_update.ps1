@@ -1,4 +1,4 @@
-# Desk check of replacing an older phone worker registration. The Appx, process
+﻿# Desk check of replacing an older phone worker registration. The Appx, process
 # and WSL commands are replaced by functions over a synthetic state: nothing on
 # this PC is registered, removed or stopped. Runs in Windows PowerShell 5.1.
 # It is NOT evidence that a real registration or call works.
@@ -9,6 +9,10 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ('denwamate-worker-update-' + [guid
 $workerFiles = 'AppxManifest.xml', 'inspect.exe', 'inspect.exe.manifest', 'NormalRelay.dll',
     'Assets\Logo150.png', 'Assets\Logo44.png', 'Assets\StoreLogo.png', 'Assets\reception-closing.wav'
 $manifestText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AppxManifest.xml'))
+$currentVersion = ([xml]$manifestText).Package.Identity.Version
+$oldVersion = '0.0.0.9'
+$env:DENWAMATE_GUI = $null
+function Get-ManifestText([string]$version) { $manifestText.Replace("Version=`"$currentVersion`"", "Version=`"$version`"") }
 
 # One shared table: the entry script runs in its own script scope.
 $Fake = @{}
@@ -51,15 +55,19 @@ foreach ($name in 'Get-AppxPackage', 'Remove-AppxPackage', 'Add-AppxPackage', 'G
     if ((Get-Command $name).CommandType -ne 'Function') { throw "$name is not replaced; refusing to run" }
 }
 
-function New-Package([string]$location, [string]$version = '0.0.1.0', [string]$publisher = 'CN=DenwaMate Local Probe') {
+function New-Package([string]$location, [string]$version, [string]$publisher = 'CN=DenwaMate Local Probe') {
+    if (!$version) {
+        $path = Join-Path $location 'AppxManifest.xml'
+        $version = if (Test-Path -LiteralPath $path) { ([xml][IO.File]::ReadAllText($path)).Package.Identity.Version } else { $currentVersion }
+    }
     [pscustomobject]@{ Name = 'DenwaMate.NativeCallProbe.IncomingAO'; Publisher = $publisher; Version = $version
         InstallLocation = $location; IsDevelopmentMode = $true; Status = 'Ok'
         PackageFullName = 'synthetic_' + (Split-Path -Leaf $location) }
 }
-function New-WorkerFolder([string]$path, [string]$content) {
+function New-WorkerFolder([string]$path, [string]$content, [string]$version = $currentVersion) {
     $null = New-Item -ItemType Directory -Force -Path (Join-Path $path 'Assets')
     foreach ($file in $workerFiles) { [IO.File]::WriteAllText((Join-Path $path $file), "$content $file") }
-    [IO.File]::WriteAllText((Join-Path $path 'AppxManifest.xml'), $manifestText)
+    [IO.File]::WriteAllText((Join-Path $path 'AppxManifest.xml'), (Get-ManifestText $version))
 }
 # A fresh installation folder and an older registration elsewhere.
 function Reset-State {
@@ -69,7 +77,7 @@ function Reset-State {
     $Fake.newFolder = Join-Path $Fake.root 'windows-phone'
     $Fake.oldFolder = Join-Path $base 'normal-old'
     New-WorkerFolder $Fake.newFolder 'new'
-    New-WorkerFolder $Fake.oldFolder 'old'
+    New-WorkerFolder $Fake.oldFolder 'old' $oldVersion
     $Fake.packages = @(New-Package $Fake.oldFolder)
     $Fake.log = @(); $Fake.probed = @(); $Fake.processes = @(); $Fake.running = @(); $Fake.consoleLines = @()
     $Fake.failAdd = @(); $Fake.wslFails = $false; $Fake.startWhileAsked = $false
@@ -102,7 +110,7 @@ $script:failed = @()
 try {
     . (Join-Path $installer 'PhoneWorker.ps1')
 
-    Check 'a: older files with the same version are detected and replaced after one yes' {
+    Check 'a: an older version is detected and replaced after one yes' {
         $result = Invoke-Register
         Assert ($result -eq 'registered') "result $result"
         Assert ($Fake.questions -eq 1) "questions $($Fake.questions)"
@@ -110,9 +118,8 @@ try {
         Assert-Registered $Fake.newFolder
     }
     Check 'a: another version alone is detected' {
-        New-WorkerFolder $Fake.oldFolder 'new'
-        $Fake.packages = @(New-Package $Fake.oldFolder '0.0.0.9')
-        [IO.File]::WriteAllText((Join-Path $Fake.oldFolder 'AppxManifest.xml'), $manifestText.Replace('Version="0.0.1.0"', 'Version="0.0.0.9"'))
+        New-WorkerFolder $Fake.oldFolder 'new' $oldVersion
+        $Fake.packages = @(New-Package $Fake.oldFolder)
         $result = Invoke-Register
         Assert ($result -eq 'registered') "result $result"
         Assert-Registered $Fake.newFolder
@@ -134,6 +141,7 @@ try {
         $result = Invoke-Register
         Assert ($result -eq 'restore-failed') "result $result"
         Assert (!$Fake.receipt.phone_worker_registered) 'receipt must not claim the worker'
+        Assert ($Fake.receipt.phone_worker_recovery.old_location -eq $Fake.oldFolder) 'recovery not recorded'
     }
     Check 'd: a running phone worker prevents the replacement' {
         $Fake.processes = @([pscustomobject]@{ ProcessId = 1; ExecutablePath = (Join-Path $Fake.oldFolder 'inspect.exe') })
@@ -188,13 +196,14 @@ try {
     }
     Check 'an identical worker elsewhere is used as it is' {
         New-WorkerFolder $Fake.oldFolder 'new'
+        $Fake.packages = @(New-Package $Fake.oldFolder)
         $result = Invoke-Register
         Assert ($result -eq 'current-elsewhere') "result $result"
         Assert (!$Fake.receipt.phone_worker_registered) 'receipt must not claim another folder'
         Assert-Log @()
     }
     Check 'another publisher is left alone' {
-        $Fake.packages = @(New-Package $Fake.oldFolder '0.0.1.0' 'CN=Someone Else')
+        $Fake.packages = @(New-Package $Fake.oldFolder $oldVersion 'CN=Someone Else')
         $result = Invoke-Register
         Assert ($result -eq 'elsewhere') "result $result"
         Assert-Log @()
@@ -204,6 +213,54 @@ try {
         $result = Invoke-Register
         Assert ($result -eq 'registered') "result $result"
         Assert-Log 'add windows-phone'
+    }
+
+    Check 'a newer registration is never replaced by an older version' {
+        New-WorkerFolder $Fake.oldFolder 'newer' '9.0.0.0'
+        $Fake.packages = @(New-Package $Fake.oldFolder)
+        $text = (Invoke-Register *>&1 | Out-String -Width 4096)
+        Assert ($text -match 'newer' -and $text -match '新しい版') "output $text"
+        Assert ($Fake.questions -eq 0) 'asked'
+        Assert-Log @()
+    }
+    Check 'the same version with other files is named as such and still needs one yes' {
+        New-WorkerFolder $Fake.oldFolder 'other'
+        $Fake.packages = @(New-Package $Fake.oldFolder)
+        $Fake.answer = 'no'
+        $text = (Invoke-Register *>&1 | Out-String -Width 4096)
+        Assert ($text -match '同じ版番号で中身が違う' -and $text -match 'declined') "output $text"
+        Assert-Log @()
+    }
+    Check 'a registration of another installation is named' {
+        $other = Join-Path (Split-Path -Parent $Fake.root) 'other-app'
+        $Fake.oldFolder = Join-Path $other 'windows-phone'
+        New-WorkerFolder $Fake.oldFolder 'old' $oldVersion
+        [IO.File]::WriteAllText((Join-Path $other 'install.json'), '{"product":"DenwaMate"}')
+        $Fake.packages = @(New-Package $Fake.oldFolder)
+        $Fake.answer = 'no'
+        $text = (Invoke-Register *>&1 | Out-String -Width 4096)
+        Assert ($text -match '別の導入先' -and $text.Contains($other)) "output $text"
+        Assert-Log @()
+    }
+    Check 'a missing asset also makes the old worker unrestorable' {
+        Remove-Item -LiteralPath (Join-Path $Fake.oldFolder 'Assets\Logo44.png')
+        $result = Invoke-Register
+        Assert ($result -eq 'unrestorable') "result $result"
+        Assert-Log @()
+    }
+    Check 'the entry a person opens can replace a worker whose files are gone' {
+        Remove-Item -LiteralPath (Join-Path $Fake.oldFolder 'inspect.exe')
+        $result = Register-DenwaMatePhoneWorker -Receipt $Fake.receipt -InstallRoot $Fake.root -DeveloperMode On -NoSettings -AllowUnrestorable
+        Assert ($result -eq 'registered') "result $result"
+        Assert ($Fake.questions -eq 1) "questions $($Fake.questions)"
+        Assert-Registered $Fake.newFolder
+    }
+    Check 'a reception started by a relative path also blocks the replacement' {
+        $Fake.running = 'Synthetic-A'
+        $Fake.consoleLines = 'python3 poc_server.py --port 8775'
+        $result = Invoke-Register
+        Assert ($result -eq 'running') "result $result"
+        Assert-Log @()
     }
 
     function Initialize-Entry {
@@ -239,6 +296,81 @@ try {
         $code = Invoke-StartCheck
         Assert ($code -eq 5) "exit $code"
         Assert-Registered $Fake.oldFolder
+    }
+    function Read-Record { Get-Content -LiteralPath (Join-Path $Fake.root 'install.json') -Raw -Encoding UTF8 | ConvertFrom-Json }
+    Check 'start check: no worker left stops with exit 6 and the next start guides again' {
+        Initialize-Entry
+        $Fake.failAdd = @('windows-phone', 'normal-old')
+        $code = Invoke-StartCheck
+        Assert ($code -eq 6) "exit $code"
+        Assert ($Fake.packages.Count -eq 0) 'a worker is still registered'
+        Assert ((Read-Record).phone_worker_recovery.old_location -eq $Fake.oldFolder) 'recovery not saved'
+        # Next start, still failing: stop again.
+        $Fake.log = @()
+        $code = Invoke-StartCheck
+        Assert ($code -eq 6) "second exit $code"
+        # Declined: start, and ask again later.
+        $Fake.answer = 'no'; $Fake.questions = 0
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "declined exit $code"
+        Assert ($null -ne (Read-Record).phone_worker_recovery) 'recovery forgotten'
+        # Registration works again.
+        $Fake.answer = 'yes'; $Fake.failAdd = @()
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0) "recovered exit $code"
+        Assert-Registered $Fake.newFolder
+        $record = Read-Record
+        Assert ($null -eq $record.phone_worker_recovery -and $record.phone_worker_registered) 'record not updated'
+    }
+    Check 'start check: the same version with other files is reported, never offered' {
+        Initialize-Entry
+        New-WorkerFolder $Fake.oldFolder 'other'
+        $Fake.packages = @(New-Package $Fake.oldFolder)
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 0) "exit $code questions $($Fake.questions)"
+        Assert-Log @()
+    }
+    Check 'start check: a newer registration is never offered' {
+        Initialize-Entry
+        New-WorkerFolder $Fake.oldFolder 'newer' '9.0.0.0'
+        $Fake.packages = @(New-Package $Fake.oldFolder)
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 0) "exit $code questions $($Fake.questions)"
+        Assert-Log @()
+    }
+    Check 'uninstall: a registration without a location is skipped, another place is left' {
+        foreach ($name in 'PhoneWorker.ps1', 'Uninstall.ps1') { Copy-Item -LiteralPath (Join-Path $installer $name) -Destination $Fake.root }
+        $record = @{ product = 'DenwaMate'; format = 1; install_id = 'synthetic'; install_root = $Fake.root; port = 1
+            distro = 'Synthetic-A'; wsl_app = '/x/app'; wsl_private = '/x/private'; wsl_scripts = '/x/wsl'
+            headset_switch_installed = $false; phone_worker_registered = $true; phone_package_name = 'DenwaMate.NativeCallProbe.IncomingAO'
+            files = @((Join-Path $Fake.root 'PhoneWorker.ps1'), (Join-Path $Fake.root 'Uninstall.ps1'), (Join-Path $Fake.root 'install.json'))
+            shortcuts = @(); shortcut_directory = $null }
+        [IO.File]::WriteAllText((Join-Path $Fake.root 'install.json'), ($record | ConvertTo-Json))
+        $null = New-Item -ItemType Directory -Path (Join-Path $Fake.root 'logs')
+        [IO.File]::WriteAllText((Join-Path $Fake.root 'logs\denwamate.log'), 'x')
+        $blank = New-Package $Fake.oldFolder; $blank.InstallLocation = ''; $blank.PackageFullName = 'synthetic_blank'
+        $Fake.packages = @($blank, (New-Package $Fake.oldFolder), (New-Package $Fake.newFolder))
+        $global:LASTEXITCODE = 0
+        & (Join-Path $Fake.root 'Uninstall.ps1') | Out-Null
+        Assert ($global:LASTEXITCODE -eq 0) "exit $($global:LASTEXITCODE)"
+        Assert-Log 'remove windows-phone keep-data'
+        Assert (!(Test-Path -LiteralPath (Join-Path $Fake.root 'logs'))) 'logs left'
+    }
+    Check 'without a console the question is written out and answered on standard input' {
+        $script = Join-Path $work 'ask.ps1'
+        [IO.File]::WriteAllText($script, ". '$(Join-Path $installer 'PhoneWorker.ps1')'; if ((Read-DenwaMateAnswer 'question') -ceq 'yes') { exit 0 }; exit 1")
+        $start = New-Object Diagnostics.ProcessStartInfo
+        $start.FileName = 'powershell.exe'
+        $start.Arguments = "-NoProfile -ExecutionPolicy Bypass -File `"$script`""
+        $start.UseShellExecute = $false; $start.CreateNoWindow = $true
+        $start.RedirectStandardInput = $true; $start.RedirectStandardOutput = $true
+        $start.EnvironmentVariables.Remove('PSModulePath')
+        $start.EnvironmentVariables['DENWAMATE_GUI'] = '1'
+        $process = [Diagnostics.Process]::Start($start)
+        $line = $process.StandardOutput.ReadLine()
+        $process.StandardInput.WriteLine('yes')
+        Assert $process.WaitForExit(30000) 'no exit'
+        Assert ($line -match '@@ASK:question$' -and $process.ExitCode -eq 0) "line $line exit $($process.ExitCode)"
     }
 } finally {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue

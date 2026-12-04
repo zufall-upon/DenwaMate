@@ -4,7 +4,10 @@
     [string]$PhonePackage,
     [string]$BuildDistro = 'DenwaMate-Ubuntu-26.04',
     [string]$DebDirectory,
-    [string]$WebsocketsWheel
+    [string]$WebsocketsWheel,
+    # An earlier build's payload\linux: its bridge is reused only when it was
+    # built from this commit's src/main.rs. With -DebDirectory no WSL is needed.
+    [string]$BridgeDirectory
 )
 # Assemble an unsigned DenwaMate installer folder and zip from one Git commit.
 # This never installs, registers, starts, signs or publishes anything.
@@ -39,7 +42,7 @@ if ($LASTEXITCODE) { throw 'git archive failed' }
 # Installer scripts come from the same commit as the application.
 $scratch = Join-Path $dest 'build-scratch'
 $null = New-Item -ItemType Directory -Path $scratch
-& tar.exe -xf $tar -C $scratch installer/windows tools/setup_poc.sh tools/windows_phone/normal_release.py `
+& tar.exe -xf $tar -C $scratch installer/windows tools/setup_poc.sh tools/windows_phone/normal_release.py tools/windows_tray `
     tools/windows_phone/install_headset_switch.ps1 tools/windows_phone/headset_switch.ps1
 if ($LASTEXITCODE) { throw 'installer scripts missing from the selected commit' }
 $from = Join-Path $scratch 'installer\windows'
@@ -57,6 +60,9 @@ foreach ($name in 'PhoneWorker.ps1','Enable-PhoneReception.ps1','Enable-PhoneRec
 foreach ($name in 'install_headset_switch.ps1','headset_switch.ps1') {
     Copy-Item -LiteralPath (Join-Path $scratch ('tools\windows_phone\' + $name)) -Destination (Join-Path $payload 'phone-entry')
 }
+
+# The tray application, built from the same commit.
+& (Join-Path $scratch 'tools\windows_tray\build_tray.ps1') -OutputDirectory (Join-Path $payload 'tray')
 
 # Phone worker: an existing build_package.ps1 output or a fresh build, accepted
 # only when every file matches the pinned normal release of this commit.
@@ -94,8 +100,16 @@ foreach ($pattern in $expected) {
 
 # Prebuilt bridge, so a fresh WSL needs no C toolchain at console start.
 $linux = Join-Path $payload 'linux'
-& wsl.exe -d $BuildDistro -e sh (WslPath (Join-Path $from 'build-bridge.sh')) (WslPath $tar) (WslPath $debs) (WslPath $linux)
-if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $linux 'bridge'))) { throw 'Bridge build failed' }
+if ($BridgeDirectory) {
+    & tar.exe -xf $tar -C $scratch src/main.rs
+    if ($LASTEXITCODE) { throw 'src/main.rs missing from the selected commit' }
+    $label = [IO.File]::ReadAllText((Join-Path $BridgeDirectory 'bridge.source-sha256')).Trim()
+    if ($label -ne (Hash (Join-Path $scratch 'src\main.rs'))) { throw 'The prebuilt bridge was built from another src/main.rs' }
+    foreach ($name in 'bridge', 'bridge.source-sha256') { Copy-Item -LiteralPath (Join-Path $BridgeDirectory $name) -Destination $linux }
+} else {
+    & wsl.exe -d $BuildDistro -e sh (WslPath (Join-Path $from 'build-bridge.sh')) (WslPath $tar) (WslPath $debs) (WslPath $linux)
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath (Join-Path $linux 'bridge'))) { throw 'Bridge build failed' }
+}
 
 $wheel = Join-Path $payload ('python\' + $WheelName)
 if ($WebsocketsWheel) { Copy-Item -LiteralPath $WebsocketsWheel -Destination $wheel }

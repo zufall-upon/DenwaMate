@@ -18,7 +18,10 @@ def reception_failed(raised, user_stopped, console, *, wait=VERDICT_WAIT_SECONDS
     A stop the person asked for, or a call the person took over, is never a
     failure. raised: the phone exchange itself ended with an error.
     """
-    if user_stopped.is_set() or getattr(console, "handoff_requested", False) is True:
+    def kept():
+        # Read again after every wait: either can happen while we look.
+        return user_stopped.is_set() or getattr(console, "handoff_requested", False) is True
+    if kept():
         return False
     judge = getattr(console, "phone_fault_verdict", None)
     if not callable(judge):
@@ -26,12 +29,12 @@ def reception_failed(raised, user_stopped, console, *, wait=VERDICT_WAIT_SECONDS
     until = time.monotonic() + wait
     while True:
         verdict = judge()
-        if verdict == "fault":
-            return True
-        if verdict == "user" or user_stopped.is_set():
+        if verdict == "user" or kept():
             return False
+        if verdict == "fault":
+            return not kept()
         if raised or verdict == "normal" or time.monotonic() >= until:
-            return raised
+            return raised and not kept()
         time.sleep(.02)
 
 

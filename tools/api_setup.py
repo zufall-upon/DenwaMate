@@ -166,6 +166,22 @@ class TrialSetup:
         with self.lock:
             return isinstance(self.current, FrozenConsole)
 
+    # Reception states in which a conversation is, or may still be, connected.
+    TRAY_CALL_STATES = frozenset({"greeting", "mock-ai", "preparing", "human", "handoff-failed",
+                                  "ending", "incoming-media-lost", "mobile-media-lost"})
+
+    def tray_state(self, console_state=None):
+        """"call", "standby" or "stopped" for the Windows tray; no call details."""
+        with self.lock:
+            session = self.phone_session
+            if session is not None and session.admitted.is_set() and not session.finished.is_set():
+                return "call"
+            if console_state in self.TRAY_CALL_STATES:
+                return "call"
+            if self.phase in {"starting", "running", "stopping"}:
+                return "standby"
+            return "stopped"
+
     def _rearm_saved_normal_call(self):
         # A worker cannot certify its own termination. Rearm only from a later
         # request, after the thread, target channel, media and both saves are
@@ -823,6 +839,8 @@ class TrialSetup:
                 # The old detached console remains readable until the next
                 # explicit start; it must not receive the new call's actions.
                 self.current = self.result = None
+                if phone_factory:
+                    self.phone_hangup = None  # An earlier call's notice never describes this start.
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.phone_capability = secrets.token_urlsafe(32) if phone_factory else None

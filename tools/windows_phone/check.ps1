@@ -23,16 +23,34 @@ try {
     # parse them there (Japanese text needs the files' byte order mark).
     foreach ($name in 'headset_switch.ps1', 'install_headset_switch.ps1', '..\..\installer\windows\PhoneWorker.ps1',
             '..\..\installer\windows\Enable-PhoneReception.ps1', '..\..\installer\windows\Install.ps1',
-            '..\..\installer\windows\Uninstall.ps1') {
+            '..\..\installer\windows\Uninstall.ps1', 'check_worker_update.ps1', '..\windows_tray\build_tray.ps1') {
         $path = (Join-Path $PSScriptRoot $name).Replace("'", "''")
         & powershell.exe -NoProfile -NonInteractive -Command "`$e=`$null; [void][Management.Automation.Language.Parser]::ParseFile('$path',[ref]`$null,[ref]`$e); if (`$e) { `$e | ForEach-Object { `$_.Message }; exit 1 }"
         if ($LASTEXITCODE) { throw "$name does not parse in Windows PowerShell" }
     }
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check_worker_update.ps1') | Select-String '^(ok|FAIL|PASS)' | ForEach-Object { $_.Line }
     if ($LASTEXITCODE) { throw 'worker update checks failed' }
+    # The windowless programs: the tray application builds, and both it and the
+    # phone worker are GUI subsystem images (no console window on start).
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot '..\windows_tray\build_tray.ps1') -OutputDirectory (Join-Path $outDir 'tray')
+    if ($LASTEXITCODE) { throw 'tray application build failed' }
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'build_package.ps1') -OutputDirectory (Join-Path $outDir 'worker') | Select-Object -Last 1
+    if ($LASTEXITCODE) { throw 'phone worker build failed' }
+    foreach ($image in 'tray\DenwaMate.exe', 'worker\inspect.exe') {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $outDir $image))
+        $subsystem = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 60) + 92)
+        if ($subsystem -ne 2) { throw "$image is not a windowless program (subsystem $subsystem)" }
+        Write-Output "ok    $image is a GUI subsystem program"
+    }
     & '.\media_selftest.exe'
     if ($LASTEXITCODE) { throw 'media self-test failed' }
-    $wsl = @('-d', 'DenwaMate-Ubuntu-26.04', '-u', 'user', '--exec')
+    # Prefer the test distribution; its installed runtime is only read, and every
+    # run uses a new temporary private directory.
+    $env:WSL_UTF8 = '1'
+    $distros = @(& wsl.exe -l -q | ForEach-Object { ([string]$_).Trim([char]0, ' ') })
+    if ($distros -contains 'DenwaMate-TestEnv') { $wsl = @('-d', 'DenwaMate-TestEnv', '--exec') }
+    else { $wsl = @('-d', 'DenwaMate-Ubuntu-26.04', '-u', 'user', '--exec') }
+    Write-Output "WSL for desk checks: $($wsl[1])"
     $srcDir = & wsl.exe @wsl wslpath -u ($PSScriptRoot.Replace('\','/'))
     if ($LASTEXITCODE -or !$srcDir) { throw 'check source path unavailable' }
     $binDir = & wsl.exe @wsl wslpath -u ($outDir.Replace('\','/'))
@@ -41,6 +59,12 @@ try {
 set -eu
 umask 077
 b=$HOME/_temp/DenwaMate
+[ -d "$b/.sortie-env/runtime" ] || b=$HOME/.local/share/denwamate/private
+[ -d "$b/.sortie-env/runtime" ] || { echo "no prepared runtime in this distribution" >&2; exit 1; }
+mkdir -p "$HOME/_temp"
+# Without a C compiler, use the installed bridge; poc_server accepts it only
+# when it was built from this exact src/main.rs.
+command -v cc >/dev/null || export DENWAMATE_BRIDGE="$HOME/.local/share/denwamate/app/.denwamate/bridge"
 export DENWAMATE_RUNTIME="$b/.sortie-env/runtime" PYTHONPATH="$1/..:$1" PYTHONDONTWRITEBYTECODE=1
 # Desk checks must never switch the real headset.
 export DENWAMATE_HEADSET_SWITCH=0

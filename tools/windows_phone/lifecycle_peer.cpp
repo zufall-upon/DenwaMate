@@ -15,7 +15,7 @@ struct SyntheticCall {
     denwamate::phone::CallState state(){
         return hung_up || variant=="gone"?denwamate::phone::CallState::ended:denwamate::phone::CallState::talking;
     }
-    bool audio_local(){return variant!="user" && variant!="preready";}
+    bool audio_local(){return variant!="user" && variant!="preready" && variant!="switched";}
     bool ended_shortly(){return false;}
     bool active_calls(unsigned& same,unsigned& others){
         same=state()==denwamate::phone::CallState::talking?1:0;others=variant=="other"?1:0;return true;
@@ -40,7 +40,10 @@ static int reception_fault(std::string const& variant){
     if(!link.handshake()||!link.idle_route(true))return 8;
     if(!link.accepted()){
         link.settle(true); // WSL stopped instead of attaching the reception.
-    }else if(variant=="preready"){
+    }else if(variant=="preready" || variant=="switched"){
+        // switched: Windows accepted moving the audio here, then it is found on
+        // the phone before this PC ever played it.
+        if(variant=="switched")link.switch_accepted();
         if(!link.failure_stop())return 8; // The media failed before output readiness.
         link.settle(true);
     }else{
@@ -72,7 +75,7 @@ static int reception_fault(std::string const& variant){
         if(block==15000 || !link.await_stop(30000))return 11;
         link.settle(true);
     }
-    if(call.ends>1 || ((variant=="user" || variant=="other" || variant=="gone") && call.ends))return 99;
+    if(call.ends>1 || ((variant=="user" || variant=="other" || variant=="gone" || variant=="switched") && call.ends))return 99;
     if(!asked)return call.ends?99:0;
     return result==HangUp::ended || result==HangUp::already_ended?20:5;
 }

@@ -321,6 +321,33 @@ class PhonePeerTest(unittest.TestCase):
                 (True, quiet, console("fault", handoff=True), False)):  # taken over
             with self.subTest(raised=raised, user=user.is_set(), console=seen):
                 self.assertIs(reception_failed(raised, user, seen, wait=.05), expected)
+        # "Answer myself" can arrive while the verdict is still being read.
+        for first, last in ((None, "fault"), ("fault", "fault"), (None, None)):
+            seen = console(None)
+            answers = iter((first,) if first == "fault" else (first, last))
+            def verdict():
+                value = next(answers, last)
+                if value == last:
+                    seen.handoff_requested = True
+                return value
+            seen.phone_fault_verdict = verdict
+            with self.subTest(taken_over_while=(first, last)):
+                self.assertIs(reception_failed(last is None, quiet, seen, wait=.05), False)
+
+    def test_the_persons_end_request_wins_over_a_later_cleanup_failure(self):
+        try:
+            from incoming_trial import IncomingConsole
+        except ImportError:
+            self.skipTest("reception runtime unavailable")
+        def verdict(source, reason="local-end", precedes=False):
+            console = types.SimpleNamespace(media_diagnostic_lock=threading.Lock(), media_faults=[],
+                runner_failed=True, media_fault_precedes_finish=lambda: precedes,
+                finish_request={"source": source, "reason": reason, "trigger": None})
+            return IncomingConsole.phone_fault_verdict(console)
+        self.assertEqual(verdict("console-action"), "user")
+        self.assertEqual(verdict("console-action", precedes=True), "fault")
+        self.assertEqual(verdict("console-action", reason="media-fault"), "fault")
+        self.assertEqual(verdict("incoming-runner"), "fault")
 
     def test_failed_reception_asks_to_hang_up_and_keeps_the_report(self):
         rd, native_out = os.pipe()
