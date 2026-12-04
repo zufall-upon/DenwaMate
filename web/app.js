@@ -2238,8 +2238,7 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
     const reasons = {completed: "通常の終了", error: "エラー", interrupted: "中断", "incoming-timeout": "時間切れ",
       "incoming-fault": "通話の異常", "cleanup-unconfirmed": "後片付けを確認できない", "phone-start-failed": "待受を開始できない",
       "phone-route-unavailable": "通話の音声をPCへ回せない", cancelled: "取り消し"};
-    const finals = {confirmed: "確認", closed: "切断", "not-started": "開始前", unconfirmed: "未確認"};
-    output += ` 理由: ${Object.hasOwn(reasons, r.reason) ? reasons[r.reason] : r.reason ? "その他" : "未確認"} / session: ${Object.hasOwn(finals, r.finalization) ? finals[r.finalization] : "未確認"} / 対象channel終話: ${r.channel_end_confirmed ? "確認" : "未確認"} / PBX回収: ${r.owned_pbx_stopped ? "確認" : "未確認"}`;
+    output += ` 理由: ${Object.hasOwn(reasons, r.reason) ? reasons[r.reason] : r.reason ? "その他" : "未確認"} / session: ${r.finalization || "未確認"} / 対象channel終話: ${r.channel_end_confirmed ? "確認" : "未確認"} / PBX回収: ${r.owned_pbx_stopped ? "確認" : "未確認"}`;
     output += ` / 接続試行: ${Number.isFinite(r.connection_attempts) ? r.connection_attempts : "未確認"} / 経過: ${Number.isFinite(r.elapsed_seconds) ? `${r.elapsed_seconds}秒` : "未確認"} / usage: ${Number.isFinite(r.usage_seconds) ? `${r.usage_seconds}秒` : "未確認"} / 費用記録: ${r.budget_recorded === true ? "保存" : r.budget_recorded === false ? "未確認" : "対象外"}`;
     if (r.elapsed_limit_exceeded === true) output += " / 時間内の回収は未確認";
     if (r.startup_diagnostic && typeof r.startup_diagnostic === "object") {
