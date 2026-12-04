@@ -241,6 +241,7 @@ allowed = EXPECTED | {
     "tools/windows_phone/activation_pipe.hpp", "tools/windows_phone/build_package.ps1", "tools/windows_phone/call_input.hpp",
     "tools/windows_phone/check.ps1", "tools/windows_phone/check_exchange.py", "tools/windows_phone/check_headset_switch.py",
     "tools/windows_phone/check_peer.py", "tools/windows_phone/check_reception.py", "tools/windows_phone/closing.hpp",
+    "tools/windows_phone/check_worker_update.ps1",
     "tools/windows_phone/headset_switch.ps1", "tools/windows_phone/headset_switch.py", "tools/windows_phone/install_headset_switch.ps1",
     "tools/windows_phone/lifecycle_peer.cpp", "tools/windows_phone/media.hpp", "tools/windows_phone/media_selftest.cpp",
     "tools/windows_phone/normal_parent.ps1", "tools/windows_phone/normal_policy.py", "tools/windows_phone/normal_release.py",
