@@ -2,7 +2,7 @@
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.6-windows.zip` は [GitHub Releases（v0.2.6）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.6) から入手します。
+配布zip `DenwaMate-v0.2.7-windows.zip` は [GitHub Releases（v0.2.7）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.7) から入手します。
 
 ## 配布物の中身
 
@@ -33,7 +33,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.2.6）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.6) から `DenwaMate-v0.2.6-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.2.7）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.7) から `DenwaMate-v0.2.7-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -75,7 +75,7 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 
 ### 登録済みの通話workerがある場合
 
-通話workerは版番号で新旧を比べます（`v0.2.6` の通話workerは `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
+通話workerは版番号で新旧を比べます（`v0.2.7` の通話workerは `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
 
 | 登録の状態 | DenwaMateの起動時 | 「スマホ受付を有効にする」 |
 | --- | --- | --- |
@@ -202,7 +202,7 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 
 通話workerは窓を持たないプログラム（GUIサブシステム）にしたことをファイルで確認しましたが、実際の登録・起動はしていません。
 
-## 確認済みの範囲（v0.2.6、受付画面の初回の準備）
+## 確認済みの範囲（v0.2.7、受付画面の初回の準備）
 
 テスト用のUbuntu 26.04のWSL、ポート8775、費用のかからない模擬の通話workerとAIを使い、画面のないブラウザーで確認しました。
 
