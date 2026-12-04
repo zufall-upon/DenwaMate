@@ -244,7 +244,8 @@ allowed = EXPECTED | {
     "tools/windows_phone/check_worker_update.ps1",
     # Windowsのタスクトレイ常駐
     "tools/windows_tray/DenwaMateTray.cs", "tools/windows_tray/app.manifest", "tools/windows_tray/build_tray.ps1",
-    "tools/windows_tray/denwamate.ico", "tools/windows_tray/denwamate.svg",
+    "tools/windows_tray/denwamate.ico", "tools/windows_tray/denwamate-icon-original.png",
+    "tools/windows_tray/make_icons.py", "tools/windows_tray/check_notice.ps1",
     "tools/windows_phone/headset_switch.ps1", "tools/windows_phone/headset_switch.py", "tools/windows_phone/install_headset_switch.ps1",
     "tools/windows_phone/lifecycle_peer.cpp", "tools/windows_phone/media.hpp", "tools/windows_phone/media_selftest.cpp",
     "tools/windows_phone/normal_parent.ps1", "tools/windows_phone/normal_policy.py", "tools/windows_phone/normal_release.py",
