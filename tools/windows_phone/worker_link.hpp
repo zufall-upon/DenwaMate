@@ -1,5 +1,6 @@
 #pragma once
 #include "call_input.hpp"
+#include "closing.hpp"
 #include "phone_call.hpp"
 #include <cstdio>
 #include <exception>
@@ -13,6 +14,7 @@ namespace denwamate::phone {
 class WorkerLink {
     HANDLE in_,out_,owner_;
     bool stopped_=false,accepted_=false,ready_=false,stop_received_=false;
+    bool announced_=false,decided_=false;
     std::string played_;
     static double tick(){return GetTickCount64()/1000.;}
     bool owner_live(){return !owner_ || WaitForSingleObject(owner_,0)==WAIT_TIMEOUT;}
@@ -75,7 +77,12 @@ public:
     // Retain the accepted WinRT object through owned registration cleanup.
     // An empty active-call enumeration alone cannot attest its final state.
     std::function<bool()> accepted_ended{};
-    std::function<void(calls::PhoneLine const&,calls::PhoneCall const&,winrt::hstring const&)> finish_target{};
+    // Supplied by the registration owner; binds end_call to the answered call.
+    std::function<void(calls::PhoneLine const&,calls::PhoneCall const&,winrt::hstring const&)> bind_call{};
+    // Set once this worker's call is answered. Ends only that retained call.
+    std::function<HangUp(bool failed,bool audio_was_local)> end_call{};
+    // The reception had this call's audio on this PC at least once.
+    bool local_audio_seen=false;
     // Set only while an unadmitted retained call still needs an observed Ended.
     // Cleanup must not acquire new observation authority after owner stop.
     bool unadmitted_end_pending=false;
@@ -122,6 +129,7 @@ public:
     bool accepted(){
         if(accepted_||!standby_current())return false;
         if(!write("I",1))return false;
+        announced_=true;
         // Wait for the admitted reception before opening either phone pin.
         auto until=GetTickCount64()+12000;
         while(GetTickCount64()<until){
@@ -175,7 +183,12 @@ public:
         while(GetTickCount64()<until && standby_current())Sleep(5);
         return true;
     }
-    bool output_ready(){if(stopped_||!accepted_||ready_)return false;ready_=write("R",1);return ready_;}
+    bool output_ready(){
+        if(stopped_||!accepted_||ready_)return false;
+        ready_=write("R",1);
+        if(ready_)local_audio_seen=true;
+        return ready_;
+    }
     // After R: keep the pipe until WSL's own S, so an ended call is finished
     // by the WSL reception (history/closing) rather than by worker exit.
     bool await_stop(uint64_t ms){
@@ -266,18 +279,53 @@ public:
         return true;
     }
     bool stop_received()const{return stop_received_;}
-    bool consume_finish(){
-        if(!stop_received_ || !accepted_ || !ready_ || played_.empty())return false;
-        std::string expected;expected.swap(played_); // single use, including failure
-        auto until=GetTickCount64()+5500;
-        while(GetTickCount64()<until){
-            DWORD n=0;if(!available(n))return false;
-            if(n){char packet[33]{};
-                return (n==sizeof(packet) || (owner_ && n<sizeof(packet))) && read(packet,sizeof(packet)) && packet[0]=='E' &&
-                       std::string(packet+1,32)==expected;}
-            Sleep(5);
+    // The owner's single decision after S for an answered call: E+token (finish
+    // after the played closing), U (the reception failed) or N. Silence, a
+    // closed pipe or anything else leaves the call alone.
+    enum class AfterStop { none, closing, failed };
+    AfterStop take_after_stop(){
+        if(announced_ && !accepted_ && !stop_received_){
+            // This worker stopped waiting for the reception before its S came.
+            auto until=GetTickCount64()+10000;
+            while(GetTickCount64()<until){
+                DWORD n=0;if(!available(n))break;
+                if(!n){Sleep(5);continue;}
+                char tag=0;
+                if(!read(&tag,1))break;
+                if(tag=='G')continue; // Too late to attach.
+                stop_received_=tag=='S';break;
+            }
         }
-        return false;
+        if(!stop_received_ || !announced_ || decided_)return AfterStop::none;
+        decided_=true; // single use, including failure
+        std::string expected;expected.swap(played_);
+        auto until=GetTickCount64()+10000;
+        while(GetTickCount64()<until){
+            DWORD n=0;if(!available(n))break;
+            if(!n){Sleep(5);continue;}
+            char tag=0;
+            if(!read(&tag,1))break;
+            if(tag=='U')return AfterStop::failed;
+            if(tag!='E' || !accepted_ || !ready_ || expected.empty())break;
+            char token[32]{};
+            if(!read(token,32,1000) || std::string(token,32)!=expected)break;
+            return AfterStop::closing;
+        }
+        return AfterStop::none;
+    }
+    // After the media pins are released. A failed reception reports what
+    // happened to its call; the pipe may already be gone.
+    void settle(bool media_released) noexcept{
+        try{
+            auto decision=take_after_stop();
+            if(decision==AfterStop::none || !end_call)return;
+            const bool failed=decision==AfterStop::failed;
+            if(!failed && !media_released)return;
+            auto result=end_call(failed,local_audio_seen);
+            if(!failed)return;
+            std::array<unsigned char,2> p{'U',static_cast<unsigned char>(result)};
+            (void)write(p.data(),2);
+        }catch(...){}
     }
 };
 
@@ -290,6 +338,7 @@ hf_incoming::media::Result exchange_call(RetainedCall& call, WorkerLink& link,
     call.observe=[&link](int seen,int audio){
         if(seen>=0)link.media_seen=seen;
         if(audio>=0)link.media_audio=audio;
+        if(audio==static_cast<int>(calls::PhoneCallAudioDevice::LocalDevice)+1)link.local_audio_seen=true;
     };
     const auto media_started=GetTickCount64();
     auto result=call.media([&]{return !link.stopped() && current();},await,
@@ -665,12 +714,8 @@ hf_incoming::media::Result normal_standby(calls::PhoneLine const& line,winrt::hs
     };
     // Only the accepted-call end guard may replace the pending end guard.
     link.unadmitted_end_pending=false;
-    auto media=exchange_call(*native.retained,link,bound,await,closing);
-    if(media.cleanup_confirmed && !media.process_exit_required && link.finish_target &&
-        link.consume_finish() && candidate.CallId()==id && line.Id()==line_id &&
-        line.TransportDeviceId()==target)
-        link.finish_target(line,candidate,id);
-    return media;
+    if(link.bind_call)link.bind_call(line,candidate,id);
+    return exchange_call(*native.retained,link,bound,await,closing);
 }
 
 // Only the registration owner may supply the line and target. Do not adopt
@@ -723,12 +768,8 @@ hf_incoming::media::Result standby(calls::PhoneLine const& line,winrt::hstring c
                         info.LineId()==line_id && info.CallDirection()==calls::PhoneCallDirection::Incoming &&
                         candidate.Status()==calls::PhoneCallStatus::Ended;
                 };
-                auto media=exchange_call(retained,link,bound,await,closing);
-                if(media.cleanup_confirmed && !media.process_exit_required && link.finish_target &&
-                    link.consume_finish() && candidate.CallId()==id && line.Id()==line_id &&
-                    line.TransportDeviceId()==target)
-                    link.finish_target(line,candidate,id);
-                return media;
+                if(link.bind_call)link.bind_call(line,candidate,id);
+                return exchange_call(retained,link,bound,await,closing);
             }
             Sleep(50);
         }

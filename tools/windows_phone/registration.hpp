@@ -171,6 +171,9 @@ void recover_owned_call(Backend& backend,TransportLease& lease,Link& link,Worker
         // accepted by Windows must never qualify for the pre-admission exit 21.
         bool requested=link.failure_stop();
         out.failure_stop_requested=requested && !link.accepted_ended;
+        // After S: finish or end only the call this worker answered, before the
+        // release below observes whether the line is idle.
+        link.settle(out.media.cleanup_confirmed);
     }
     backend.current=backend.cleanup_current;
     try{out.reception_closed=lease.release(backend);}catch(...){}

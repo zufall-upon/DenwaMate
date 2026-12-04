@@ -5,6 +5,78 @@
 #include <fcntl.h>
 #include <io.h>
 
+// A synthetic retained call for end_retained_call, the native worker's own
+// decision. Variants describe what the phone looks like when WSL asks.
+struct SyntheticCall {
+    std::string variant;
+    unsigned ends=0;
+    bool hung_up=false;
+    bool owned(){return true;}
+    denwamate::phone::CallState state(){
+        return hung_up || variant=="gone"?denwamate::phone::CallState::ended:denwamate::phone::CallState::talking;
+    }
+    bool audio_local(){return variant!="user" && variant!="preready";}
+    bool ended_shortly(){return false;}
+    bool active_calls(unsigned& same,unsigned& others){
+        same=state()==denwamate::phone::CallState::talking?1:0;others=variant=="other"?1:0;return true;
+    }
+    bool end(){++ends;if(variant=="failed")return false;hung_up=true;return true;}
+    bool wait_ended(){return hung_up;}
+};
+
+// An answered call whose reception fails. Exit 20: that call is over; 5: it is
+// still up; 0: no hang-up was asked for; 99: a call that must be left was ended.
+static int reception_fault(std::string const& variant){
+    using namespace denwamate::phone;
+    WorkerLink link(GetStdHandle(STD_INPUT_HANDLE),GetStdHandle(STD_OUTPUT_HANDLE),nullptr);
+    SyntheticCall call{variant};
+    bool asked=false;
+    HangUp result=HangUp::failed;
+    link.end_call=[&](bool failed,bool audio_was_local){
+        asked=failed;
+        // Before output readiness this PC never had the call audio.
+        return result=end_retained_call(call,audio_was_local);
+    };
+    if(!link.handshake()||!link.idle_route(true))return 8;
+    if(!link.accepted()){
+        link.settle(true); // WSL stopped instead of attaching the reception.
+    }else if(variant=="preready"){
+        if(!link.failure_stop())return 8; // The media failed before output readiness.
+        link.settle(true);
+    }else{
+        if(!link.output_ready())return 8;
+        CallInput input([]{return true;},[&](double first,auto const& f){return link.capture(first,f);});
+        ClosingAudio closing(std::vector<int16_t>(4800,2400),[&](char state,std::string const& token){
+            return link.closing_result(state,token);});
+        CallOutput output([&](auto& f){return link.pull(f,[&](char c,std::string const& t){return closing.command(c,t);});});
+        int block=0;
+        for(;block<15000;++block){
+            std::array<int16_t,80> samples{};
+            for(size_t j=0;j<samples.size();++j)samples[j]=static_cast<int16_t>(
+                9000*std::sin(6.283185307179586*530*(block*80+j)/16000.));
+            // gap: the phone audio stops reaching WSL while the call stays up.
+            if((variant!="gap" || block<600) && !input.receive(samples.data(),samples.size()))break;
+            if(!closing.completed())return 15;
+            if(!output.fill(samples.data(),samples.size()))break;
+            if(!closing.render(samples.data(),samples.size()))return 16;
+            // user: the person moves the call to the phone, which ends the media.
+            if(variant=="user" && block==600){
+                link.output_effects.normal_duration=true;
+                link.media_seen=2;link.media_audio=3;
+                hf_incoming::media::Result r{};r.stage="stream";r.status="authorization-stopped";
+                link.media_outcome(r,3000);
+                break;
+            }
+            Sleep(5);
+        }
+        if(block==15000 || !link.await_stop(30000))return 11;
+        link.settle(true);
+    }
+    if(call.ends>1 || ((variant=="user" || variant=="other" || variant=="gone") && call.ends))return 99;
+    if(!asked)return call.ends?99:0;
+    return result==HangUp::ended || result==HangUp::already_ended?20:5;
+}
+
 // Called only by the isolated local acceptance test; no Windows device APIs.
 int main(int argc,char** argv) {
     using namespace denwamate::phone;
@@ -21,6 +93,8 @@ int main(int argc,char** argv) {
         for(int i=0;i<1000;++i){if(!link.standby_current())return link.stop_received()?(unconfirmed?4:0):13;Sleep(5);}
         return 14;
     }
+    if(std::string(argv[1]).rfind("reception-fault-",0)==0)
+        return reception_fault(std::string(argv[1]).substr(16));
     if(std::string(argv[1])=="reception-remote-end"){
         // The caller hangs up first: report the ended media, then wait for WSL's S.
         WorkerLink link(GetStdHandle(STD_INPUT_HANDLE),GetStdHandle(STD_OUTPUT_HANDLE),nullptr);
@@ -45,7 +119,12 @@ int main(int argc,char** argv) {
         link.media_seen=3;link.media_audio=3;
         hf_incoming::media::Result r{};r.stage="stream";r.status="authorization-stopped";
         link.media_outcome(r,6000);
-        return link.await_stop(30000)?20:19;
+        // The far side already hung up: a hang-up request here would be wrong.
+        SyntheticCall call{"gone"};
+        link.end_call=[&](bool,bool audio_was_local){return end_retained_call(call,audio_was_local);};
+        if(!link.await_stop(30000))return 19;
+        link.settle(true);
+        return call.ends?99:20;
     }
     bool missing_end=std::string(argv[1])=="reception-finish-unconfirmed";
     bool require_finish=missing_end || std::string(argv[1])=="reception-finish";
@@ -70,8 +149,9 @@ int main(int argc,char** argv) {
             if(!input.receive(samples.data(),samples.size()))return 9;
             if(!closing.completed())return 15;
             if(!output.fill(samples.data(),samples.size())){
-                bool requested=link.consume_finish();
-                if(requested!=require_finish)return 17;
+                auto decision=link.take_after_stop();
+                if(decision==WorkerLink::AfterStop::failed)return 18; // Not a failed reception.
+                if((decision==WorkerLink::AfterStop::closing)!=require_finish)return 17;
                 return heard && link.stop_received()?(ended?20:0):10;
             }
             if(!closing.render(samples.data(),samples.size()))return 16;

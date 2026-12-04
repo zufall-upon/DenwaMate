@@ -21,8 +21,115 @@ from worker_link import OwnedWorker
 # Desk options (synthetic worker only; never evidence of a real phone call):
 #   --remote-end        the far side hangs up first (worker reports an ended call)
 #   --answer-wait=N     unanswered delay sent with the phone settings (1-60 s)
+#   --ai-error[=NAME]   the AI reception fails during an answered call: only that
+#                       call is hung up, and the result is kept and shown
 REMOTE_END = "--remote-end" in sys.argv[2:]
 ANSWER_WAIT = next((int(a.split("=", 1)[1]) for a in sys.argv[2:] if a.startswith("--answer-wait=")), None)
+
+
+# NAME: (synthetic worker call, how the reception stops, expected result, worker exit)
+AI_ERRORS = {
+    "ai": ("ended", "ai", "ended", 20),          # the AI side closes mid-call
+    "gap": ("gap", "none", "ended", 20),         # phone audio stops reaching WSL
+    "before-audio": ("preready", "none", "ended", 20),
+    "connect": ("ended", "connect", "ended", 20),  # the AI never connects
+    "answered-by-me": ("user", "none", "taken-over", 5),
+    "other-call": ("other", "ai", "other-call", 5),
+    "already-ended": ("gone", "ai", "already-ended", 20),
+    "hang-up-failed": ("failed", "ai", "failed", 5),
+    "user-stop": ("ended", "cancel", None, 0),   # the person's stop is no failure
+}
+
+
+def ai_error(exe, name):
+    """Windows synthetic call -> installed reception -> failure -> that call only."""
+    from unittest.mock import patch
+    from check_incoming import app, lab, trial, BoundedWebSocketTransport
+    from check_api_setup import settings
+    import live_trial
+    from api_budget import BudgetLedger
+    from windows_phone.normal_policy import NormalWorker
+    call, stop, expected, exit_code = AI_ERRORS[name]
+    private=Path(os.environ["DENWAMATE_PRIVATE"]).resolve()
+    real=(Path.home()/"_temp/DenwaMate").resolve()
+    if private==real or real in private.parents or not private.is_dir():
+        raise ValueError("isolated test root required")
+    live=app.LoopbackLiveServer()
+    attempts=[]
+    def connector(**options):
+        assert options["api_key"]=="synthetic-key"
+        attempts.append(True)
+        if stop=="connect":
+            raise OSError("synthetic AI connection refused")
+        ai=app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{live.port}/v1/live/sessions")
+        ai.transport=BoundedWebSocketTransport(ai.transport)
+        return ai
+    children=[]
+    class FixtureWorker(NormalWorker):
+        def launch(self, seconds, call_seconds):
+            child=subprocess.Popen([exe,"reception-fault-"+call],stdin=subprocess.PIPE,stdout=subprocess.PIPE,bufsize=0)
+            children.append(child)
+            return child
+    try:
+        with tempfile.TemporaryDirectory(dir=private/"runs") as temp:
+            mock=app.Console(Path(temp))
+            try:
+                port=lab.reserve_port(socket.SOCK_STREAM)
+                history=trial.ReceptionHistory(Path(temp)/"history")
+                with patch.object(live_trial.OpenAILiveAdapter,"connect_authorized",side_effect=connector), \
+                        app.run_server(mock,port,setup_key_store=SimpleNamespace(exists=lambda:False,close=lambda:None),
+                                       setup_history_store=history) as server:
+                    server.setup.budget_ledger=BudgetLedger(Path(temp)/"synthetic-budget")
+                    server.setup.phone_worker_factory=FixtureWorker("fixture-only",())
+                    server.setup.headset_switch=None  # Never switch the real headset.
+                    threading.Thread(target=server.serve_forever,daemon=True).start()
+                    with connect(f"ws://127.0.0.1:{port}/setup",origin=f"http://127.0.0.1:{port}",proxy=None) as ui:
+                        token=json.loads(ui.recv(timeout=3))["token"]
+                        def request(action,**kw):
+                            ui.send(json.dumps(dict(action=action,token=token,**kw)))
+                            reply=json.loads(ui.recv(timeout=3))
+                            assert reply["ok"], (action, reply.get("result"))
+                            return reply
+                        config=settings(source="external-pcm",external_audio_consent=True,backend="client",
+                                        backend_model="",backend_consent=False,elapsed=60,usage=60)
+                        del config["external_audio_consent"]
+                        config.update(source="windows-phone",phone_audio_consent=True,phone_cost_consent=True)
+                        nonce=request("prepare",settings=config)["preparation_nonce"]
+                        request("start",nonce=nonce)
+                        if stop in {"ai","cancel"}:
+                            def flowing():
+                                if server.setup.phase=="finished":
+                                    raise RuntimeError("reception ended early: "+repr(server.setup.result))
+                                caller=getattr(server.setup.current,"local_caller",None)
+                                return caller and caller.external_counts["output_forwarded"]>=55
+                            lab.wait_for(flowing,25,"no reception output")
+                            if stop=="ai":
+                                live.close()
+                            else:
+                                request("cancel",nonce=nonce)
+                        lab.wait_for(lambda:server.setup.phase=="finished",60,"failed reception did not finish")
+                        snapshot=server.setup.snapshot()
+                        rows=history.read()
+                        report={"result":snapshot["result"],"phone_hangup":snapshot.get("phone_hangup"),
+                                "error":snapshot["phone_session_error"],
+                                "worker_exit":[c.poll() for c in children],
+                                "history":[{k:r.get(k) for k in ("end_reason","end_status","phone_hangup")} for r in rows]}
+                        print("AIERROR",name,json.dumps(report,ensure_ascii=False,default=str),flush=True)
+                        assert len(children)==1 and children[0].poll()==exit_code, "worker call outcome"
+                        if expected is None:
+                            assert snapshot["phone_hangup"] is None
+                            assert all("phone_hangup" not in r for r in rows)
+                        else:
+                            assert snapshot["phone_hangup"]["result"]==expected, "hang-up result"
+                            assert snapshot["phone_hangup"]["recorded"] is True, "hang-up not recorded"
+                            assert snapshot["result"]["phone_hangup"]==expected
+                            assert [r.get("phone_hangup") for r in rows]==[expected], "history lacks hang-up result"
+                    live.close()
+            finally:
+                mock.close()
+    finally:
+        live.close()
+    print("AI reception failure:", name, "->", expected or "call left alone")
 
 
 def main(exe, selection=False, missing_end=False, auto=False, human=False, inherited=False, production=False, long_call=False):
@@ -348,6 +455,8 @@ exit $code
                             result=server.setup.snapshot()["result"]
                             assert result["channel_end_confirmed"]
                             assert len(server.setup.history_store.read())==1 and attempts==[True]
+                            # A stop or a far-side hang-up is no reception failure.
+                            assert server.setup.snapshot()["phone_hangup"] is None
                         if auto:
                             def saved_first():
                                 return [row for row in server.setup.history_store.read()
@@ -367,7 +476,7 @@ exit $code
                             print("missing phone end: reset refused after one save")
                             return
                         if not auto:
-                            assert result["finalization"]=="closed"
+                            assert result["finalization"]=="closed", (result, server.setup.snapshot()["phone_session_error"])
                             if selection:
                                 assert len(launches)==1+int(human) and server.setup.phone_session is None and server.setup.phone_capability is None
                             lab.wait_for(lambda:not server.setup.thread.is_alive(),3,"reaper active")
@@ -424,4 +533,9 @@ exit $code
 
 
 if __name__=="__main__":
+    errors=[a for a in sys.argv[2:] if a=="--ai-error" or a.startswith("--ai-error=")]
+    if errors:
+        for name in (errors[0].split("=",1)[1],) if "=" in errors[0] else AI_ERRORS:
+            ai_error(sys.argv[1],name)
+        sys.exit(0)
     main(sys.argv[1],"--selection" in sys.argv[2:],"--missing-end" in sys.argv[2:],"--auto" in sys.argv[2:],"--human-first" in sys.argv[2:],"--inherited" in sys.argv[2:],"--production" in sys.argv[2:],"--long" in sys.argv[2:])

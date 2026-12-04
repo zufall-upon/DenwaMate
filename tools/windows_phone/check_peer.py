@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 
 from phone_peer import Clock, PhonePeer
 from standby import Standby
+import threading
+import types
 from worker_link import OwnedWorker, StandbyStartFailed, decode_media_outcome, exchange, late_outcome
 
 
@@ -57,6 +59,20 @@ class PhonePeerTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.peer.capture(self.clock, 700.98, bytes(320))
         self.ws.close.assert_called_once()
+
+    def test_stop_waiting_behind_a_closed_send_is_not_a_failure(self):
+        self.peer.output_opened()
+        self.ws.send.side_effect = OSError("closed")
+        self.ws.recv.side_effect = [bytes(328), '{"type":"stopped"}']
+        self.assertFalse(self.peer.capture(self.clock, 700.95, bytes(320)))
+        self.assertTrue(self.peer.stopped)
+
+    def test_closed_send_without_a_stop_stays_a_failure(self):
+        self.peer.output_opened()
+        self.ws.send.side_effect = OSError("closed")
+        self.ws.recv.side_effect = OSError("closed")
+        with self.assertRaisesRegex(OSError, "closed"):
+            self.peer.capture(self.clock, 700.95, bytes(320))
 
     def test_reply(self):
         self.peer.output_opened()
@@ -282,6 +298,53 @@ class PhonePeerTest(unittest.TestCase):
         finally:
             os.close(native_out)
             os.close(native_in)
+
+    def test_only_a_failure_hangs_up_the_answered_call(self):
+        try:
+            from windows_phone.supervisor import reception_failed
+        except ImportError:
+            from supervisor import reception_failed
+        def console(verdict, handoff=False):
+            return types.SimpleNamespace(handoff_requested=handoff, phone_fault_verdict=lambda: verdict)
+        quiet, stopped = threading.Event(), threading.Event()
+        stopped.set()
+        for raised, user, seen, expected in (
+                (True, quiet, None, True),            # the reception never attached
+                (False, quiet, None, False),
+                (False, quiet, console("fault"), True),
+                (True, quiet, console(None), True),
+                (False, quiet, console(None), False),
+                (False, quiet, console("normal"), False),
+                (True, quiet, console("normal"), True),
+                (True, quiet, console("user"), False),
+                (True, stopped, console("fault"), False),  # a person's stop
+                (True, quiet, console("fault", handoff=True), False)):  # taken over
+            with self.subTest(raised=raised, user=user.is_set(), console=seen):
+                self.assertIs(reception_failed(raised, user, seen, wait=.05), expected)
+
+    def test_failed_reception_asks_to_hang_up_and_keeps_the_report(self):
+        rd, native_out = os.pipe()
+        native_in, wr = os.pipe()
+        peer = Mock(stopped=False)
+        peer.reception_failed.return_value = True
+        peer.receive.side_effect = RuntimeError("synthetic reception failure")
+        try:
+            os.write(native_out, b"HT" + struct.pack("<d", time.monotonic()) + b"IR")
+            with os.fdopen(rd, "rb") as reader, os.fdopen(wr, "wb") as writer:
+                with self.assertRaisesRegex(RuntimeError, "synthetic reception failure"):
+                    exchange(peer, reader, writer, time.monotonic()+2)
+            self.assertEqual(os.read(native_in, 512), b"PGSU")
+            peer.reception_failed.assert_called_once_with(True)
+            peer.finish_packet.assert_not_called()
+        finally:
+            os.close(native_out)
+            os.close(native_in)
+        found = []
+        buffer = bytearray(b"A" + bytes(328) + b"U\x03")
+        self.assertEqual(late_outcome(buffer, found), (None, True))
+        self.assertEqual(found, ["taken-over"])
+        with self.assertRaises(ValueError):
+            late_outcome(bytearray(b"U\x09"), found)
 
     def test_permission_spans_only_confirmed_calls(self):
         arm=Standby()

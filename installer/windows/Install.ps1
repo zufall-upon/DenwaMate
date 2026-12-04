@@ -91,7 +91,7 @@ $receipt = [ordered]@{
     product = 'DenwaMate'; format = 1; install_id = $id; commit = $manifest.commit
     installed_at = (Get-Date).ToString('o'); install_root = $InstallRoot
     distro = $Distro; wsl_app = $app; wsl_private = $private; port = $Port
-    headset_switch = !$DisableHeadsetSwitch; files = @(); shortcuts = @(); shortcut_directory = $shortcutDir
+    headset_switch = !$DisableHeadsetSwitch; headset_switch_installed = $false; files = @(); shortcuts = @(); shortcut_directory = $shortcutDir
     phone_worker_registered = $false; phone_package_name = $null
 }
 try {
@@ -99,7 +99,8 @@ try {
     Copy-Item -LiteralPath (Join-Path $payload 'windows-phone') -Destination $InstallRoot -Recurse
     Copy-Item -LiteralPath (Join-Path $payload 'wsl') -Destination $InstallRoot -Recurse
     foreach ($name in 'Uninstall.ps1', 'Uninstall.cmd') { Copy-Item -LiteralPath (Join-Path $bundle $name) -Destination $InstallRoot }
-    foreach ($name in 'PhoneWorker.ps1', 'Enable-PhoneReception.ps1', 'Enable-PhoneReception.cmd') {
+    foreach ($name in 'PhoneWorker.ps1', 'Enable-PhoneReception.ps1', 'Enable-PhoneReception.cmd',
+            'install_headset_switch.ps1', 'headset_switch.ps1') {
         Copy-Item -LiteralPath (Join-Path $payload ('phone-entry\' + $name)) -Destination $InstallRoot
     }
     $scripts = WslPath (Join-Path $InstallRoot 'wsl')
@@ -140,7 +141,10 @@ try {
 
     if ($RegisterPhoneWorker) {
         . (Join-Path $InstallRoot 'PhoneWorker.ps1')
-        $null = Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $InstallRoot
+        if ((Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $InstallRoot) -eq 'registered') {
+            try { $null = Add-DenwaMateHeadsetSwitch -Receipt $receipt -InstallRoot $InstallRoot }
+            catch { Write-Host "ヘッドセット切替を登録できませんでした: $($_.Exception.Message)" -ForegroundColor Yellow }
+        }
     }
     [IO.File]::WriteAllText((Join-Path $InstallRoot 'install.json'), ($receipt | ConvertTo-Json -Depth 4), $NoBom)
 } catch {

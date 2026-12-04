@@ -123,10 +123,30 @@ class PhonePeer:
         if reason is not None:
             self.input_counts[reason] += 1
             return False
-        self.ws.send(struct.pack("!d", stamp) + pcm)
+        try:
+            self.ws.send(struct.pack("!d", stamp) + pcm)
+        except Exception:
+            if not self._stop_pending():
+                raise
+            return False
         self.last_input = stamp
         self.input_counts["sent"] += 1
         return True
+
+    def _stop_pending(self):
+        """A send can find the socket closed before the server's stop is read.
+
+        Without this an ordinary stop looks like a failed reception.
+        """
+        try:
+            for _ in range(64):
+                message = self.ws.recv(timeout=.05)
+                if isinstance(message, str) and json.loads(message) == {"type": "stopped"}:
+                    self.close()
+                    return True
+        except Exception:
+            pass
+        return False
 
     def receive(self, clock, enqueue, closing, timeout=.02):
         """Single owner loop; enqueue receives an absolute native expiry."""

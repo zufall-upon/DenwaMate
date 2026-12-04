@@ -8,6 +8,31 @@ from .worker_link import CLEANUP_WAIT_SECONDS, OwnedWorker, PhonePeer, StandbySt
 
 # Covers the worker reaper plus bounded peer/stop propagation after retire.
 SESSION_JOIN_SECONDS = CLEANUP_WAIT_SECONDS + 10
+# A server-side stop precedes the reception's own record of why it stopped.
+VERDICT_WAIT_SECONDS = 3
+
+
+def reception_failed(raised, user_stopped, console, *, wait=VERDICT_WAIT_SECONDS):
+    """True when an answered call's reception stopped because of a failure.
+
+    A stop the person asked for, or a call the person took over, is never a
+    failure. raised: the phone exchange itself ended with an error.
+    """
+    if user_stopped.is_set() or getattr(console, "handoff_requested", False) is True:
+        return False
+    judge = getattr(console, "phone_fault_verdict", None)
+    if not callable(judge):
+        return raised  # The reception never attached to this call.
+    until = time.monotonic() + wait
+    while True:
+        verdict = judge()
+        if verdict == "fault":
+            return True
+        if verdict == "user" or user_stopped.is_set():
+            return False
+        if raised or verdict == "normal" or time.monotonic() >= until:
+            return raised
+        time.sleep(.02)
 
 
 class Session:
@@ -47,6 +72,10 @@ class Session:
         self.stopping, self.peer, self.binding = stopping, None, None
         self.failed = False
         self.error = None
+        # Set by the owner before it stops this reception on a person's request.
+        self.user_stop = threading.Event()
+        self.hangup_requested = False
+        self.console = None
         # Local timing trace (seconds since launch); no identifiers or audio.
         self.trace = {}
         started = time.monotonic()
@@ -85,6 +114,15 @@ class Session:
                 mark("closed")
                 if self.peer is not None:
                     self.peer.close()
+            def reception_failed(gate, raised):
+                try:
+                    failed = reception_failed(raised, self.user_stop, self.console)
+                except Exception:
+                    failed = False  # Unknown reason: leave the call alone.
+                self.hangup_requested = failed
+                if failed:
+                    mark("hang-up-requested")
+                return failed
             def finish_packet(gate):
                 if self.finish_decided.wait(5) and not stopping.is_set() and not self.retire.is_set() and self.finish_token:
                     return b"E"+self.finish_token.encode("ascii")
@@ -127,6 +165,12 @@ class Session:
 
         self.thread = threading.Thread(target=run, name="denwamate-phone-session", daemon=True)
         self.thread.start()
+
+    def hangup_result(self):
+        """None unless a hang-up was requested; "unconfirmed" without a report."""
+        if not self.hangup_requested:
+            return None
+        return getattr(self.owner, "hangup", None) or "unconfirmed"
 
     def finalize(self, *, end_saved=False):
         if end_saved and self.peer is not None:

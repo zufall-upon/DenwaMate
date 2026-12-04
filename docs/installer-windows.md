@@ -2,7 +2,7 @@
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.2-windows.zip` は [GitHub Releases（v0.2.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.2) から入手します。
+配布zip `DenwaMate-v0.2.3-windows.zip` は [GitHub Releases（v0.2.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.3) から入手します。
 
 ## 配布物の中身
 
@@ -17,7 +17,7 @@ Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物
 | `payload/linux/bridge` | 同じコミットの `src/main.rs` を固定版rustcでビルドしたブリッジと、そのソースのハッシュ |
 | `payload/python/` | websockets 15.0.1（固定ハッシュの純Python wheel） |
 | `payload/wsl/` | WSL側の導入・停止・削除スクリプト |
-| `payload/phone-entry/` | 「スマホ受付を有効にする」の入口（`Enable-PhoneReception.cmd` / `.ps1`）と登録処理（`PhoneWorker.ps1`）。導入先にコピーされます |
+| `payload/phone-entry/` | 「スマホ受付を有効にする」の入口（`Enable-PhoneReception.cmd` / `.ps1`）、登録処理（`PhoneWorker.ps1`）、ヘッドセット切替（`install_headset_switch.ps1` / `headset_switch.ps1`）。導入先にコピーされます |
 
 WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）をrustcでビルドし、通話にはAsteriskを使います。まっさらなUbuntuにはビルドに必要なCコンパイラが無いため、配布物には**同じソースからビルド済みのブリッジ**を同梱し、起動入口が `DENWAMATE_BRIDGE` でそれを渡します。受付アプリは、ソースのハッシュが一致するときだけこれを使い、一致しなければ従来どおりその場でビルドします。
 
@@ -26,13 +26,13 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 - Windows 10/11、WSL2、**Ubuntu 26.04 (amd64) のWSLディストリビューション**（例: `wsl --install -d Ubuntu-26.04`）
 - そのディストリビューションに `python3`（3.12以上、標準で入っています）。Cコンパイラや追加パッケージは不要で、導入中にダウンロードはしません（まっさらなUbuntu 26.04で確認、下記。ただし通信を遮断した状態での確認はしていません）。Asteriskが使う共有ライブラリが足りない場合は、導入時に不足名を表示して止まります。
 - `Install.cmd` はWindows PowerShell 5.1を、それ自身のモジュール設定で起動します（PowerShell 7の端末から実行しても動きます）。
-- 導入に管理者権限は不要です。スマホ受付には開発者モードが必要で、オンにする操作は管理者が行います。
+- 導入に管理者権限は不要です。スマホ受付には開発者モードが必要で、オンにする操作は管理者が行います。Bluetoothヘッドホンのハンズフリー切替を登録する場合も、管理者の確認が1回必要です。
 - スマホ受付を使う場合、スマホはWindowsの「設定」の「Bluetooth」でふつうにペアリングします。
 - Phone Link（スマホ連携）の通話機能はオフにしておきます。同じ電話回線を2つのアプリで取り合わないためです。Phone Link自体の削除は不要です。
 
 ## 導入
 
-[GitHub Releases（v0.2.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.2) から `DenwaMate-v0.2.2-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.2.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.3) から `DenwaMate-v0.2.3-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -46,7 +46,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 | WSL側の履歴・APIキー等 | `~/.local/share/denwamate/private` | `-WslPrivateDir` |
 | 画面のポート | 8765（8766は本人専用画面用に予約） | `-Port` |
 | スタートメニュー | `DenwaMate` フォルダに起動・停止・スマホ受付を有効にする・アンインストール | `-ShortcutDirectory` / `-NoShortcuts` |
-| ヘッドセットのハンズフリー切替 | 有効 | `-DisableHeadsetSwitch` |
+| ヘッドセットのハンズフリー切替 | 使う（仕組みの登録は「スマホ受付を有効にする」で行う） | `-DisableHeadsetSwitch`（使わず、登録もしない） |
 | 通話worker（スマホ受付）の登録 | **しない**（導入後に「スマホ受付を有効にする」から登録） | `-RegisterPhoneWorker`（導入中に同じ確認をする） |
 
 例（PowerShellから）:
@@ -72,6 +72,40 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 
 開発者モードがオフの場合は登録を試さずに止まり、上の手順を表示して「開発者向け」の設定画面（`ms-settings:developers`）を開きます。この導入とは別の場所の通話workerが登録済みの場合、既存の登録は変更しません。登録した内容は `install.json` に記録します。
 
+通話workerが登録された（または登録済みの）場合は、続けて下の「ヘッドセット切替」に進みます。
+
+<a id="headset-switch"></a>
+
+## ヘッドセット切替
+
+Bluetoothヘッドホンがハンズフリー（HFP）で接続されていると、Windowsがスマホの通話音声をPCへ回せないことがあります。この仕組みは、**待受中だけ**対象ヘッドホンのハンズフリーをOFFにし、待受を終えると元に戻します。登録するのは固定の昇格済みタスク `\DenwaMate\HeadsetSwitch Off` / `On` と、`C:\ProgramData\DenwaMate\HeadsetSwitch`（対象一覧 `targets.json` など）です。
+
+導入は「スマホ受付を有効にする」（または `-RegisterPhoneWorker`）の中で行います。
+
+1. 対象を管理者権限なしで確認します。対象は、いまペアリングされているヘッドホンのハンズフリー（Windowsの `microsoft_bluetooth_hfp_ag.inf` ドライバーの機器）です。スマホのハンズフリーは対象外です。
+2. 対象がなければ何も登録せず、管理者の確認も出ません。ヘッドホンを後でペアリングした場合は、もう一度「スマホ受付を有効にする」を開きます。
+3. 対象があれば管理者の確認（UAC）が1回出ます。続けて開く画面で一覧を確かめ、登録する場合は `y` を入力し、Enterで閉じます。
+
+- すでにタスクや `targets.json` があるPCでは、そのまま使います。上書きも削除もしません。
+- 一部だけ残っている場合は自動では変更しません。`install_headset_switch.ps1 -Uninstall` で削除してから、もう一度「スマホ受付を有効にする」を開いてください。
+- `-DisableHeadsetSwitch` で導入した場合は登録せず、受付も切替を使いません。
+- 待受中は対象ヘッドホンの通話用マイクが使えません（音楽は聞けます）。
+- この導入が登録した場合だけ、アンインストールで削除します（管理者の確認が出ます）。管理者の確認を許可しないと、アンインストールは中止します。
+
+## AI受付がエラーで止まった場合
+
+AIが応対している通話で受付がエラーで止まったときは、通話workerが、その受付の通話がまだ続いていることを確かめてから、その通話だけを切ります。
+
+| 画面と受付履歴の表示 | 意味 |
+| --- | --- |
+| 電話を切断 | その通話を切りました |
+| 先に通話終了 | 相手側などで先に切れていました |
+| 本人側のため切らず | 通話がスマホ側や保留へ移っていたため、切っていません |
+| 別の通話ありで切らず | 別の通話があるため、切っていません |
+| 切断失敗 / 切断未確認 | 通話が続いている可能性があります。スマホで確認してください |
+
+自分で停止した場合、先に自分で出た通話、受付の時間上限による終了では、この切断は行いません。受付のプロセスやPC自体が突然終了した場合は、切断できません。
+
 ## 起動・停止
 
 - 起動: スタートメニューの「DenwaMate」または導入先の `DenwaMate.cmd`。既存の `tools/windows_launcher.py` が受付を起動し、準備ができたらブラウザで画面を開きます。通話や有料接続は自動では始まりません。
@@ -85,6 +119,7 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 - `install.json` に記録したファイル・ショートカット、WSL側のアプリとこの導入で作ったPython環境・ランタイムだけを削除します。記録にないものは残して表示します。
 - 履歴とAPIキー（WSL側のデータ置き場）は残します。消す場合は `Uninstall.ps1 -RemoveUserData`（この導入で作ったデータ置き場だけが対象）。
 - 通話workerは、この導入で登録した場合（「スマホ受付を有効にする」または `-RegisterPhoneWorker`）だけ登録を解除します。
+- ヘッドセット切替も、この導入で登録した場合だけ削除します（管理者の確認が1回出ます）。ハンズフリーを元に戻してから、タスクと `C:\ProgramData\DenwaMate\HeadsetSwitch` を消します。以前から登録されていたものは残します。
 
 ## 配布物を作る（開発者向け）
 
@@ -128,4 +163,5 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 - ブラウザでダウンロードしたzipをエクスプローラーで展開する操作と、その際の警告表示
 - Windowsのバージョン・言語の違い、Edge以外の既定ブラウザ
 - Bluetooth・Phone Link・ヘッドセットなど、PCごとに異なる機器
-- ヘッドセット切替の常設導入（`tools/windows_phone/install_headset_switch.ps1`）はインストーラーに含みません。
+- ヘッドセット切替の、実際の管理者確認を通した登録と削除（登録のないPCでの確認）。確認したのは、スクリプトの構文、対象の読取り（`-Detect`）、既存の登録を再利用する判定、登録・削除の呼出しを差し替えた分岐までです
+- AI受付がエラーで止まったときの切断は、合成の通話workerで確認しただけで、実際の電話では確認していません

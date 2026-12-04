@@ -1013,6 +1013,7 @@ class Console:
         self.call = None
         self.state = "idle"
         self.handoff = "未要求"
+        self.handoff_requested = False
         self.ending = None
         self.scenario = "tone"
         self.summary = None
@@ -1326,9 +1327,13 @@ class Console:
                 self.state, self.handoff = "mock-ai", "準備失敗・元応対を維持"
                 self.event("交代失敗", f"人側音声を確認できず、{self.ai_description()}を維持")
                 return
+        # From here a person is taking the call over: a failure after this must
+        # never hang up their call.
+        self.handoff_requested = True
         try:
             lab.check(self.control(call, "PREPARE") == "prepared:human", "Rust preparation failed")
         except (OSError, ValueError, AssertionError):
+            self.handoff_requested = False  # The AI reception continues.
             # PREPARE only marks the human endpoint ready; it does not freeze
             # reception, gate AI, or switch the route, even if its reply is
             # lost after being applied. Do not strand the controls in preparing

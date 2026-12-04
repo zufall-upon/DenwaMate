@@ -41,12 +41,12 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 
 ## 導入
 
-[GitHub Releases（v0.2.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.2)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.2.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.3)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.2-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.2-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.3-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.3-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 スマホの着信受付はWindows側の通話ワーカーを使います。Ubuntu版は受付画面をPC内で動かすもので、スマホの着信には対応していません。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -62,3 +62,16 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 6. 内容を読み、登録する場合は `yes` と入力します。
 
 開発者モードがオフのまま開いた場合は、登録せずに手順を表示し、「開発者向け」の設定画面を開きます。
+
+#### Bluetoothヘッドホンを使っている場合
+
+ヘッドホンがハンズフリーで接続されていると、Windowsがスマホの通話音声をPCへ回せないことがあります。通話ワーカーの登録に続いて、**待受中だけヘッドホンのハンズフリーをOFFにする仕組み**を登録できます。
+
+1. 対象のヘッドホンが見つかると一覧が表示され、管理者の確認（UAC）が1回出ます。
+2. 続けて開く画面で一覧を確かめ、登録する場合は `y` を入力して、Enterで閉じます。
+
+スマホのハンズフリーは対象外です。ヘッドホンが見つからない場合は何も登録せず、管理者の確認も出ません。すでに登録があるPCでは、そのまま使います（上書きしません）。待受中はヘッドホンの通話用マイクが使えません（音楽は聞けます）。この導入で登録した仕組みは、アンインストールで削除します（管理者の確認が出ます）。詳しくは[Windows版の手順](docs/installer-windows.md#headset-switch)を参照してください。
+
+#### AI受付がエラーで止まった場合
+
+AIが応対している通話でAI受付がエラーで止まり、その通話がまだ続いていれば、DenwaMateは**その通話の電話を切ります**。本人が先に出た通話、本人がスマホ側へ引き継いだ通話、別の通話があるときは切りません。結果（切った・先に切れていた・切らなかった・切れなかった）は、画面と受付履歴に表示します。表示が「失敗」「未確認」の場合は、スマホで通話の状態を確認してください。

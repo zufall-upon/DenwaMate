@@ -136,19 +136,22 @@ public static class NormalRelay {
                 else if (!fromWsl && tag=='K') extra=33;
                 else if (!fromWsl && tag=='T') extra=8;
                 else if (!fromWsl && recovery && tag=='D') extra=5;
+                else if (!fromWsl && !recovery && tag=='U') extra=1;
                 else if (!fromWsl && !recovery && tag=='L') extra=6;
                 else if (!fromWsl && !recovery && tag=='Z') extra=29;
                 else if (!fromWsl && !recovery && tag=='Y') extra=3;
                 else if (!fromWsl && !recovery && tag=='M') extra=61;
                 else if (!fromWsl && !recovery && tag=='O') extra=108;
-                else if ((fromWsl?"PVGS":"HVINWQBXR").IndexOf((char)tag)>=0) extra=0;
+                else if ((fromWsl?"PVGSUN":"HVINWQBXR").IndexOf((char)tag)>=0) extra=0;
                 else return false;
-                if (fromWsl && ((Interlocked.Read(ref stopTime)!=0)!=(tag=='E') || finish)) return false;
+                // After S exactly one decision (E, U or N) may follow, and nothing else.
+                bool decision=tag=='E' || tag=='U' || tag=='N';
+                if (fromWsl && ((Interlocked.Read(ref stopTime)!=0)!=decision || finish)) return false;
                 frame[0]=(byte)tag;
                 ReadExact(source,frame,1,extra);
                 destination.Write(frame,0,extra+1);
                 if (fromWsl && tag=='S') Interlocked.Exchange(ref stopTime,Stopwatch.GetTimestamp());
-                if (fromWsl && tag=='E') finish=true;
+                if (fromWsl && decision) finish=true;
                 Interlocked.Exchange(ref frameStart,0);
             }
         }
@@ -206,7 +209,7 @@ public static class NormalRelay {
                         if ((toNative.IsCompleted && !toNative.Result) ||
                             // WSL->native may wait while the worker releases its audio pins (<= 4 s cleanup).
                             Expired(ref incoming.frameStart,15000) || Expired(ref outgoing.frameStart,200) ||
-                            Expired(ref incoming.stopTime,55000)) return 66; // finish decision (5s) + WSL reap (50s)
+                            Expired(ref incoming.stopTime,55000)) return 66; // end decision (<=8s) + WSL reap (50s) overlap
                         if (state==0) {
                             int code;
                             if (!toWsl.Wait(250) || !toWsl.Result || !GetExitCodeProcess(native,out code)) return 66;

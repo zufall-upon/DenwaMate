@@ -325,6 +325,9 @@ class ReceptionHistory:
     HANDLING_STATES = {'unhandled', 'in_progress', 'done'}
     MAX_REVISION = 2**53 - 1
     ACTIVE_REASON = 'reception-active'
+    # What happened to the phone call after the reception stopped with an error.
+    PHONE_HANGUP_RESULTS = {'ended', 'already-ended', 'taken-over', 'other-call', 'failed', 'unconfirmed'}
+    PHONE_FAILURE_REASON = 'phone-reception-failed'
 
     def __init__(self, directory=None):
         self.directory = Path(directory) if directory is not None else self.DEFAULT_DIRECTORY
@@ -361,8 +364,11 @@ class ReceptionHistory:
     def _validate(record):
         expected = {'call_record_id', 'observed_at', 'source', 'end_reason', 'end_status', 'snapshot', 'fields'}
         if not isinstance(record, dict) or not expected <= set(record) or set(record) - expected - {
-                'handling', 'confirmations', 'media_diagnostic', 'candidate_provenance'}:
+                'handling', 'confirmations', 'media_diagnostic', 'candidate_provenance', 'phone_hangup'}:
             raise ValueError('invalid history record')
+        if 'phone_hangup' in record and (not isinstance(record['phone_hangup'], str) or
+                record['phone_hangup'] not in ReceptionHistory.PHONE_HANGUP_RESULTS):
+            raise ValueError('invalid phone hang-up result')
         if 'media_diagnostic' in record:
             media_diagnostics.validate(record['media_diagnostic'])
         if 'handling' in record:
@@ -519,6 +525,29 @@ class ReceptionHistory:
             finally:
                 os.close(directory)
 
+    def note_phone_hangup(self, call_record_id, result, *, source):
+        """Add the hang-up result to the call's record, creating one if none was saved."""
+        with self._mutex:
+            directory = PrivateKeyStore(self.directory)._directory(create=True)
+            try:
+                lock = self._lock(directory)
+                try:
+                    records = self._read(directory)
+                    record = next((r for r in records if r['call_record_id'] == call_record_id), None)
+                    if record is None:
+                        record = {'call_record_id': call_record_id,
+                                  'observed_at': datetime.now(timezone.utc).isoformat(), 'source': source,
+                                  'end_reason': self.PHONE_FAILURE_REASON, 'end_status': 'fault',
+                                  'snapshot': 'unavailable', 'fields': None}
+                        records.append(record)
+                    record['phone_hangup'] = result
+                    self._validate(record)
+                    self._write(directory, records)
+                finally:
+                    os.close(lock)
+            finally:
+                os.close(directory)
+
     def save(self, record):
         with self._mutex:
             try:
@@ -530,8 +559,10 @@ class ReceptionHistory:
                         records = self._read(directory)
                         for index, old in enumerate(records):
                             if old['call_record_id'] == record['call_record_id']:
-                                old_value = {k: v for k, v in old.items() if k not in {'observed_at', 'handling'}}
-                                new_value = {k: v for k, v in record.items() if k not in {'observed_at', 'handling'}}
+                                old_value = {k: v for k, v in old.items()
+                                             if k not in {'observed_at', 'handling', 'phone_hangup'}}
+                                new_value = {k: v for k, v in record.items()
+                                             if k not in {'observed_at', 'handling', 'phone_hangup'}}
                                 if old_value != new_value:
                                     if (old['end_reason'] != self.ACTIVE_REASON or old['end_status'] != 'unconfirmed' or
                                             old['source'] != record['source'] or old['fields'] is None or record['fields'] is None):
@@ -545,7 +576,8 @@ class ReceptionHistory:
                                                 (before['state'] == 'confirmed' and after['state'] != 'confirmed')):
                                             raise ValueError('conflicting reception revision')
                                     updated = dict(record)
-                                    if 'handling' in old: updated['handling'] = old['handling']
+                                    for kept in ('handling', 'phone_hangup'):
+                                        if kept in old: updated[kept] = old[kept]
                                     records[index] = updated
                                     self._write(directory, records)
                                 self.last_write_status = 'saved'

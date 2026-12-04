@@ -247,6 +247,7 @@ class IncomingConsole(app.Console):
         self._synthetic_dialogue_observation = False
         self.managed_audio_failed = False
         self.media_faults = []
+        self.runner_failed = False
         self.media_diagnostic_lock = threading.Lock()
         self.finish_request = None
         self.media_diagnostic = None
@@ -1866,7 +1867,28 @@ class IncomingConsole(app.Console):
         # or Live gate, so none can be dropped merely by request time.
         return bool(self._active_media_faults(events))
 
+    RUNNER_FAILURES = frozenset({'incoming-fault', 'incoming-timeout', 'cleanup-unconfirmed', 'error'})
+
+    def phone_fault_verdict(self):
+        """Why this reception stopped: "fault", "user", "normal", or None while open."""
+        with self.media_diagnostic_lock:
+            request = copy.deepcopy(self.finish_request)
+            faults = bool(self.media_faults) or self.runner_failed
+        if request is None:
+            caller = self.local_caller
+            peer = (self.call or self.resources or {}).get('ai')
+            faults = (faults or getattr(caller, 'first_external_fault', None) or
+                      getattr(peer, 'first_route_fault', None))
+            return "fault" if faults else None
+        if (self.runner_failed or request['reason'] == 'media-fault' or
+                request['trigger'] == 'media-fault' or self.media_fault_precedes_finish()):
+            return "fault"
+        return "user" if request['source'] == 'console-action' else "normal"
+
     def request_finish(self, reason, source, trigger=None):
+        # The runner also reports a start that failed before any call existed.
+        if source == 'incoming-runner' and trigger in self.RUNNER_FAILURES:
+            self.runner_failed = True
         call = self.call
         if call:
             self.note_finish_request(call, reason, source, trigger)

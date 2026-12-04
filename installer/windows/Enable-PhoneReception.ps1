@@ -3,7 +3,8 @@
     [ValidateSet('Auto', 'On', 'Off')][string]$DeveloperMode = 'Auto',
     [switch]$NoSettings
 )
-# Start menu entry: register this installation's phone worker.
+# Start menu entry: register this installation's phone worker, then the standby
+# headset switch (one administrator approval, skipped when already registered).
 # Exit 0 = registered or declined, 2 = developer mode off, 3 = registered elsewhere, 1 = failed.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -22,6 +23,12 @@ try {
         # The uninstaller removes the registration only when the receipt records it.
         [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
         Write-Host 'スマホ受付を有効にしました。' -ForegroundColor Green
+        try {
+            $null = Add-DenwaMateHeadsetSwitch -Receipt $receipt -InstallRoot $root
+            [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding $false))
+        } catch {
+            Write-Host "ヘッドセット切替を登録できませんでした: $($_.Exception.Message)" -ForegroundColor Yellow
+        }
     }
 } catch {
     Write-Host "通話workerを登録できませんでした: $($_.Exception.Message)" -ForegroundColor Red

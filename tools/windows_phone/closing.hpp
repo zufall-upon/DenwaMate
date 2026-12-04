@@ -52,4 +52,41 @@ public:
         return report_('D',token_);
     }
 };
+
+// Ending the one retained call of this reception, after the closing was played
+// or because the reception failed. The values are the byte reported to WSL.
+enum class HangUp : unsigned char { ended=1, already_ended=2, taken_over=3, other_call=4, failed=5 };
+enum class CallState { talking, held, ended, other };
+
+// True only while the retained call is still ours to end. audio_was_local: the
+// reception had the call audio on this PC, so audio found elsewhere means a
+// person took the call over on the phone.
+template<class Call> bool may_end_call(Call& call,bool audio_was_local,HangUp& why){
+    why=HangUp::failed;
+    if(!call.owned())return false;
+    auto state=call.state();
+    if(state==CallState::talking && audio_was_local && !call.audio_local()){
+        // A far-side hang-up can move the audio before the status reaches Ended.
+        if(!call.ended_shortly()){why=HangUp::taken_over;return false;}
+        state=CallState::ended;
+    }
+    if(state==CallState::ended)why=HangUp::already_ended;
+    if(state==CallState::held)why=HangUp::taken_over;
+    return state==CallState::talking;
+}
+
+// Never ends another call, never retries, and treats every unknown as failure.
+template<class Call> HangUp end_retained_call(Call& call,bool audio_was_local) noexcept{
+    try {
+        HangUp why=HangUp::failed;
+        if(!may_end_call(call,audio_was_local,why))return why;
+        unsigned same=0,others=0;
+        if(!call.active_calls(same,others))return HangUp::failed;
+        if(others)return HangUp::other_call;
+        if(same!=1)return call.state()==CallState::ended?HangUp::already_ended:HangUp::failed;
+        if(!may_end_call(call,audio_was_local,why))return why;
+        if(!call.end())return call.state()==CallState::ended?HangUp::already_ended:HangUp::failed;
+        return call.wait_ended()?HangUp::ended:HangUp::failed;
+    }catch(...){return HangUp::failed;}
+}
 }

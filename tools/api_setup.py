@@ -83,6 +83,7 @@ class TrialSetup:
         self.rearmed_binding = None
         self.phone_last_skip = None
         self.phone_last_session = None
+        self.phone_hangup = None  # Latest hang-up after a failed phone reception.
         self.phone_proxy_selected = False  # Display only; never authorizes a private request.
         self.owner = None
         self.current = None
@@ -294,6 +295,7 @@ class TrialSetup:
                     "phone_route_can": (getattr(self.phone_session, "route_can", None)
                                         if self.phone_session is not None and self.phase == "starting" else None),
                     "phone_session_error": getattr(self.phone_last_session, "error", None),
+                    "phone_hangup": dict(self.phone_hangup) if self.phone_hangup else None,
                     "phone_last_outcome": getattr(getattr(getattr(self.phone_last_session, "owner", None),
                                                           "retention", None), "outcome", None),
                     "phone_last_media": getattr(getattr(getattr(self.phone_last_session, "owner", None),
@@ -906,6 +908,7 @@ class TrialSetup:
                 session = Session(launch, seconds, stop)
                 self.phone_session = session
                 self.phone_last_session = session
+                self.phone_hangup = None
             while not session.admitted.wait(.02):
                 if stop.is_set() or session.finished.is_set():
                     break
@@ -1190,6 +1193,8 @@ class TrialSetup:
                 released = session.finalize(end_saved=(saved and not call_stop.is_set() and
                     visible.get("reason")=="reception-complete" and visible.get("finalization")=="closed" and
                     visible.get("channel_end_confirmed") is True and visible.get("owned_pbx_stopped") is True))
+                self._record_phone_hangup(session, visible, connector,
+                                          result is not None and result.get("cleanup_running") is True)
                 if released and (session.owner.outcome == "not-admitted" or
                                  (session.owner.phone_ended and saved and visible.get("finalization") == "closed")):
                     confirmed_phone = session.owner.phone_ended and saved
@@ -1251,6 +1256,26 @@ class TrialSetup:
             self.phone_active_nonce = None
             self.phase = "finished"
 
+    def _record_phone_hangup(self, session, visible, connector, runner_active):
+        """Show and keep what happened to the call of a failed phone reception."""
+        hangup = session.hangup_result()
+        if hangup is None:
+            return
+        visible["phone_hangup"] = hangup
+        identity = ((session.binding or {}).get("call_record_id") or
+                    getattr(self.current, "call_record_id", None))
+        saved = False
+        # A runner that may still be writing owns its record; do not race it.
+        if identity and not runner_active:
+            try:
+                self.history_store.note_phone_hangup(
+                    identity, hangup, source="authorized-live-request" if connector is None else "injected-test")
+                saved = True
+            except (OSError, ValueError, TypeError, UnicodeError):
+                pass
+        with self.lock:
+            self.phone_hangup = {"result": hangup, "recorded": saved, "at": time.strftime("%H:%M:%S")}
+
     def cancel(self, owner, nonce=None):
         caller = peer = private_budget = None
         with self.lock:
@@ -1270,6 +1295,9 @@ class TrialSetup:
                         not secrets.compare_digest(nonce, self.browser_user_active_nonce)):
                     raise ValueError("stale or foreign trial cancellation")
                 self.phase = "stopping"
+                # A person's stop leaves their call alone.
+                if self.phone_session is not None:
+                    self.phone_session.user_stop.set()
                 self.stop_event.set()
                 private_budget = self.private_budget
                 if self.current is not None:
@@ -1383,6 +1411,8 @@ class TrialSetup:
             if self.prepared:
                 self._clear_prepared()
                 self.prepared, self.owner = None, None
+            if self.phone_session is not None:
+                self.phone_session.user_stop.set()  # Closing the app is not a failure.
             if self.stop_event:
                 self.stop_event.set()
             if self.current is not None and hasattr(self.current, "cancel"):

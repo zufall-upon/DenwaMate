@@ -117,6 +117,19 @@ function receptionReviewGuidance(fields, provenance = {}) {
     return `未取得または確認待ちの項目があります。会話文字を確認してください。${correction}`;
   return `受付内容を確認してください。${correction}`;
 }
+// What happened to the call after the phone reception stopped with an error.
+// [short label for the history list, sentence]
+function phoneHangupText(result) {
+  const texts = {
+    "ended": ["AIエラー・電話を切断", "AI受付がエラーで止まったため、この受付の電話を切りました。"],
+    "already-ended": ["AIエラー・先に通話終了", "AI受付がエラーで止まりました。電話は先に切れていました（切る操作はしていません）。"],
+    "taken-over": ["AIエラー・本人側のため切らず", "AI受付がエラーで止まりました。通話が本人側（スマホ・保留など）へ移っていたため、電話は切っていません。"],
+    "other-call": ["AIエラー・別の通話ありで切らず", "AI受付がエラーで止まりました。別の通話があるため、電話は切っていません。スマホで通話の状態を確認してください。"],
+    "failed": ["AIエラー・切断失敗", "AI受付がエラーで止まり、電話を切ろうとしましたが失敗しました。通話が続いている可能性があります。スマホで確認して切ってください。"],
+    "unconfirmed": ["AIエラー・切断未確認", "AI受付がエラーで止まり、電話を切る要求を出しましたが、結果を確認できません。スマホで通話の状態を確認してください。"],
+  };
+  return Object.hasOwn(texts, result) ? texts[result] : null;
+}
 function receptionHistory() {
   const raw = localStorage.getItem(receptionHistoryKey);
   if (raw === null) return [];
@@ -143,6 +156,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
       customerFieldLabel(`${item.state === "confirmed" ? "確認済み" : "確認待ち"}: ${item.value}`, record.candidate_provenance?.[field]);
     const entry = document.createElement("details"), heading = document.createElement("summary");
     const handling = handlingOf(record);
+    const hangup = record.phone_hangup ? phoneHangupText(record.phone_hangup) : null;
     heading.className = "history-summary";
     const fieldSummary = (item, field) => {
       const full = label(item, field);
@@ -159,7 +173,7 @@ function renderReceptionHistory(records, browserUnavailable = false) {
       return full.endsWith(suffix) ? [item.value, full.slice(0, -suffix.length) + warning] : [full, warning];
     };
     for (const [caption, value, state] of [
-      ["日時", coverageObservationTime(record.observed_at), ""],
+      ["日時", coverageObservationTime(record.observed_at), hangup ? hangup[0] : ""],
       ["氏名", ...fieldSummary(record.fields?.name, "name")],
       ["用件", ...fieldSummary(record.fields?.purpose, "purpose")],
       ["対応状況", handlingNames[handling.status], ""],
@@ -270,6 +284,11 @@ function renderReceptionHistory(records, browserUnavailable = false) {
     evidenceText.textContent = `${evidenceLines.join("\n\n")}\n\n生成文字は音声送出の証明ではなく、送出の観測も相手の聴取を証明しません。`;
     evidenceDetails.append(evidenceTitle, evidenceText);
     labelControl.append(select); entry.append(heading, time, text, guidance, labelControl, save, show, transcript, provenance);
+    if (hangup) {
+      const note = document.createElement("p");
+      note.className = "history-phone-hangup"; note.textContent = hangup[1];
+      entry.append(note);
+    }
     if (evidenceLines.length) entry.append(evidenceDetails);
     li.append(entry); return li;
   });
@@ -1550,6 +1569,7 @@ function phoneClock(ms) {
 let phoneLastMedia = null;
 let phoneSessionError = null;
 let phoneLastOutcome = null;
+let phoneHangup = null;
 let phonePackage = "unconfirmed";
 const phoneNormal = () => $("api-source").value === "windows-phone" && !setupTestBackend;
 
@@ -1646,15 +1666,17 @@ function phoneStatusView() {
   if (setupPhase === "starting") return {title: "スマホ受付を準備しています", next: "待受表示に変わるまで発信せずお待ちください。", detail: phoneSkipText(), warning: !!phoneLastSkip};
   if (setupPhase === "running") return {title: "スマホ受付を処理しています", next: "この画面で応対と終了の状態を確認できます。"};
   if (setupPhase === "stopping") return {title: "停止を確認しています", next: "停止要求を送信しました。まだ停止完了ではありません。"};
-  if (setupPhase === "finished") return {title: setupResult?.finalization === "unconfirmed" ? "終了状態を確認できません" : "受付処理が終了しました",
-    next: "結果は下の詳細で確認できます。「スマホ受付の待受を開始」を押すと次の待受を始めます。", detail: [phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
+  const hangup = phoneHangup ? phoneHangupText(phoneHangup.result) : null;
+  if (setupPhase === "finished") return {title: hangup ? "AI受付がエラーで止まりました" : setupResult?.finalization === "unconfirmed" ? "終了状態を確認できません" : "受付処理が終了しました",
+    next: (hangup ? hangup[1] + (phoneHangup.recorded ? "" : "受付履歴への記録は未確認です。") + " " : "") +
+      "結果は下の詳細で確認できます。「スマホ受付の待受を開始」を押すと次の待受を始めます。", detail: [phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
       (phoneLastOutcome.media_error ? "（エラー " + phoneLastOutcome.media_error + "）" : "") +
       "\n経過 " + (phoneLastOutcome.elapsed_ms / 1000).toFixed(1) + "秒・受信ブロック " + phoneLastOutcome.reads +
       "・送信ブロック " + phoneLastOutcome.writes + "・受信サンプル " + phoneLastOutcome.samples : "", phoneSessionError ? "受付処理（PC側）のエラー：" + phoneSessionError.type + " " + (phoneSessionError.message || "") + (phoneSessionError.where ? "（" + phoneSessionError.where + "）" : "") +
       (phoneSessionError.during ? "\n先に起きたエラー：" + phoneSessionError.during.type + " " + (phoneSessionError.during.message || "") + (phoneSessionError.during.where ? "（" + phoneSessionError.during.where + "）" : "") : "") +
       (phoneSessionError.trace ? "\n経過（秒）：" + Object.entries(phoneSessionError.trace).map(([k, v]) => k + "=" + v).join(" / ") : "") +
       (phoneSessionError.input ? "\nPC側で受けた相手音声（20msフレーム）：受信 " + phoneSessionError.input.received + "・転送 " + phoneSessionError.input.sent +
-        "・遅延で破棄 " + phoneSessionError.input.stale + "・時刻不整合 " + (phoneSessionError.input.future + phoneSessionError.input.early) + "・重複 " + phoneSessionError.input.repeat : "") : "", phoneMediaText(), $("api-status").textContent].filter(Boolean).join("\n\n"), warning: setupResult?.finalization === "unconfirmed"};
+        "・遅延で破棄 " + phoneSessionError.input.stale + "・時刻不整合 " + (phoneSessionError.input.future + phoneSessionError.input.early) + "・重複 " + phoneSessionError.input.repeat : "") : "", phoneMediaText(), $("api-status").textContent].filter(Boolean).join("\n\n"), warning: !!hangup || setupResult?.finalization === "unconfirmed"};
   if (setupBusy) return {title: "設定を確認しています", next: "完了までお待ちください。まだ待受は開始していません。"};
   if (setupPhase === "prepared") return {title: $("api-start").disabled ? "待受を開始できません" : "設定確認済みです",
     next: $("api-start").disabled ? $("api-start-reason").textContent : "「スマホ受付の待受を開始」を押してください。"};
@@ -1937,6 +1959,10 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   phoneLastMedia = status.phone_last_media && typeof status.phone_last_media === "object" ? status.phone_last_media : null;
   phoneSessionError = status.phone_session_error && typeof status.phone_session_error === "object" ? status.phone_session_error : null;
   phoneLastOutcome = status.phone_last_outcome && typeof status.phone_last_outcome === "object" ? status.phone_last_outcome : null;
+  const hangupBefore = JSON.stringify(phoneHangup);
+  phoneHangup = status.phone_hangup && typeof status.phone_hangup === "object" ? status.phone_hangup : null;
+  // The result is written to the history after the terminal record itself.
+  if (phoneHangup?.recorded && JSON.stringify(phoneHangup) !== hangupBefore) refreshReceptionHistory({preserveDrafts: true});
   if (previousPhase !== "idle" && setupPhase === "idle") $("phone-audio").checked = $("phone-cost").checked = false;
   if (typeof status.key_state === "string") openaiKeyState = status.key_state;
   if (typeof status.gemini_key_state === "string") geminiKeyState = status.gemini_key_state;

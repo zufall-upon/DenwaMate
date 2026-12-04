@@ -77,6 +77,52 @@ bool confirm_target(phone::WorkerLink& link,std::wstring const& notice,bool rele
         GetTickCount64()<prompt.end && link.standby_current();
 }
 
+// The answered call as end_retained_call observes it. Line and direction of
+// this call ID were verified when it was retained.
+template<class Owned> struct RetainedPhoneCall{
+    phone::calls::PhoneLine line;
+    phone::calls::PhoneCall call;
+    winrt::hstring id,target;
+    Owned& owner;
+    Bounded& await;
+    bool owned(){return owner() && line.Transport()==phone::calls::PhoneLineTransport::Bluetooth &&
+        line.TransportDeviceId()==target && !id.empty() && call.CallId()==id;}
+    phone::CallState state(){
+        switch(call.Status()){
+            case phone::calls::PhoneCallStatus::Talking:return phone::CallState::talking;
+            case phone::calls::PhoneCallStatus::Held:return phone::CallState::held;
+            case phone::calls::PhoneCallStatus::Ended:return phone::CallState::ended;
+            default:return phone::CallState::other;
+        }
+    }
+    bool audio_local(){return call.AudioDevice()==phone::calls::PhoneCallAudioDevice::LocalDevice;}
+    bool ended_shortly(){
+        const auto until=GetTickCount64()+1500;
+        while(owner() && GetTickCount64()<until){
+            if(state()==phone::CallState::ended)return true;
+            Sleep(50);
+        }
+        return state()==phone::CallState::ended;
+    }
+    bool active_calls(unsigned& same,unsigned& others){
+        auto rows=await(line.GetAllActivePhoneCallsAsync());
+        if(rows.OperationStatus()!=phone::calls::PhoneLineOperationStatus::Succeeded)return false;
+        for(auto const& c:rows.AllActivePhoneCalls()){
+            if(!c)return false;
+            if(c.Status()==phone::calls::PhoneCallStatus::Ended)continue;
+            if(c.CallId()!=id)++others;
+            else if(c.Status()==phone::calls::PhoneCallStatus::Talking)++same;
+            else return false;
+        }
+        return true;
+    }
+    bool end(){return await(call.EndAsync())==phone::calls::PhoneCallOperationStatus::Succeeded;}
+    bool wait_ended(){
+        while(owner() && state()!=phone::CallState::ended)Sleep(10);
+        return state()==phone::CallState::ended;
+    }
+};
+
 std::wstring medium_user(){
     HANDLE raw=nullptr;
     winrt::check_bool(OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&raw));
@@ -616,29 +662,18 @@ int wmain(int argc,wchar_t** argv) try {
         if(!cleanup_until)cleanup_until=GetTickCount64()+30000;
         return GetTickCount64()<cleanup_until && medium_user()==user &&
             package.Id().FamilyName()==family && GetTickCount64()<cleanup_until;};
-    link.finish_target=[&](auto const& line,auto const& call,auto const& id){
-        const auto deadline=GetTickCount64()+2500;
-        auto owned=[&]{return GetTickCount64()<deadline && cleanup() &&
-            transport.DeviceId()==target && transport.IsRegistered() &&
-            phone::registration_for(target,user,family)==phone::Registration::ours;};
-        Bounded finish_await{owned};
-        if(!owned() || line.Transport()!=phone::calls::PhoneLineTransport::Bluetooth ||
-           line.TransportDeviceId()!=target || call.Status()!=phone::calls::PhoneCallStatus::Talking)return;
-        auto rows=finish_await(line.GetAllActivePhoneCallsAsync());
-        if(rows.OperationStatus()!=phone::calls::PhoneLineOperationStatus::Succeeded)return;
-        unsigned matches=0;
-        for(auto const& c:rows.AllActivePhoneCalls()){
-            if(!c)return;
-            if(c.Status()==phone::calls::PhoneCallStatus::Ended)continue;
-            if(c.CallId()!=id || c.Status()!=phone::calls::PhoneCallStatus::Talking)return;
-            ++matches;
-        }
-        // Line/direction of this call ID were verified when it was retained.
-        if(matches!=1 || call.CallId()!=id || call.AudioDevice()!=phone::calls::PhoneCallAudioDevice::LocalDevice ||
-           !owned() || call.Status()!=phone::calls::PhoneCallStatus::Talking)return;
-        if(finish_await(call.EndAsync())!=phone::calls::PhoneCallOperationStatus::Succeeded)return;
-        while(owned() && call.Status()==phone::calls::PhoneCallStatus::Talking)Sleep(10);
-        // No retry. Exit 20 still requires a separately observed Ended and idle cleanup.
+    link.bind_call=[&](auto const& line,auto const& call,auto const& id){
+        link.end_call=[&,line,call,id](bool failed,bool audio_was_local){
+            const auto deadline=GetTickCount64()+(failed?5000:2500);
+            auto owned=[&]{return GetTickCount64()<deadline && cleanup() &&
+                transport.DeviceId()==target && transport.IsRegistered() &&
+                phone::registration_for(target,user,family)==phone::Registration::ours;};
+            Bounded finish_await{owned};
+            RetainedPhoneCall<decltype(owned)> retained_call{line,call,id,target,owned,finish_await};
+            // The played closing always requires the audio still on this PC.
+            // No retry. Exit 20 still requires a separately observed Ended and idle cleanup.
+            return phone::end_retained_call(retained_call,failed?audio_was_local:true);
+        };
     };
     bool ended=false;
     auto is_idle=[&]{Bounded cleanup_await{cleanup};

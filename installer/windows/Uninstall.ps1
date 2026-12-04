@@ -16,6 +16,14 @@ Write-Host 'DenwaMateを停止しています...'
 & wsl.exe -d $r.distro -e sh ($r.wsl_scripts + '/wsl-stop.sh') $r.wsl_app
 if ($LASTEXITCODE) { Write-Host '停止を確認できないため、削除を中止しました。画面で通話を終えてから、もう一度実行してください。' -ForegroundColor Red; exit 1 }
 
+if ($r.headset_switch_installed) {
+    . (Join-Path $root 'PhoneWorker.ps1')
+    if (!(Remove-DenwaMateHeadsetSwitch -Receipt $r -InstallRoot $root)) {
+        Write-Host 'ヘッドセット切替を削除できないため、削除を中止しました。管理者の確認を許可して、もう一度実行してください。' -ForegroundColor Red
+        exit 1
+    }
+}
+
 if ($r.phone_worker_registered) {
     $expected = [IO.Path]::GetFullPath((Join-Path $root 'windows-phone'))
     foreach ($package in @(Get-AppxPackage -Name $r.phone_package_name)) {

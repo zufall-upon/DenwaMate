@@ -39,7 +39,8 @@ if ($LASTEXITCODE) { throw 'git archive failed' }
 # Installer scripts come from the same commit as the application.
 $scratch = Join-Path $dest 'build-scratch'
 $null = New-Item -ItemType Directory -Path $scratch
-& tar.exe -xf $tar -C $scratch installer/windows tools/setup_poc.sh tools/windows_phone/normal_release.py
+& tar.exe -xf $tar -C $scratch installer/windows tools/setup_poc.sh tools/windows_phone/normal_release.py `
+    tools/windows_phone/install_headset_switch.ps1 tools/windows_phone/headset_switch.ps1
 if ($LASTEXITCODE) { throw 'installer scripts missing from the selected commit' }
 $from = Join-Path $scratch 'installer\windows'
 foreach ($name in 'Install.ps1','Uninstall.ps1','Install.cmd','Uninstall.cmd') {
@@ -52,6 +53,9 @@ foreach ($name in 'wsl-setup.sh','wsl-stop.sh','wsl-uninstall.sh') {
 $null = New-Item -ItemType Directory -Path (Join-Path $payload 'phone-entry')
 foreach ($name in 'PhoneWorker.ps1','Enable-PhoneReception.ps1','Enable-PhoneReception.cmd') {
     Copy-Item -LiteralPath (Join-Path $from $name) -Destination (Join-Path $payload 'phone-entry')
+}
+foreach ($name in 'install_headset_switch.ps1','headset_switch.ps1') {
+    Copy-Item -LiteralPath (Join-Path $scratch ('tools\windows_phone\' + $name)) -Destination (Join-Path $payload 'phone-entry')
 }
 
 # Phone worker: an existing build_package.ps1 output or a fresh build, accepted

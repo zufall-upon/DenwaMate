@@ -19,8 +19,11 @@ try {
         & cmd.exe /d /c "call `"$envScript`" >nul && cl /nologo /std:c++17 /EHsc /W4 /WX /utf-8 /O2 /MT /DWIN32_LEAN_AND_MEAN /DNOMINMAX /I`"$PSScriptRoot`" `"$src`" /Fe:$name.exe /link /INCREMENTAL:NO windowsapp.lib OneCore.lib crypt32.lib setupapi.lib ksuser.lib user32.lib"
         if ($LASTEXITCODE) { throw "$name build failed" }
     }
-    # The headset switch scripts run under Windows PowerShell 5.1; parse them there.
-    foreach ($name in 'headset_switch.ps1', 'install_headset_switch.ps1') {
+    # The headset switch and installer scripts run under Windows PowerShell 5.1;
+    # parse them there (Japanese text needs the files' byte order mark).
+    foreach ($name in 'headset_switch.ps1', 'install_headset_switch.ps1', '..\..\installer\windows\PhoneWorker.ps1',
+            '..\..\installer\windows\Enable-PhoneReception.ps1', '..\..\installer\windows\Install.ps1',
+            '..\..\installer\windows\Uninstall.ps1') {
         $path = (Join-Path $PSScriptRoot $name).Replace("'", "''")
         & powershell.exe -NoProfile -NonInteractive -Command "`$e=`$null; [void][Management.Automation.Language.Parser]::ParseFile('$path',[ref]`$null,[ref]`$e); if (`$e) { `$e | ForEach-Object { `$_.Message }; exit 1 }"
         if ($LASTEXITCODE) { throw "$name does not parse in Windows PowerShell" }
@@ -58,9 +61,13 @@ run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3 --long
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3 --remote-end
 run "$1/check_reception.py" "$exe" --selection --production --stop-unconfirmed
+run "$1/check_reception.py" "$exe" --ai-error
 echo 'PASS: desk checks (synthetic worker; not real-call evidence)'
 '@
-    & wsl.exe @wsl bash -c ($script.Replace("`r",'')) bash $srcDir.Trim() $binDir.Trim()
+    # Run from a file: Windows PowerShell 5.1 loses the quotes of a script
+    # passed as a native argument.
+    [IO.File]::WriteAllText((Join-Path $outDir 'desk.sh'), $script.Replace("`r",'') + "`n")
+    & wsl.exe @wsl bash ($binDir.Trim() + '/desk.sh') $srcDir.Trim() $binDir.Trim()
     if ($LASTEXITCODE) { throw 'desk checks failed' }
     $passed = $true
 } finally {

@@ -2,7 +2,11 @@
 
 WSL sends P (ping), A+little-endian expiry/PCM, F/C+32-byte closing token,
 S (stop). A normal worker also receives a private run binding and a V
-acknowledgment after the parent has rechecked its retained record.
+acknowledgment after the parent has rechecked its retained record. After S for
+an answered call the parent sends at most one decision: E+closing token (hang
+up after the played closing), U (the reception failed: hang up that call if it
+is still this reception's) or N (leave the call). Only U is answered, with
+U+one result byte.
 Windows returns H (started), T+little-endian monotonic seconds, I (accepted),
 R (both pins running), X (operation unconfirmed), A+native timestamp/PCM,
 K+state byte+closing token.
@@ -38,8 +42,10 @@ CLEANUP_WAIT_SECONDS = 50
 # One bulk pipe read, and the most whole worker messages handled per duplex pass.
 READ_CHUNK = 65536
 DRAIN_MESSAGES = 64
-# Whole messages the worker can still send after output readiness.
-_LATE_SIZES = {b"A": 328, b"K": 33, b"O": 108}
+# Whole messages the worker can still send after it answered the call.
+_LATE_SIZES = {b"A": 328, b"K": 33, b"O": 108, b"M": 61, b"R": 0, b"X": 0, b"U": 1}
+# What happened to the answered call after a failed reception (native HangUp).
+HANGUP_RESULTS = {1: "ended", 2: "already-ended", 3: "taken-over", 4: "other-call", 5: "failed"}
 
 
 def decode_failure_detail(packet):
@@ -102,11 +108,11 @@ def decode_media_outcome(packet):
             **({"seen": seen} if seen else {}), **({"audio": audio} if audio else {})}
 
 
-def late_outcome(buffer):
-    """Parse whole messages left after the exchange stopped; keep only O.
+def late_outcome(buffer, hangup=None):
+    """Parse whole messages left after the exchange stopped; keep O and U.
 
-    Diagnostic only: returns (outcome or None, parsable). An unknown tag ends
-    parsing rather than guessing a message boundary.
+    Returns (outcome or None, parsable) and appends a hang-up result to the
+    hangup list. An unknown tag ends parsing rather than guessing a boundary.
     """
     outcome = None
     while buffer:
@@ -117,6 +123,10 @@ def late_outcome(buffer):
             break
         if buffer[:1] == b"O":
             outcome = decode_media_outcome(bytes(buffer[1:size + 1]))
+        elif buffer[:1] == b"U" and hangup is not None:
+            if buffer[1] not in HANGUP_RESULTS:
+                raise ValueError("invalid native hang-up result")
+            hangup.append(HANGUP_RESULTS[buffer[1]])
         del buffer[:size + 1]
     return outcome, True
 
@@ -183,7 +193,7 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
         return packet
 
     remote_end_at = blocked_since = None
-    aligned = False
+    aligned = answered = False
 
     def enqueue(expiry, pcm):
         nonlocal blocked_since
@@ -205,6 +215,13 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
 
     def closing(kind, token):
         send((b"F" if kind == "fixed-closing" else b"C") + token.encode("ascii"))
+
+    def body(n, until):
+        # The tag is consumed: aligned again only once its whole body is.
+        nonlocal aligned
+        data = read(n, until)
+        aligned = True
+        return data
 
     stopped_by_peer = False
     try:
@@ -281,20 +298,22 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
             return "not-admitted"
         if decision != b"I":
             raise ValueError("no accepted phone call")
+        answered = aligned = True
         if call_seconds is not None:
             deadline=min(deadline,now()+call_seconds)
         peer.attach()
         send(b"G")
         ready = read(1, min(deadline, now()+8))
         if ready == b"M" and retention is not None:
-            retention.pending_media = decode_media_detail(read(61, min(deadline, now()+2)))
+            aligned = False
+            retention.pending_media = decode_media_detail(body(61, min(deadline, now()+2)))
             ready = read(1, min(deadline, now()+2))
+        aligned = ready in (b"R", b"X")
         if ready == b"X":
             raise RuntimeError("phone worker operation unconfirmed")
         if ready != b"R":
             raise ValueError("worker output unavailable")
         peer.output_opened()
-        aligned = True
         while not peer.stopped:
             check()
             if remote_end_at is not None and now() - remote_end_at > 20:
@@ -311,13 +330,13 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
                 aligned = False
                 kind = read(1, until)
                 if kind == b"A":
-                    data = read(328, until)
+                    data = body(328, until)
                     peer.capture(clock, struct.unpack("<d", data[:8])[0], data[8:])
                 elif kind == b"O":
                     # Native media ended after output readiness. The worker now
                     # waits for S. A positively ended call is the caller hanging
                     # up: let the reception finish normally instead of a fault.
-                    outcome = decode_media_outcome(read(108, min(deadline, now()+2)))
+                    outcome = decode_media_outcome(body(108, min(deadline, now()+2)))
                     if retention is not None:
                         retention.pending_outcome = outcome
                     if outcome.get("seen") != 3 or remote_end_at is not None:
@@ -325,24 +344,36 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
                     remote_end_at = now()
                     peer.remote_ended()
                 elif kind == b"K":
-                    data = read(33, until)
+                    data = body(33, until)
                     states = {b"B":"playing", b"D":"played", b"I":"interrupted", b"E":"failed"}
                     peer.closing_result(data[1:].decode("ascii"), states[data[:1]])
                 else:
                     raise ValueError("invalid worker message")
-                aligned = True
+            if peer.stopped:
+                break
             peer.receive(clock, enqueue, closing, timeout=.002)
         stopped_by_peer = True
         return "stopped"
     finally:
         try:
-            # Sending S releases this worker only; never a phone hang-up.
-            send(b"S", cleanup=True)
-            decide=getattr(peer,"finish_packet",None)
-            if stopped_by_peer and callable(decide):
-                packet=decide()
+            # S releases this worker only; it is never itself a phone hang-up.
+            judge=getattr(peer,"reception_failed",None)
+            failed=None
+            try:
+                send(b"S", cleanup=True)
+            finally:
+                # Judged even when the worker is already gone, so that is shown.
+                if answered and callable(judge):
+                    failed=judge(not stopped_by_peer)
+            if failed is True:
+                send(b"U", cleanup=True)
+            else:
+                decide=getattr(peer,"finish_packet",None)
+                packet=decide() if stopped_by_peer and callable(decide) else None
                 if packet:
                     send(packet, cleanup=True)
+                elif answered and failed is False:
+                    send(b"N", cleanup=True)
         finally:
             if tail is not None:
                 tail.append(bytes(pending) if aligned else None)
@@ -369,6 +400,7 @@ class OwnedWorker:
         self.outcome = None
         self.phone_ended = False
         self.late_outcome = None
+        self.hangup = None  # Native report after a failed reception, if any.
 
     def run(self, peer, deadline, *, call_seconds=None):
         if self.used:
@@ -411,6 +443,14 @@ class OwnedWorker:
                             if scan is not None:
                                 scan = self._late(scan, chunk)
                     code = self.child.wait(timeout=max(0,end-time.monotonic()))
+                    # The last report can still be in the pipe of an exited worker.
+                    drained = time.monotonic()+.5
+                    while (scan is not None and time.monotonic()<drained and
+                           select.select([fd], [], [], .02)[0]):
+                        chunk = os.read(fd, 4096)
+                        if not chunk:
+                            break
+                        scan = self._late(scan, chunk)
                     self.exit_confirmed = True
                     self.proxy_failure = code in PROXY_FAILURE_EXITS
                     self.phone_ended = stopped and self.outcome == "stopped" and code == 20
@@ -435,10 +475,14 @@ class OwnedWorker:
 
     def _late(self, scan, chunk):
         scan.extend(chunk)
+        hangup = []
         try:
-            outcome, parsable = late_outcome(scan)
+            outcome, parsable = late_outcome(scan, hangup)
         except ValueError:
             return None
+        finally:
+            if hangup:
+                self.hangup = hangup[-1]
         if outcome is not None and self.retention is not None and self.retention.pending_outcome is None:
             self.retention.pending_outcome = outcome
         if outcome is not None:
