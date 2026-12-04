@@ -400,6 +400,8 @@ def main():
                         driver.click("#audio-stop")
                         lab.wait_for(lambda: "切断" in driver.text("#handoff-status"), 4, "disconnected human route not visible")
                         lab.check(console.call["ai"].packets == old_packets, "human disconnect silently resumed AI")
+                        # The sticky activity banner may cover a button scrolled to the very top.
+                        driver.js("document.querySelector('#hangup').scrollIntoView({block:'center'});return true")
                         driver.click("#hangup")
                         lab.wait_for(lambda: driver.text("#call-state") == "終話", 8, "UI hangup failed")
                         lab.check(console.ending == "local-bye", "normal browser BYE unconfirmed")
