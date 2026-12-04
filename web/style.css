@@ -255,3 +255,51 @@ body[data-journey-tone="success"] #mode-tag { background:#e9f4ee; border-color:#
 .phone-state-card strong { display:block; font-size:20px; }
 .phone-state-card p { margin:8px 0; }
 .phone-state-card pre { white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; font-size:14px; }
+/* First-time setup wizard: one decision per screen. */
+.wizard[hidden], .wizard-step[hidden], .wizard-confirm[hidden], .wizard-buttons[hidden] { display:none; }
+.wizard { max-width:640px; }
+.wizard h2 { font-size:20px; line-height:1.5; margin:0 0 12px; }
+.wizard-progress { display:inline-block; margin:0 0 6px; padding:1px 12px; border-radius:30px; background:#e9f4ee; color:#275f45; font-weight:700; font-variant-numeric:tabular-nums; }
+.wizard-step p { margin:0 0 12px; }
+.wizard-choice, .wizard-check { display:flex; gap:10px; align-items:flex-start; margin:0 0 10px; cursor:pointer; }
+.wizard-choice { padding:12px 14px; border:1px solid var(--line); border-radius:10px; }
+.wizard-choice:has(input:checked) { border-color:var(--teal); background:#eef7f3; }
+.wizard-choice strong, .wizard-choice small { display:block; }
+.wizard-choice small { color:var(--muted); }
+.wizard-choice input, .wizard-check input { margin:5px 0 0; flex:none; width:16px; height:16px; accent-color:var(--teal); }
+.wizard-field { display:block; margin:0 0 12px; font-size:13px; }
+.wizard-field input, .wizard-field select { display:block; width:100%; margin-top:4px; padding:10px; font:inherit; color:var(--ink); background:#fff; border:1px solid #c9d9d5; border-radius:8px; }
+.wizard-status { font-weight:700; color:var(--ink); }
+#wizard-phone-state { padding:12px 14px; border-radius:10px; border:1px solid #ecdcb6; background:#fff9ed; }
+#wizard-phone-state[data-ready="true"] { border-color:#d2e8d9; background:#e9f4ee; }
+.wizard-points { margin:0 0 16px; }
+.wizard-points div { padding:10px 0; border-top:1px solid var(--line); }
+.wizard-points dt { font-weight:700; }
+.wizard-points dd { margin:2px 0 0; color:var(--muted); }
+.wizard-summary { margin:0 0 14px; padding-left:20px; }
+.wizard details { margin:0 0 12px; }
+.wizard details summary { cursor:pointer; color:var(--teal); margin-bottom:10px; }
+.wizard-feedback { min-height:1.7em; margin:12px 0 8px; font-size:12px; color:#745626; }
+.wizard-buttons { display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px; }
+.wizard-buttons button { padding:12px 18px; font-size:13px; }
+.wizard-move { display:flex; gap:10px; margin-left:auto; }
+.wizard-confirm { margin-top:6px; padding:14px 16px; border:2px solid #d9b56b; border-radius:12px; background:#fff9ed; }
+.wizard-confirm p { margin:8px 0 14px; color:var(--ink); }
+#recent-history-hint { display:none; }
+body[data-wizard="true"] #recent-history-hint { display:block; }
+body[data-wizard="true"] #journey > .next-state,
+body[data-wizard="true"] #journey > .beginner-actions,
+body[data-wizard="true"] #end-recheck-feedback,
+body[data-wizard="true"] #phone-state-card,
+body[data-wizard="true"] #recent-history,
+body[data-wizard="true"] #activity-banner { display:none; }
+body[data-view="reception"] #beginner-phone { display:none; }
+body[data-view="reception"][data-rearmed="true"] #beginner-phone { display:inline-block; }
+/* The phone card already says the state; keep only the controls under it. */
+#journey:has(#phone-state-card:not([hidden])) #journey-state,
+#journey:has(#phone-state-card:not([hidden])) #journey-next { display:none; }
+#journey #phone-state-card { margin-bottom:14px; }
+body #journey:has(#phone-state-card:not([hidden])) > .next-state { margin:0; padding:0; border:0; background:none; }
+#gemini-paid-label[hidden] { display:none; }
+body[data-view="settings"]:not([data-phone-setup="true"]) #api-result-details { display:none; }
+@media(max-width:520px) { .wizard-buttons { flex-direction:column-reverse; align-items:stretch; } .wizard-move { margin-left:0; } .wizard-move button { flex:1; } }

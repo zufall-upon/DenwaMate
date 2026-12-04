@@ -438,8 +438,58 @@ def open_pc_call_confirmation(driver):
         "public PC-call entry did not open confirmation")
 
 
+def wizard_step(driver, progress, title):
+    """Wait for one setup wizard screen and check its fixed three buttons."""
+    lab.wait_for(lambda: driver.text("#wizard-progress") == progress and driver.text("#wizard-title") == title, 8,
+                 "setup wizard screen missing: " + progress + " " + title)
+    buttons = driver.js("return [...document.querySelectorAll('#wizard button')].filter(b=>b.checkVisibility()).map(b=>b.id)")
+    lab.check(buttons == ["wizard-cancel", "wizard-back", "wizard-next"], "wizard screen buttons changed: " + repr(buttons))
+    lab.check(driver.js("return document.querySelector('#wizard-back').disabled") == progress.startswith("1/"),
+              "previous button state is wrong on " + progress)
+    lab.check(driver.js("return document.documentElement.scrollWidth<=innerWidth"), "wizard screen overflows")
+    visible = driver.js("return document.body.innerText")
+    for term in ("PoC", "session.start", "admitted=", "cleanup-unconfirmed"):
+        lab.check(term not in visible, "internal term shown to the user: " + term)
+
+
+def exercise_setup_wizard(driver, output):
+    """First setup, one decision per screen; no key is saved and nothing connects."""
+    disabled = lambda name: driver.js("return document.querySelector('#" + name + "').disabled")
+    for width, name in ((1360, "desktop"), (390, "narrow"), (320, "320")):
+        driver.viewport(width, 1000)
+        driver.js("scrollTo(0,0);return true")
+        wizard_step(driver, "1/5", "電話に出るAIを選ぶ")
+        save_capture_exclusive(output / f"wizard-first-{name}.png", base64.b64decode(driver.call("/screenshot")))
+    driver.viewport(390, 1000)
+    driver.click("#wizard-next")
+    wizard_step(driver, "2/5", "AIのキーを入れる")
+    lab.check(disabled("wizard-next"), "missing key allowed the next screen")
+    driver.fill("#wizard-key", "synthetic-wizard-key")
+    lab.wait_for(lambda: not disabled("wizard-next"), 3, "typed key did not enable the next screen")
+    driver.click("#wizard-cancel")
+    notice = driver.text("#wizard-confirm")
+    lab.check("消えるのは" in notice and "保存済みのキーと受付履歴は消えません" in notice, "cancel scope not explained")
+    driver.click("#wizard-confirm-no")
+    lab.check(driver.js("return document.querySelector('#wizard-key').value") == "synthetic-wizard-key",
+              "declined cancel lost the input")
+    driver.click("#wizard-cancel")
+    driver.click("#wizard-confirm-yes")
+    wizard_step(driver, "1/5", "電話に出るAIを選ぶ")
+    driver.click("#wizard-next")
+    wizard_step(driver, "2/5", "AIのキーを入れる")
+    lab.check(driver.js("return document.querySelector('#wizard-key').value") == "", "cancel kept the typed key")
+    driver.click("#wizard-back")
+    driver.click("#wizard-gemini")
+    wizard_step(driver, "1/6", "電話に出るAIを選ぶ")
+    driver.click("#wizard-openai")
+    wizard_step(driver, "1/5", "電話に出るAIを選ぶ")
+
+
 def exercise(output):
     with fixture() as (console, server, driver):
+        exercise_setup_wizard(driver, output)
+        lab.check(server.setup.thread is None and not server.setup.key_store.exists(),
+                  "browsing the setup wizard saved a key or started a runner")
         driver.viewport(1360, 1000)
         driver.click("#nav-settings")
         for selector in ("#goal-phone", "#goal-try", "#goal-reception", "#api-mode"):
@@ -580,10 +630,11 @@ def exercise(output):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--capture-dir", type=Path, required=True)
+    parser.add_argument("--capture-dir", type=Path, help="default: a new directory in the DenwaMate archive")
     args = parser.parse_args()
-    output = args.capture_dir.resolve()
-    if not output.is_relative_to(Path("/home/user/_archive/DenwaMate").resolve()):
+    archive = Path("/home/user/_archive/DenwaMate")
+    output = (args.capture_dir or archive / "foolproof-ui" / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}").resolve()
+    if not output.is_relative_to(archive.resolve()):
         parser.error("captures must stay within the DenwaMate archive")
     output.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()

@@ -92,7 +92,11 @@ assert.match(html, /音声や受付処理は有料.*料金はアプリ外で管�
 assert.match(html, /今回の接続に同意します/);
 assert.match(html, /アプリは金額超過を検出せず/);
 assert.doesNotMatch(html, /2026年11月16日23時59分59秒（日本時間）/);
-assert.match(html, /実電話の接続・着信受付はまだ準備中/);
+// Phone reception exists now: the setup wizard states its consent, destination and
+// separate charge instead of the retired "not ready yet" note.
+assert.doesNotMatch(html, /実電話の接続・着信受付はまだ準備中/);
+assert.match(html, /電話専用の同意.*本人が出なかった着信だけ.*音声の送り先.*別にかかる料金/s);
+assert.match(html, /相手に届けることと、別に料金がかかることに同意します/);
 assert.match(html, /保存された結果は履歴で見られます/);
 assert.match(html, /開始前に利用条件と費用を確認/);
 assert.match(html, /マイク音声はOpenAIのLiveへ.*受付処理に必要な会話文字はResponsesへ送信/);

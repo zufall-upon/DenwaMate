@@ -25,7 +25,7 @@ os.environ["DENWAMATE_PRIVATE"] = str(PRIVATE)
 os.environ.setdefault("DENWAMATE_RUNTIME", str(Path.home() / "_temp/DenwaMate/.sortie-env/runtime"))
 sys.dont_write_bytecode = True
 
-from check_foolproof_ui import fixture, open_pc_call_confirmation, save_capture_exclusive
+from check_foolproof_ui import fixture, open_pc_call_confirmation, save_capture_exclusive, wizard_step
 import check_poc as lab
 import poc_server as app
 from live_transport import BoundedWebSocketTransport
@@ -84,6 +84,10 @@ def synthetic_phone(control):
         if inp in ready:
             cmd = inp.read(1)
             if cmd in (b"S", b""):
+                # After S the owner says whether the reception failed. This
+                # fictional call never fails, so a hang-up request is an error.
+                if cmd == b"S" and select.select([inp], [], [], 2)[0]:
+                    assert inp.read(1) in (b"N", b"E", b""), "unexpected phone hang-up request"
                 print(sorted(markers), file=sys.stderr)
                 return 20
             assert cmd == b"A"
@@ -270,12 +274,29 @@ def exercise(phone, demo, check_limit):
         wait(lambda: "保存済み" in driver.text("#beginner-key"), "fixture key unavailable")
         if phone:
             if demo:
-                print("Firefoxで「スマホ受付を選ぶ」→「次にAIが応答する1通話で文字による代弁を使う」を選び、待受を開始してください。架空の着信が1件入ります。", flush=True)
+                print("Firefoxで「受付」の手順を進め、最後の「詳しい設定」で「次の1通話で、文字による代弁を使う」を選んで待受を始めてください。架空の着信が1件入ります。", flush=True)
             else:
-                click("beginner-phone")
-                click("phone-proxy")
+                # The setup wizard: one screen per decision, explicit phone consent.
+                wizard_step(driver, "1/5", "電話に出るAIを選ぶ")
+                click("wizard-next")
+                wizard_step(driver, "2/5", "AIのキーを入れる")
+                assert "保存済み" in driver.text("#wizard-key-state")
+                click("wizard-next")
+                wizard_step(driver, "3/5", "スマホの着信を受けられるか確認する")
+                click("wizard-next")
+                wizard_step(driver, "4/5", "同意と料金の確認")
+                consent = driver.text("#wizard-step-consent")
+                assert "電話専用の同意" in consent and "OpenAI（Live）へ送ります" in consent and "利用料がかかります" in consent
+                assert driver.js("return !document.querySelector('#wizard-consent').checked && document.querySelector('#wizard-next').disabled")
+                assert server.setup.thread is None
+                click("wizard-consent")
+                click("wizard-next")
+                wizard_step(driver, "5/5", "待受を始める")
+                assert driver.js("return !document.querySelector('#wizard-advanced').open && !document.querySelector('#wizard-proxy').checked")
+                driver.click("#wizard-advanced > summary")
+                click("wizard-proxy")
                 capture("choice")
-                click("api-start")
+                click("wizard-next")
             wait(lambda: server.setup.snapshot()["windows_phone_waiting"], "standby unavailable", 300 if demo else 10)
             assert server.setup.snapshot()["private_proxy_selected"]
             def locked_proxy(expected):
@@ -298,7 +319,7 @@ def exercise(phone, demo, check_limit):
         wait(lambda: enabled("private-proxy-input"), "private field unavailable: " + driver.text("#journey-next"),
              300 if demo else 25)
         if phone:
-            assert driver.js("""return document.body.dataset.view === 'settings' &&
+            assert driver.js("""return document.body.dataset.view === 'reception' &&
                 document.querySelector('#phone-state-card').nextElementSibling === document.querySelector('#private-proxy') &&
                 document.querySelectorAll('#private-proxy-input').length === 1""")
         console = server.setup.current
@@ -347,9 +368,9 @@ def exercise(phone, demo, check_limit):
         if phone:
             # Switching views must keep the same unsent draft, not send it.
             driver.fill("#private-proxy-input", A)
-            for nav in ("nav-reception", "nav-settings"):
+            for nav in ("nav-settings", "nav-reception"):
                 click(nav)
-                assert enabled("private-proxy-input")
+                assert enabled("private-proxy-input") == (nav == "nav-reception")
                 assert driver.js("return document.querySelector('#private-proxy-input').value") == A
             driver.fill("#private-proxy-input", "")
             assert len(https_requests) == 3

@@ -41,12 +41,12 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 
 ## 導入
 
-[GitHub Releases（v0.2.5）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.5)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.2.6）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.6)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.5-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.5-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.6-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.6-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 スマホの着信受付はWindows側の通話ワーカーを使います。Ubuntu版は受付画面をPC内で動かすもので、スマホの着信には対応していません。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -93,6 +93,19 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 | 終了 | 受付を安全に停止してから常駐を終えます。通話中は確認します。強制終了はしません |
 
 起動に失敗した場合やエラーで止まった場合は、日本語の画面で知らせます。アイコンが見えないときは、タスクトレイの「∧」を開いてください。
+
+### 受付画面で待受を始める
+
+受付画面は、1画面で1つずつ決めて進みます。どの画面もボタンは「次へ」「前へ」「キャンセルして最初から」の3つで、今の段階を「2/5」のように表示します。
+
+1. 電話に出るAIを選びます（OpenAIまたはGoogle Gemini）。
+2. AIのキー（APIキー）を入れます。保存済みなら、そのまま進めます。
+3. （Geminiのみ）支払いを設定した有料枠のキーであることを確認します。
+4. このPCがスマホの着信を受けられる状態かを確認します。
+5. 電話専用の同意をします。音声の送り先と、別にかかる料金を表示します。
+6. 「待受を始める」を押します。モデル・声・時間の上限・代弁などは「詳しい設定」に畳んであり、そのままでも始められます。
+
+「キャンセルして最初から」は、確認のあと今回の入力だけを消します。保存済みのキーと受付履歴は消えません。一度待受を始めたあとは、次回は同意の画面から始まります（「前へ」で戻れます）。
 
 #### AI受付がエラーで止まった場合
 

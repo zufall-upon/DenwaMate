@@ -2,7 +2,7 @@
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.5-windows.zip` は [GitHub Releases（v0.2.5）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.5) から入手します。
+配布zip `DenwaMate-v0.2.6-windows.zip` は [GitHub Releases（v0.2.6）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.6) から入手します。
 
 ## 配布物の中身
 
@@ -33,7 +33,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.2.5）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.5) から `DenwaMate-v0.2.5-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.2.6）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.6) から `DenwaMate-v0.2.6-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -196,6 +196,15 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 - これらの間、コマンドの窓（コンソールや Windows Terminal の窓）は一つも現れませんでした
 
 通話workerは窓を持たないプログラム（GUIサブシステム）にしたことをファイルで確認しましたが、実際の登録・起動はしていません。
+
+## 確認済みの範囲（v0.2.6、受付画面の初回の準備）
+
+テスト用のUbuntu 26.04のWSL、ポート8775、費用のかからない模擬の通話workerとAIを使い、画面のないブラウザーで確認しました。
+
+- 最初の画面から待受の開始まで、模擬の着信中の画面、待受の停止、準備の画面への復帰（PCの幅と390pxの幅の画面写真）
+- Geminiを選んだ場合の画面と、スマホの着信を受けられない場合の画面
+
+本物の通話workerを使った待受、実際の着信、有料のAI接続は確認していません。
 
 ## 未確認・未対応
 

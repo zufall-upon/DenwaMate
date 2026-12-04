@@ -20,21 +20,83 @@
   </div>
   <main>
     <section id="journey" class="panel journey" aria-labelledby="journey-title">
-      <p class="eyebrow">RECEPTION</p><h1 id="journey-title">受付</h1>
+      <h1 id="journey-title">受付</h1>
+      <section id="wizard" class="wizard" aria-labelledby="wizard-title" hidden>
+        <p id="wizard-progress" class="wizard-progress">1/5</p>
+        <h2 id="wizard-title">電話に出るAIを選ぶ</h2>
+        <div id="wizard-step-provider" class="wizard-step">
+          <p>どの会社のAIに電話を受けてもらうか選びます。AIの料金はその会社から請求されます。</p>
+          <label class="wizard-choice"><input id="wizard-openai" type="radio" name="wizard-provider" value="openai" checked> <span><strong>OpenAI</strong><small>迷ったらこちら</small></span></label>
+          <label class="wizard-choice"><input id="wizard-gemini" type="radio" name="wizard-provider" value="gemini"> <span><strong>Google Gemini</strong><small>支払いを設定したキーが必要です</small></span></label>
+        </div>
+        <div id="wizard-step-key" class="wizard-step" hidden>
+          <p id="wizard-key-guide"></p>
+          <p id="wizard-key-state" class="wizard-status"></p>
+          <label class="wizard-field">AIのキー（APIキー）<input id="wizard-key" type="password" autocomplete="off" spellcheck="false" maxlength="4096"></label>
+          <p class="small">「次へ」でこのPCに保存します。暗号化せずに保存し、保存後は画面に表示しません。</p>
+        </div>
+        <div id="wizard-step-paid" class="wizard-step" hidden>
+          <p>無料枠のキーでは、送った内容がGoogleの改善に使われ、人が読むことがあります。そのため電話には使えません。</p>
+          <label class="wizard-check"><input id="wizard-paid" type="checkbox"> <span>このキーは、支払いを設定した有料枠のプロジェクトのものです</span></label>
+        </div>
+        <div id="wizard-step-phone" class="wizard-step" hidden>
+          <p id="wizard-phone-state" class="wizard-status" role="status"></p>
+          <p id="wizard-phone-help"></p>
+          <details id="wizard-phone-more"><summary>詳しく見る</summary><p id="wizard-phone-detail" class="small"></p></details>
+        </div>
+        <div id="wizard-step-consent" class="wizard-step" hidden>
+          <p>電話専用の同意です。内容を読んで、よければチェックしてください。</p>
+          <dl class="wizard-points">
+            <div><dt>AIが出る電話</dt><dd>本人が出なかった着信だけです。自分で出た電話にAIは出ません。</dd></div>
+            <div><dt>音声の送り先</dt><dd id="wizard-destination"></dd></div>
+            <div><dt>別にかかる料金</dt><dd id="wizard-price"></dd></div>
+          </dl>
+          <label class="wizard-check"><input id="wizard-consent" type="checkbox" autocomplete="off"> <span>電話の相手の声を上の送り先に送り、AIの声を相手に届けることと、別に料金がかかることに同意します</span></label>
+          <p class="small">この同意は、待受を止めるか、この画面を閉じるまで有効です。</p>
+        </div>
+        <div id="wizard-step-start" class="wizard-step" hidden>
+          <p>準備ができました。「待受を始める」を押すと、スマホの着信を待ちます。</p>
+          <ul class="wizard-summary"><li id="wizard-summary-ai"></li><li id="wizard-summary-wait"></li><li id="wizard-summary-proxy"></li></ul>
+          <details id="wizard-advanced"><summary>詳しい設定（このままで大丈夫です）</summary>
+            <label class="wizard-field">AIが電話に出るまでの秒数（1〜60）<input id="wizard-answer-wait" type="number" min="1" max="60" step="1" value="5" autocomplete="off"></label>
+            <label class="wizard-check"><input id="wizard-proxy" type="checkbox" autocomplete="off"> <span>次の1通話で、文字による代弁を使う（通話中に入力した内容をAIが相手に伝えます）</span></label>
+            <p id="wizard-proxy-note" class="small"></p>
+            <label class="wizard-field">AIが応対する時間の上限（秒）<input id="wizard-elapsed" type="number" min="0" step="any" autocomplete="off" placeholder="空欄は上限なし"></label>
+            <label class="wizard-field">AIの利用時間の上限（秒）<input id="wizard-usage" type="number" min="0" step="any" autocomplete="off" placeholder="空欄は上限なし"></label>
+            <p class="small">上限を指定すると、終わりの案内のために少し早く（最大10秒前）止め始めます。利用時間は、通知の遅れで指定を超えることがあります。秒数はこのブラウザに覚えておきます。</p>
+            <label class="wizard-field">会話のモデル<input id="wizard-model" autocomplete="off"></label>
+            <label class="wizard-field">声<input id="wizard-voice" autocomplete="off"></label>
+            <label class="wizard-field">用件の整理<select id="wizard-backend"><option value="responses" selected>整理する</option><option value="client">整理しない</option></select></label>
+            <label class="wizard-field">整理に使うモデル<input id="wizard-backend-model" autocomplete="off"></label>
+            <p class="small">モデル・声・整理・時間の上限を変えると、同意をもう一度確認します。</p>
+          </details>
+        </div>
+        <p id="wizard-feedback" class="wizard-feedback" role="status" aria-live="polite"></p>
+        <details id="wizard-error" hidden><summary>詳しく見る</summary><p id="wizard-error-detail" class="small"></p></details>
+        <div id="wizard-buttons" class="wizard-buttons">
+          <button id="wizard-cancel" type="button">キャンセルして最初から</button>
+          <span class="wizard-move"><button id="wizard-back" type="button">前へ</button><button id="wizard-next" type="button" class="primary">次へ</button></span>
+        </div>
+        <div id="wizard-confirm" class="wizard-confirm" role="alertdialog" aria-labelledby="wizard-confirm-title" hidden>
+          <strong id="wizard-confirm-title">最初の画面に戻りますか？</strong>
+          <p>消えるのは、今回の入力（選んだAI、保存前のキー、チェック、詳しい設定の変更）です。保存済みのキーと受付履歴は消えません。</p>
+          <div class="wizard-buttons"><button id="wizard-confirm-no" type="button">戻らずに続ける</button><button id="wizard-confirm-yes" type="button" class="primary">入力を消して最初から</button></div>
+        </div>
+      </section>
       <div id="beginner-intro">
       <p>このPCのマイクで相手役として話し、AIの受付を確認できます。保存された結果は履歴で見られます。</p>
       <div id="beginner-expiry" class="notice">音声や受付処理は有料です。料金はアプリ外で管理してください。アプリは金額上限を保証しません。</div>
-      <p class="small">実電話の接続・着信受付はまだ準備中です。</p>
       </div>
       <div class="next-state" role="status" aria-live="polite"><strong id="journey-state">画面に接続しています</strong><p id="journey-next">接続が終わるまでお待ちください。</p><a id="human-audio-retry" href="#human-audio" hidden>音声を準備し直す</a><div class="buttons preparation-actions"><button id="beginner-mic" class="primary" hidden>このPCのマイクを準備する</button><div id="preparation-stop-slot"></div></div></div>
       <p id="beginner-key" class="small">キーの保存状態を確認中です。</p>
       <button id="beginner-key-settings" type="button" hidden>キーの設定を開く</button>
       <div class="buttons beginner-actions">
         <button id="beginner-start" class="primary" aria-describedby="beginner-start-explanation" disabled>このPCで会話する</button>
-        <button id="beginner-phone" type="button">スマホ受付を選ぶ</button>
+        <button id="beginner-phone" type="button">スマホ受付の準備へ</button>
         <button id="beginner-results" type="button" aria-controls="beginner-result" aria-expanded="false" hidden>受付結果を見る</button>
         <button id="end-recheck" type="button" hidden>終了記録を再確認</button>
         <button id="journey-history" type="button">受付履歴を開く</button>
+        <button id="phone-return" type="button" hidden>準備の画面に戻る</button>
       </div>
       <p id="end-recheck-feedback" class="small" role="status" aria-live="polite"></p>
       <p id="beginner-start-explanation" class="small">開始前に利用条件と費用を確認します。</p>
@@ -43,7 +105,7 @@
         <p id="phone-release-status" class="small" role="status"></p>
       </section>
       <section id="recent-reception" class="recent-reception" hidden aria-label="未対応の受付">
-        <strong>未対応の受付</strong><p id="recent-reception-text"></p><button id="recent-history" type="button">履歴を見る</button>
+        <strong>未対応の受付</strong><p id="recent-reception-text"></p><p id="recent-history-hint" class="small">上の「受付履歴」で確認できます。</p><button id="recent-history" type="button">履歴を見る</button>
       </section>
       <div id="beginner-problem" class="notice" hidden>
         <p>次の会話は自動では始まりません。</p>
@@ -58,7 +120,7 @@
         <label class="setup-check"><input id="beginner-cost" type="checkbox"> <span id="beginner-cost-text">音声会話と受付処理の料金を理解し、今回の接続に同意します</span></label>
         <label class="setup-check"><input id="beginner-proxy" type="checkbox" autocomplete="off"> この会話で文字による代弁を使う（任意）</label>
         <p id="beginner-proxy-note" class="small"></p>
-        <p class="small">料金はアプリ外で管理します。アプリは金額上限を保証しません。</p>
+        <p class="small">料金はアプリ外で管理します。このアプリでは金額の上限を設定できません。</p>
         <div class="buttons"><button id="beginner-confirm-start" class="primary" disabled>同意して会話を始める</button><button id="beginner-back">戻る</button></div>
         <p id="beginner-confirm-reason" class="small"></p>
       </section>
@@ -77,6 +139,7 @@
     <details id="other-features" class="workspace-content" open><summary>画面の内容</summary>
       <div id="settings-intro" class="panel">
         <p class="eyebrow">準備と確認</p><h1>設定</h1>
+        <p>スマホの着信の受付は、「受付」の画面から始めます。</p>
         <a id="journey-link" class="text-link" href="#call-panel">受付へ戻る</a>
       </div>
       <section id="settings-pc-check" class="panel" aria-labelledby="settings-pc-check-title">
@@ -120,7 +183,7 @@
     <aside id="mode-notice" class="notice"><strong>実電話・実AIの受付ではありません。</strong> トーンまたは日本語の固定合成発話を流す実験です。文字は別に投入する架空データで、音声認識・意味理解の結果ではありません。</aside>
     <details id="phone-setup" class="panel setup-panel"><summary><strong>電話をつなぐ</strong><span class="small">実際の番号はまだ接続されていません</span></summary><p>設定前に試せるのはパソコン内の模擬通話です。固定HGWの単回試験は対象内線を確認しますが、Windows・HGWでの成立は未検証です。携帯Bluetoothはまだ接続できません。</p><p>Dotsを相手役にする試験は、専用の音声入力・返答出力と手動の通話開始が必要です。準備しただけで「接続済み」とは表示しません。</p><a class="text-link" href="#journey">電話をつながず、まず非課金で試す</a></details>
     <details class="panel setup-panel" id="api-panel"><summary><strong>AIを設定する</strong> <span class="small">利用キーと音声</span></summary>
-      <p>利用キーをこのPCに入力・保存・変更できます。保存だけでは通信は始まりません。</p>
+      <p>AIのキーの入力・保存・変更・削除ができます。保存だけでは通信は始まりません。</p>
       <label>AIの提供元 <select id="api-provider"><option value="openai" selected>OpenAI</option><option value="gemini">Google Gemini</option></select></label>
       <label id="gemini-paid-label" class="setup-check" hidden><input id="gemini-paid" type="checkbox"> このGeminiキーは、請求先を設定したプロジェクト（有料枠）のキーです。無料枠では送った内容がGoogleの改善に使われ、人が読む場合があるため、電話には使えません。</label>
       <details><summary>モデルと音声</summary><p id="customer-model-voice" class="small">音声会話：gpt-live-1.1 / harema、受付処理：gpt-6-luna（出力上限1024）。</p></details>
@@ -131,8 +194,8 @@
         </details>
         <p id="customer-key-feedback" class="small" role="status" aria-live="polite"></p>
         <button id="api-delete-key" disabled>保存キーを削除</button>
-      <p class="small">保存する場合、キーはこのPCに平文で保存され、再表示できません。</p>
-      <details><summary>キーの保存と保護について</summary><p class="small">アプリ私有ファイルに保存しますが、暗号化ではなく同一ユーザーの他プロセス等からは守れません。保存要求後に入力欄から消します。完全な消去は保証できません。</p></details>
+      <p class="small">キーはこのPCに暗号化せずに保存します。保存後は画面に表示しません。</p>
+      <details><summary>詳しく見る</summary><p class="small">このPCを同じユーザーで使うほかのソフトは、保存したキーを読める可能性があります。入力欄の内容は保存の操作で消します。</p></details>
       <label for="api-mode">詳しい試験設定を表示</label><select id="api-mode"><option value="mock">表示しない（模擬）</option><option value="live">実API試験の条件を表示</option></select>
       <div id="api-fields" hidden>
         <label class="setup-check"><input id="api-use-saved" type="checkbox" disabled> 保存済みキーを今回使用（入力欄は空のまま）</label>
@@ -225,7 +288,7 @@
         </section>
         <div class="buttons"><button id="api-check" disabled>設定を確認（通信なし）</button><button id="api-start" class="primary" disabled>今回1回だけ実API試験を開始</button><button id="api-start-test" disabled hidden>非課金のローカル試験を開始</button><button id="api-cancel" disabled>取消・試験停止</button><button id="api-reset" disabled>終了結果を確認して戻る</button></div>
         <p id="api-check-reason" class="small"></p><a id="api-details-link" href="#api-technical">モデル・音声などの詳細設定を開く</a><p id="api-start-reason" class="small" role="status"></p><p id="api-reset-reason" class="small" role="status"></p>
-        <p class="small">保存はこのLinux PoCのアプリ私有ファイルへの平文保存です。暗号化ではなく、同一ユーザーの他プロセス等からは守れません。Windows製品ではOSの資格情報保護を別途設計します。キーは画面へ返さず、送信後に入力欄から消します。完全な消去は保証できません。設定確認は認証や接続成功を意味しません。</p>
+        <p class="small">キーは暗号化せずに保存し、画面へ返しません。設定の確認は、認証や接続の成功を意味しません。</p>
       </div>
       <details id="api-result-details"><summary>結果の詳細</summary><p id="api-status" role="status" aria-live="polite">模擬モード。実APIには接続していません。</p></details>
     </details>
@@ -236,17 +299,18 @@
         <div class="buttons call-actions"><div><button id="handoff" disabled aria-describedby="handoff-reason">人相当へ模擬交代</button><small id="handoff-reason">試験中に使えます。</small></div><div id="call-end-slot"></div><div><button id="hangup" disabled aria-describedby="hangup-reason">終話</button><small id="hangup-reason">通話を終了します。</small></div><div><button id="stop" class="danger" disabled aria-describedby="stop-reason">試験停止</button><small id="stop-reason">準備中も中断できます。</small></div></div>
         <div class="handoff-feedback" role="status" aria-live="polite"><strong id="handoff-status">未要求</strong><small id="handoff-detail">操作の受理と媒体観測を分離</small></div>
         <p id="action-message" role="status" aria-live="polite"></p>
+        <details id="action-detail" hidden><summary>詳しく見る</summary><p id="action-detail-text" class="small"></p></details>
         <div class="conversation-and-intake">
       <section id="private-proxy" class="private-proxy" hidden aria-labelledby="private-proxy-title">
         <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開指示</h3><span class="pill">会話文字とは別</span></div>
         <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
-        <p class="small">AIへの指示は外部に送信され、追加料金が生じる場合があります。本人の原文は通話中のAIに渡さず、確認済みの「相手に伝える文」だけをAIに話させます。取消や失敗の後は、相手が話すとAIは通常の応対に戻ります。相手の聴取や言い回しの正確さは未確認です。</p>
+        <p class="small">AIへの指示は外部に送信され、追加料金が生じる場合があります。</p>
         <p id="private-proxy-staged" class="small" hidden></p>
         <label for="private-proxy-input">相手に伝えたいこと・言わないでほしいこと</label>
         <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
         <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
         <details><summary>返事を保留する</summary><div class="buttons"><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button></div></details>
-        <p class="small">入力欄は本人がAIへ伝える指示用です。「送らず保留」は入力した指示を保留します。「発話を保留」と「指示を取消」はAIから相手への音声を保留し、未送出の待機音声を破棄します。AI全体を停止する操作ではありません。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p>
+        <details><summary>詳しく見る</summary><p class="small">本人の原文は通話中のAIに渡さず、確認済みの「相手に伝える文」だけをAIに話させます。取消や失敗の後は、相手が話すとAIは通常の応対に戻ります。相手の聴取や言い回しの正確さは未確認です。</p><p class="small">入力欄は本人がAIへ伝える指示用です。「送らず保留」は入力した指示を保留します。「発話を保留」と「指示を取消」はAIから相手への音声を保留し、未送出の待機音声を破棄します。AI全体を停止する操作ではありません。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p></details>
       </section>
         <section id="conversation" class="conversation" aria-label="AI区間の会話文字" hidden>
           <div class="conversation-heading"><h3 id="conversation-title">AI応対中の会話文字</h3><button id="clear-transcript" disabled>表示窓を消去</button></div>
