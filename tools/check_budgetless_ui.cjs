@@ -12,6 +12,29 @@ const html = fs.readFileSync(path.join(root, "web", "index.html"), "utf8");
 const script = fs.readFileSync(path.join(root, "web", "app.js"), "utf8");
 const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
 
+// A failed phone reception never ends the call: the screen says it is still
+// connected, also while the worker is still being released.
+{
+  const part = name => {
+    const start = script.indexOf(`\nfunction ${name}(`), end = script.indexOf("\n}\n", start);
+    assert(start >= 0 && end > start, name);
+    return script.slice(start, end + 3);
+  };
+  const context = vm.createContext({Object, setupPhase: "stopping", setupResult: null, setupToken: "t", setupFailure: false,
+    phoneNormal: () => true, phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null,
+    phoneLastSkip: null, phoneHangup: {result: "left-connected", recorded: null}});
+  vm.runInContext(part("phoneHangupText") + part("phoneStatusView"), context);
+  const shown = vm.runInContext("phoneStatusView()", context);
+  assert.equal(shown.title, "通話がつながったままです");
+  assert.match(shown.next, /DenwaMateは電話を切りません/);
+  context.phoneHangup = {result: "state-unknown", recorded: null};
+  assert.equal(vm.runInContext("phoneStatusView().title", context), "通話がつながったままの可能性があります");
+  assert.match(vm.runInContext("phoneHangupText('state-unknown')[1]", context), /DenwaMateは電話を切りません/);
+  context.phoneHangup = null;
+  assert.equal(vm.runInContext("phoneStatusView().title", context), "停止を確認しています");
+  console.log("PASS: a failed phone reception says the call is still connected.");
+}
+
 class Element {
   constructor(tag, attributes = "") {
     this.tagName = tag.toUpperCase();
