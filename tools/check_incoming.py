@@ -11277,29 +11277,88 @@ class IncomingAcceptanceTests(unittest.TestCase):
         self.assertGreater(max(polls), 299)
         self.assertTrue(receipt['owned_pbx_stopped'])
 
-    def test_private_startup_wait_bounds_each_stage_and_reports_which_timed_out(self):
+    class StartupClock:
+        """Fake monotonic time that only advances while a startup event waits."""
+        def __init__(self):
+            self.now = 1000.0
+            self.waits = []
+
+        def event(self, set_after=None):
+            clock = self
+            class Event:
+                def __init__(self):
+                    self.set_at = None if set_after is None else clock.now + set_after
+                def wait(self, timeout):
+                    clock.waits.append(timeout)
+                    if self.set_at is not None and clock.now + timeout >= self.set_at:
+                        clock.now = max(clock.now, self.set_at)
+                        return True
+                    clock.now += timeout
+                    return False
+            return Event()
+
+    def startup_peer(self, clock, *, reflection=False, primary_after=None, ready_after=None):
         from voice_ai import StartupDiagnostics
-        for primary, sideband, expected in ((False, True, 'primary_start_timeout'),
-                                            (True, False, 'sideband_start_timeout'),
-                                            (True, True, None)):
+        peer = SimpleNamespace(reflection_selected=reflection, startup_ready=clock.event(ready_after),
+                               ai=SimpleNamespace(startup_diagnostic=StartupDiagnostics()))
+        if reflection:
+            peer.primary_started = clock.event(primary_after)
+        return peer
+
+    def test_private_startup_wait_bounds_each_stage_and_reports_which_timed_out(self):
+        for primary, sideband, expected, waited in ((None, 0.5, 'primary_start_timeout', trial.PRIMARY_STARTUP_WAIT_SECONDS),
+                                                    (1, None, 'sideband_start_timeout', 1 + 2),
+                                                    (1, 1.5, None, 1.5)):
             with self.subTest(primary=primary, sideband=sideband):
-                diagnostic = StartupDiagnostics()
-                peer = SimpleNamespace(reflection_selected=True, primary_started=Mock(), startup_ready=Mock(),
-                                       ai=SimpleNamespace(startup_diagnostic=diagnostic))
-                peer.primary_started.wait.return_value = primary
-                peer.startup_ready.wait.return_value = sideband
-                self.assertEqual(trial.wait_for_peer_startup(peer), primary and sideband)
-                peer.primary_started.wait.assert_called_once_with(trial.PRIMARY_STARTUP_WAIT_SECONDS)
-                if primary: peer.startup_ready.wait.assert_called_once_with(2)
-                else: peer.startup_ready.wait.assert_not_called()
-                self.assertEqual(diagnostic.snapshot()['failure'], expected)
-        diagnostic = StartupDiagnostics()
-        peer = SimpleNamespace(reflection_selected=False, startup_ready=Mock(),
-                               ai=SimpleNamespace(startup_diagnostic=diagnostic))
-        peer.startup_ready.wait.return_value = False
-        self.assertFalse(trial.wait_for_peer_startup(peer))
-        self.assertEqual(diagnostic.snapshot()['failure'], 'timeout')
-        peer.startup_ready.wait.assert_called_once_with(trial.PRIMARY_STARTUP_WAIT_SECONDS)
+                clock = self.StartupClock()
+                began = clock.now
+                peer = self.startup_peer(clock, reflection=True, primary_after=primary, ready_after=sideband)
+                with patch.object(trial.time, 'monotonic', side_effect=lambda: clock.now):
+                    self.assertEqual(trial.wait_for_peer_startup(peer), expected is None)
+                self.assertAlmostEqual(clock.now - began, waited, delta=trial.STARTUP_POLL_SECONDS)
+                self.assertTrue(all(wait <= trial.STARTUP_POLL_SECONDS for wait in clock.waits))
+                self.assertEqual(peer.ai.startup_diagnostic.snapshot()['failure'], expected)
+        clock = self.StartupClock()
+        began = clock.now
+        peer = self.startup_peer(clock)
+        with patch.object(trial.time, 'monotonic', side_effect=lambda: clock.now):
+            self.assertFalse(trial.wait_for_peer_startup(peer))
+        self.assertAlmostEqual(clock.now - began, trial.PRIMARY_STARTUP_WAIT_SECONDS, delta=trial.STARTUP_POLL_SECONDS)
+        self.assertEqual(peer.ai.startup_diagnostic.snapshot()['failure'], 'timeout')
+
+    def test_session_started_after_eight_seconds_still_starts_the_answered_call(self):
+        # 2026-12-05 real call (v0.2.8): the phone side reached output-ready and
+        # session.start was sent, but session.started did not arrive within the
+        # former 8 s wait, so the answered call was left without the AI.
+        clock = self.StartupClock()
+        peer = self.startup_peer(clock, ready_after=12)
+        with patch.object(trial.time, 'monotonic', side_effect=lambda: clock.now):
+            self.assertTrue(trial.wait_for_peer_startup(peer))
+        self.assertIsNone(peer.ai.startup_diagnostic.snapshot()['failure'])
+        # Connect (at most 5 s) and this wait stay inside the runner's startup grace.
+        import api_budget
+        self.assertLessEqual(5 + trial.PRIMARY_STARTUP_WAIT_SECONDS, api_budget.STARTUP_GRACE_SECONDS)
+
+    def test_startup_wait_ends_at_once_on_stop_hangup_or_route_failure(self):
+        # A long wait must not hold a stopped standby, an ended call or a
+        # rejected Live session until the timeout.
+        clock = self.StartupClock()
+        began = clock.now
+        peer = self.startup_peer(clock)
+        with patch.object(trial.time, 'monotonic', side_effect=lambda: clock.now):
+            self.assertFalse(trial.wait_for_peer_startup(peer, abandoned=lambda: clock.now - began >= 3))
+        self.assertLess(clock.now - began, 3 + 2 * trial.STARTUP_POLL_SECONDS)
+        self.assertIsNone(peer.ai.startup_diagnostic.snapshot()['failure'])
+        clock = self.StartupClock()
+        began = clock.now
+        peer = self.startup_peer(clock)
+        peer.ai.startup_diagnostic.mark('connect_attempt')
+        peer.ai.startup_diagnostic.fail(code='session_rejected')
+        peer.route_error = 'Live receive: server_error'
+        with patch.object(trial.time, 'monotonic', side_effect=lambda: clock.now):
+            self.assertFalse(trial.wait_for_peer_startup(peer, abandoned=lambda: False))
+        self.assertLess(clock.now - began, 2 * trial.STARTUP_POLL_SECONDS)
+        self.assertEqual(peer.ai.startup_diagnostic.snapshot()['failure'], 'session_rejected')
 
     def test_slow_session_started_still_starts_the_answered_call(self):
         # The failed real call sent session.start and saw no ack within 2 s.

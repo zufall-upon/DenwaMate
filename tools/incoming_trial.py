@@ -97,24 +97,53 @@ def callback_in_caller_quote(value, quote):
     return observed == value
 
 
-# Real phone calls acknowledged session.start in 0.9-1.4 s and then once not
-# within 2 s; the call had already been answered. Wait longer than that
-# observed spread before abandoning the only connection for this call.
-PRIMARY_STARTUP_WAIT_SECONDS = 8
+# Real phone calls acknowledged session.start in 0.9-1.4 s, then once not
+# within 2 s, and on 2026-12-05 not within 8 s (the WebSocket itself took
+# 2.96 s to open). The call has already been answered and this is its only
+# Live connection, so wait well beyond that spread. Connect (at most 5 s) plus
+# this wait stays inside the runner's 60 s startup grace. A stop, the end of
+# the call or a Live route failure ends the wait at once.
+PRIMARY_STARTUP_WAIT_SECONDS = 30
+STARTUP_POLL_SECONDS = 0.05
 
 
-def wait_for_peer_startup(peer):
-    """Bound primary start and the one optional attachment separately."""
-    if getattr(peer, 'reflection_selected', False):
-        if not peer.primary_started.wait(PRIMARY_STARTUP_WAIT_SECONDS):
-            peer.ai.startup_diagnostic.fail(code='primary_start_timeout')
+def _wait_startup_event(peer, event, seconds, abandoned):
+    """True once event is set; False on timeout, a gated route or abandonment."""
+    until = time.monotonic() + seconds
+    while True:
+        remaining = until - time.monotonic()
+        if event.wait(max(0, min(STARTUP_POLL_SECONDS, remaining))):
+            return True
+        if getattr(peer, 'route_error', None) is not None:
             return False
-        if not peer.startup_ready.wait(2):
-            peer.ai.startup_diagnostic.fail(code='sideband_start_timeout')
+        if abandoned is not None and abandoned():
+            return False
+        if remaining <= 0:
+            return None
+
+
+def wait_for_peer_startup(peer, abandoned=None):
+    """Bound primary start and the one optional attachment separately.
+
+    abandoned, when given, is polled while waiting: True means the standby was
+    stopped or the call ended, so no timeout is recorded for this Live start.
+    """
+    if getattr(peer, 'reflection_selected', False):
+        started = _wait_startup_event(peer, peer.primary_started, PRIMARY_STARTUP_WAIT_SECONDS, abandoned)
+        if not started:
+            if started is None:
+                peer.ai.startup_diagnostic.fail(code='primary_start_timeout')
+            return False
+        ready = _wait_startup_event(peer, peer.startup_ready, 2, abandoned)
+        if not ready:
+            if ready is None:
+                peer.ai.startup_diagnostic.fail(code='sideband_start_timeout')
             return False
         return True
-    if not peer.startup_ready.wait(PRIMARY_STARTUP_WAIT_SECONDS):
-        peer.ai.startup_diagnostic.fail(code='timeout')
+    ready = _wait_startup_event(peer, peer.startup_ready, PRIMARY_STARTUP_WAIT_SECONDS, abandoned)
+    if not ready:
+        if ready is None:
+            peer.ai.startup_diagnostic.fail(code='timeout')
         return False
     return True
 
@@ -2212,7 +2241,15 @@ permit=127.0.0.1/255.255.255.255
             # The primary session and its one optional sideband attachment
             # have separate bounded startup phases. The enclosing media and
             # cleanup deadlines still bound the complete trial.
-            startup_ready = wait_for_peer_startup(ai)
+            def startup_abandoned():
+                self.poll_events()
+                caller = self.local_caller
+                return bool(self.cancel.is_set() or endpoint["ended"] or self.ami.fault or
+                            (caller and (caller.error or caller.external_failed or caller.remote_ended)))
+            startup_ready = wait_for_peer_startup(ai, abandoned=startup_abandoned)
+            if not startup_ready and ai.route_error is None:
+                if self.cancel.is_set(): raise InterruptedError("incoming startup cancelled")
+                if endpoint["ended"] or self.ami.fault: raise OSError("incoming channel ended during AI startup")
             if startup_ready and (ai.route_error or ai.ai.state != "active"):
                 ai.ai.startup_diagnostic.fail(code="unknown")
             if not startup_ready or ai.route_error or ai.ai.state != "active":
