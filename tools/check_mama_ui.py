@@ -288,6 +288,10 @@ def exercise(phone, demo, check_limit):
                 consent = driver.text("#wizard-step-consent")
                 assert "電話専用の同意" in consent and "OpenAI（Live）へ送ります" in consent and "利用料がかかります" in consent
                 assert driver.js("return !document.querySelector('#wizard-consent').checked && document.querySelector('#wizard-next').disabled")
+                # Only the wizard's consent screen gives the phone consent: the settings
+                # start button must stay unusable until the wizard starts the standby.
+                assert driver.js("""return !document.querySelector('#phone-audio').checked &&
+                    !document.querySelector('#phone-cost').checked && document.querySelector('#api-start').disabled""")
                 assert server.setup.thread is None
                 click("wizard-consent")
                 click("wizard-next")

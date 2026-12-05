@@ -181,7 +181,9 @@ body[data-view="reception"][data-standard-end="true"] #activity-banner { display
 #beginner-stop.primary:hover:enabled { background:#0c5652; border-color:#0c5652; }
 body[data-view="reception"] #activity-banner:has(#beginner-stop[hidden]) { display:none; }
 body[data-view="reception"] #activity-banner:not(:has(#beginner-stop)) { display:none; }
-#call-end-slot:empty { display:none; }
+#call-end-slot:not(:has(#beginner-stop)) { display:none; }
+#call-end-reason[hidden] { display:none; }
+#call-end-reason { display:block; }
 body[data-view="history"] #history-intro { margin-bottom:0; border-bottom:0; border-radius:12px 12px 0 0; }
 body[data-view="history"] #reception-history { border-top:0; border-radius:0 0 12px 12px; }
 #history-list { list-style:none; padding:0; }
@@ -303,3 +305,14 @@ body #journey:has(#phone-state-card:not([hidden])) > .next-state { margin:0; pad
 #gemini-paid-label[hidden] { display:none; }
 body[data-view="settings"]:not([data-phone-setup="true"]) #api-result-details { display:none; }
 @media(max-width:520px) { .wizard-buttons { flex-direction:column-reverse; align-items:stretch; } .wizard-move { margin-left:0; } .wizard-move button { flex:1; } }
+
+/* v0.2.8: the stop button is a full-size button, the status badge stays beside the name on phones, and the phone steps keep their line breaks. */
+.journey #beginner-stop { min-height:48px; padding-left:24px; padding-right:24px; }
+#wizard-phone-help { white-space:pre-line; }
+@media(max-width:700px) {
+  header { flex-wrap:nowrap; gap:10px; }
+  header .brand { flex:0 0 auto; }
+  #mode-tag { flex:0 1 auto; min-width:0; line-height:1.4; letter-spacing:0; padding:4px 8px; }
+  .journey #preparation-stop-slot:has(#beginner-stop) { flex:1 1 100%; }
+  .journey #beginner-stop { width:100%; }
+}

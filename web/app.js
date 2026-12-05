@@ -1075,7 +1075,7 @@ function renderJourney(s = lastStatus) {
   $("mode-tag").textContent = state;
   $("try-reason").textContent = canTry ? "合成音と架空データの模擬体験です。" : "試験中は二重に開始できません。";
   $("journey-link").href = "#call-panel"; $("journey-link").textContent = "受付へ戻る";
-  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? `${live && !injected ? "発信者" : "相手役"}と同じマイクは同時に使えません。交代には別の音声準備が必要です。` : "「自分で対応する音声を準備」から音声を準備してください。") : "こちらの音声は準備済みです。交代するとAIへの送信を止めます。";
+  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? `${live && !injected ? "発信者" : "相手役"}と同じマイクは同時に使えません。交代には別の音声準備が必要です。` : "AIから自分に替わる操作です（AIには戻りません）。先に下の「自分で対応する音声を準備」でマイクか合成音声を準備してください。") : "準備できました。押すとAIから自分に替わります（AIには戻りません）。";
   if (preparationUnconfirmed || preparationFailed) $("handoff-reason").textContent = "";
   $("hangup-reason").textContent = incoming && !targetStoppable ? "操作対象を確認できません。接続先で状態を確認してください。" :
     !active ? "通話が始まると使えます。" : pending ? `操作の完了を待つか、${incoming ? "安全停止を要求" : "試験停止"}を選んでください。` : "この通話を通常の手順で終了します。";
@@ -1151,6 +1151,12 @@ function placeStopControl() {
   const inPreparation = document.body.dataset.view === "reception" && document.body.dataset.preparation === "true" && !inCall;
   const destination = $(inCall ? "call-end-slot" : inPreparation ? "preparation-stop-slot" : "activity-actions");
   if ($("beginner-stop").parentElement !== destination) destination.append($("beginner-stop"));
+  // Say what the main call button does to the phone, right under it.
+  const reason = $("call-end-reason");
+  if (reason) {
+    if (reason.parentElement !== destination) destination.append(reason);
+    reason.hidden = !inCall || document.body.dataset.phoneNormal !== "true";
+  }
 }
 // Both views share one call-bound composer. Don't reparent a focused input
 // on transcript or status updates; doing so interrupts typing.
@@ -1557,7 +1563,9 @@ function phoneHeadsetText() {
   return "";
 }
 // Phone call view from the live reception status (display only).
-let phoneCall = null, phoneLastCall = null, phoneRestart = false;
+// The phone consent is given on the wizard's consent screen for one standby.
+// Settings only reflect it; no other control turns the consent on.
+let phoneCall = null, phoneLastCall = null, phoneWizardConsent = false;
 const phoneCallActiveStates = ["waiting-incoming", "greeting", "mock-ai", "preparing", "human", "handoff-failed", "ending"];
 function phoneCallLines(fragments) {
   const groups = [];
@@ -1766,7 +1774,7 @@ function restorePhoneTiming() {
   }
 }
 function clearPhoneConsent() {
-  if (phoneNormal() && setupPhase === "idle") $("phone-audio").checked = $("phone-cost").checked = false;
+  if (phoneNormal() && setupPhase === "idle") { phoneWizardConsent = false; $("phone-audio").checked = $("phone-cost").checked = false; }
 }
 restorePhoneTiming();
 $("phone-answer-wait").addEventListener("input", () => {
@@ -1783,8 +1791,9 @@ $("phone-answer-save").onclick = () => {
     $("phone-answer-feedback").textContent = `${value}秒をこのブラウザに保存しました。`;
   } catch (_) { $("phone-answer-feedback").textContent = "保存できませんでした。今回の設定は使えます。"; }
 };
-// Normal phone reception: the two consent boxes and "use saved key" are
-// owner defaults (always on, not shown) instead of per-start checkboxes.
+// Normal phone reception: the two consent boxes are not shown. They follow the
+// consent given on the wizard's consent screen for this standby, and "use
+// saved key" is the owner default.
 // AI provider for phone reception and the ordinary PC conversation. Older
 // experiment routes keep OpenAI. Each provider has its own saved key.
 const providerKey = "denwamate-ai-provider-v1";
@@ -1835,7 +1844,7 @@ if (storedProvider() === "gemini") applyProvider("gemini", false);
 function applyPhoneDefaults() {
   const normal = phoneNormal();
   if (normal) {
-    $("phone-audio").checked = $("phone-cost").checked = true;
+    $("phone-audio").checked = $("phone-cost").checked = phoneWizardConsent;
     if (setupKeyState === "saved" && !$("api-key").value.trim()) $("api-use-saved").checked = true;
   }
   for (const id of ["phone-audio", "phone-cost"]) $(id).closest("label").style.display = normal ? "none" : "";
@@ -2004,7 +2013,7 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   phoneHangup = status.phone_hangup && typeof status.phone_hangup === "object" ? status.phone_hangup : null;
   // The result is written to the history after the terminal record itself.
   if (phoneHangup?.recorded && JSON.stringify(phoneHangup) !== hangupBefore) refreshReceptionHistory({preserveDrafts: true});
-  if (previousPhase !== "idle" && setupPhase === "idle") $("phone-audio").checked = $("phone-cost").checked = false;
+  if (previousPhase !== "idle" && setupPhase === "idle") { phoneWizardConsent = false; $("phone-audio").checked = $("phone-cost").checked = false; }
   if (typeof status.key_state === "string") openaiKeyState = status.key_state;
   if (typeof status.gemini_key_state === "string") geminiKeyState = status.gemini_key_state;
   syncProviderKeyState();
@@ -2379,9 +2388,9 @@ $("api-check").onclick = () => {
 };
 $("api-start").onclick = () => {
   if (phoneNormal() && setupPhase === "finished") {
-    // Leave the previous result and start the next standby in one step.
+    // Leave the previous result. The next standby starts from the wizard's
+    // consent screen, never directly from here.
     if (setupBusy || !setupToken) return;
-    phoneRestart = true;
     setupSend("reset");
     return;
   }
@@ -2433,7 +2442,8 @@ function wizardCanAdvance() {
   if (wizard.step === "paid") return wizard.paid;
   if (wizard.step === "phone") return phoneAvailable;
   if (wizard.step === "consent") return wizard.consent;
-  if (wizard.step === "start") return wizard.consent && phoneAvailable && wizardKeyState(wizard.provider) === "saved";
+  if (wizard.step === "start") return wizard.consent && phoneAvailable && wizardKeyState(wizard.provider) === "saved" &&
+    beginnerPriceState() === "valid";
   return true;
 }
 function wizardBlockedReason() {
@@ -2449,13 +2459,12 @@ function wizardBlockedReason() {
 }
 function wizardPhoneHelp() {
   if (phoneAvailable) return "スマホとこのPCをBluetoothでつないでおいてください。";
-  return wizardPhoneRemedy() + "このPCのマイクでAIの受付を試すだけなら、上の「設定」の「このPCで会話する」を使えます。";
-}
-function wizardPhoneRemedy() {
-  if (phonePackage === "absent") return "Windowsのスタートメニューで「スマホ受付を有効にする」を実行してから、DenwaMateを開き直してください。";
-  if (["conflict", "identity-only", "build-match", "normal-release-unverified", "normal-unsupported"].includes(phonePackage))
-    return "スマホ受付の部品がこの版と合っていません。Windowsのスタートメニューで「スマホ受付を有効にする」を実行してから、DenwaMateを開き直してください。";
-  return "スマホの着信を受けられるのはWindows版です。スタートメニューの「スマホ受付を有効にする」を実行してから、DenwaMateを開き直してください。";
+  const lead = ["conflict", "identity-only", "build-match", "normal-release-unverified", "normal-unsupported"].includes(phonePackage) ?
+    "スマホ受付の部品がこの版と合っていません。次の順に準備してください。" :
+    phonePackage === "absent" ? "次の順に準備してください。" :
+    "スマホの着信を受けられるのはWindows版です。Windowsで次の順に準備してください。";
+  return lead + "\n1. Windowsのスタートメニューを開く\n2. 「スマホ受付を有効にする」を選んで実行する\n3. DenwaMateを開き直す\n" +
+    "このPCのマイクでAIの受付を試すだけなら、上の「設定」の「このPCで会話する」を使えます。";
 }
 function wizardSet(id, value) { if ($(id).value !== value) $(id).value = value; }
 function wizardRender(open) {
@@ -2511,7 +2520,7 @@ function wizardRender(open) {
     $(id).disabled = busy;
   $("wizard-summary-ai").textContent = `AI：${gemini ? "Google Gemini" : "OpenAI"}`;
   $("wizard-summary-wait").textContent = `着信から${wizard.answerWait || "?"}秒、本人が出なければAIが出ます。`;
-  $("wizard-summary-proxy").textContent = wizard.proxy ? "代弁：次の1通話で使います。" : "代弁：使いません。";
+  $("wizard-summary-proxy").textContent = wizard.proxy ? "文字で代わりに伝える機能（代弁）：次の1通話で使います。" : "文字で代わりに伝える機能（代弁）：使いません。";
   $("wizard-next").textContent = wizard.step === "start" ? "待受を始める" : "次へ";
   $("wizard-back").disabled = busy || index === 0;
   $("wizard-next").disabled = busy || !wizardCanAdvance();
@@ -2530,7 +2539,7 @@ function wizardMove(offset) {
   $("wizard-key").value = "";
 }
 function wizardFail(text) {
-  wizard.starting = false;
+  wizard.starting = false; phoneWizardConsent = false;
   wizard.feedback = text;
   wizard.detail = [$("api-start-reason").textContent, $("api-status").textContent].filter(Boolean).join(" ");
   setupFailure = false; beginnerError = ""; beginnerAutoStart = false;
@@ -2549,6 +2558,8 @@ function wizardStart() {
   $("api-mode").value = "live"; $("api-fields").hidden = false;
   $("api-source").value = "windows-phone";
   $("api-source").onchange();
+  // Only the checked consent screen of this wizard enables the phone consent.
+  phoneWizardConsent = wizard.consent === true;
   $("api-key").value = "";
   $("api-model").value = wizard.model.trim(); $("api-voice").value = wizard.voice.trim();
   $("api-backend").value = wizard.backend;
@@ -2562,6 +2573,7 @@ function wizardStart() {
   $("phone-proxy").checked = wizard.proxy && !$("phone-proxy").disabled;
   setupRender({phase: setupPhase});
   if ($("api-start").disabled) {
+    phoneWizardConsent = false;
     wizard.feedback = "待受を始められません。設定を確認してください。";
     wizard.detail = missingSetup().join("、") || $("api-start-reason").textContent;
     return;
@@ -2811,10 +2823,6 @@ setupSocket.onmessage = ({data}) => {
   setupRender(event, event.ok !== false);
   if (event.type === "ready" && personalBrowserCapability)
     setupSend("claim-personal-browser", null, {capability: personalBrowserCapability});
-  if (event.action === "reset" && phoneRestart) {
-    phoneRestart = false;
-    if (event.ok && setupPhase === "idle" && phoneNormal()) $("api-start").onclick();
-  }
   if (event.action === "prepare" && beginnerAutoStart) {
     beginnerAutoStart = false;
     if (event.ok && setupPhase === "prepared") {

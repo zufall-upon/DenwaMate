@@ -1584,7 +1584,8 @@ const customerResultCheck = (async () => {
   assert.equal(vm.runInNewContext("incomingTargetStoppable({...activeFixture,binding:{...activeFixture.binding,connection_generation:null}})", page), false);
   vm.runInNewContext('updateReceptionHistory({identifiers:{call_record_id:"fictional-mock"}}, "架空の模擬結果")', page);
   assert.equal(legacyWrites, 1, "legacy mock history remains available");
-  assert.doesNotMatch(html.match(/<footer>.*<\/footer>/)[0], /保存されます/);
+  // The internal footer note was removed in v0.2.8; no footer may claim storage.
+  assert.equal(html.match(/<footer>.*<\/footer>/), null, "internal footer note removed");
   callPage.receive({...call,history_save:"failed",transcript_save:"failed"});
   await el("result-copy").onclick();
   assert.equal(copies.length, 1);
