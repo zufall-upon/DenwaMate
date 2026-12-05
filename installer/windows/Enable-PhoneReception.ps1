@@ -3,7 +3,8 @@
     [ValidateSet('Auto', 'On', 'Off')][string]$DeveloperMode = 'Auto',
     [switch]$NoSettings,
     # Used by DenwaMate before it starts: do nothing unless an older phone
-    # worker is registered, or a failed replacement left none.
+    # worker is registered, a failed replacement left none, or none is
+    # registered and the person has not yet answered the offer to register.
     [switch]$OnlyIfOutdated
 )
 # Start menu entry: register this installation's phone worker (replacing an
@@ -41,10 +42,21 @@ try {
             else { Write-Host '同じ版番号で中身が違う通話workerが登録されています。入れ替えるときは「スマホ受付を有効にする」を開いてください。' -ForegroundColor Yellow }
             Write-DenwaMateRegistration $status
             exit 0
+        } elseif ($status.State -eq 'absent') {
+            # None registered on this PC: offer it until the person answers.
+            $offer = Read-DenwaMateOffer
+            if ($offer -eq 'declined') { exit 0 }
+            if ($offer -eq 'developer-mode-off' -and !(Test-DenwaMateDeveloperMode $DeveloperMode)) { exit 0 }
+            Write-Host ''
+            Write-Host 'スマホ受付の通話workerが、このPCにまだ登録されていません。' -ForegroundColor Yellow
+            Write-Host 'スマホの着信を受付で扱うには、この登録が必要です。受付画面だけを使う場合は「いいえ」を選んでください。'
         } elseif ($status.State -ne 'outdated') { exit 0 }
-        Write-Host ''
-        Write-Host 'DenwaMateを起動する前に、スマホ受付の通話workerを確認します(「スマホ受付を有効にする」と同じ操作です)。' -ForegroundColor Yellow
+        if ($status.State -eq 'outdated') {
+            Write-Host ''
+            Write-Host 'DenwaMateを起動する前に、スマホ受付の通話workerを確認します(「スマホ受付を有効にする」と同じ操作です)。' -ForegroundColor Yellow
+        }
     }
+    $before = (Get-DenwaMateWorkerStatus -InstallRoot $root).State
     $state = Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $root -DeveloperMode $DeveloperMode -NoSettings:$NoSettings -AllowUnrestorable:(!$OnlyIfOutdated)
     if ($state -eq 'restore-failed') {
         Save-Receipt
@@ -52,9 +64,20 @@ try {
     } elseif ($state -eq 'restored') {
         Save-Receipt
     }
+    if ($before -eq 'absent' -and !$receipt.phone_worker_recovery) {
+        # The answer to a first registration; the start check does not ask again.
+        if ($state -eq 'declined') {
+            Save-DenwaMateOffer 'declined'
+            Write-Host 'DenwaMateは受付画面だけで使えます。次の起動からは、この確認を出しません。'
+            Write-Host 'あとで登録するときは、受付画面の準備(3/5)の「このPCでスマホ受付を有効にする」か、タスクトレイのDenwaMateのメニューの「スマホ受付を有効にする」を選んでください。'
+        } elseif ($state -eq 'developer-mode-off') {
+            Save-DenwaMateOffer 'developer-mode-off'
+        }
+    }
     if ($state -eq 'registered' -or $state -eq 'current-elsewhere') {
         # The uninstaller removes the registration only when the receipt records it.
         Save-Receipt
+        Clear-DenwaMateOffer
         Write-Host 'スマホ受付を有効にしました。' -ForegroundColor Green
         try {
             $null = Add-DenwaMateHeadsetSwitch -Receipt $receipt -InstallRoot $root

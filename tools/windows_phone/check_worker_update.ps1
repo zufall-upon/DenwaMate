@@ -97,6 +97,8 @@ function Reset-State {
     $Fake.log = @(); $Fake.probed = @(); $Fake.processes = @(); $Fake.running = @(); $Fake.consoleLines = @()
     $Fake.failAdd = @(); $Fake.wslFails = $false; $Fake.startWhileAsked = $false
     $Fake.questions = 0; $Fake.answer = 'yes'
+    # The answer to the first registration offer is kept per user (LOCALAPPDATA).
+    Remove-Item -LiteralPath (Join-Path $env:LOCALAPPDATA 'DenwaMate\phone-worker-offer.json') -Force -ErrorAction SilentlyContinue
     $Fake.receipt = [pscustomobject]@{ phone_worker_registered = $false; phone_package_name = $null }
 }
 function Invoke-Register {
@@ -284,18 +286,67 @@ try {
             headset_switch = $false; headset_switch_installed = $false; phone_worker_registered = $false; phone_package_name = $null }
         [IO.File]::WriteAllText((Join-Path $Fake.root 'install.json'), ($record | ConvertTo-Json))
     }
-    function Invoke-StartCheck {
+    function Invoke-StartCheck([string]$DeveloperMode = 'On') {
         $global:LASTEXITCODE = 0
-        & (Join-Path $Fake.root 'Enable-PhoneReception.ps1') -OnlyIfOutdated -DeveloperMode On -NoSettings | Out-Null
+        & (Join-Path $Fake.root 'Enable-PhoneReception.ps1') -OnlyIfOutdated -DeveloperMode $DeveloperMode -NoSettings | Out-Null
         return $global:LASTEXITCODE
     }
-    Check 'start check: without an older worker nothing is asked or registered' {
+    function Invoke-Entry {
+        $global:LASTEXITCODE = 0
+        & (Join-Path $Fake.root 'Enable-PhoneReception.ps1') -DeveloperMode On -NoSettings | Out-Null
+        return $global:LASTEXITCODE
+    }
+    function Read-Record { Get-Content -LiteralPath (Join-Path $Fake.root 'install.json') -Raw -Encoding UTF8 | ConvertFrom-Json }
+    function Read-Offer {
+        $path = Join-Path $env:LOCALAPPDATA 'DenwaMate\phone-worker-offer.json'
+        if (!(Test-Path -LiteralPath $path)) { return $null }
+        return (Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json).answer
+    }
+    Check 'start check: with no worker on this PC the first start offers it, and one yes registers it' {
         Initialize-Entry
         $Fake.packages = @()
         $code = Invoke-StartCheck
-        Assert ($code -eq 0) "exit $code"
-        Assert ($Fake.questions -eq 0) 'asked'
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "exit $code questions $($Fake.questions)"
+        Assert-Log 'add store'
+        Assert-Registered $Fake.newFolder
+        Assert ((Read-Record).phone_worker_registered) 'not recorded for the uninstaller'
+        Assert ($null -eq (Read-Offer)) 'an answer was kept after registering'
+    }
+    Check 'start check: a declined offer starts DenwaMate and is not asked again, also after an update' {
+        Initialize-Entry
+        $Fake.packages = @()
+        $Fake.answer = ''
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "exit $code questions $($Fake.questions)"
         Assert-Log @()
+        Assert ((Read-Offer) -eq 'declined') "answer kept: $(Read-Offer)"
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "second start: exit $code questions $($Fake.questions)"
+        # An update makes a new installation folder and install.json.
+        $Fake.root = Join-Path (Split-Path -Parent $Fake.root) 'app-next'
+        New-WorkerFolder (Join-Path $Fake.root 'windows-phone') 'new'
+        Initialize-Entry
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "after an update: exit $code questions $($Fake.questions)"
+        Assert-Log @()
+        # The entry a person opens later still registers after one yes.
+        $Fake.answer = 'yes'
+        $code = Invoke-Entry
+        Assert ($code -eq 0 -and $Fake.questions -eq 2) "entry: exit $code questions $($Fake.questions)"
+        Assert-Log 'add store'
+        Assert ($null -eq (Read-Offer)) 'the declined answer stayed after registering'
+    }
+    Check 'start check: developer mode off is guided once, and the offer returns once it is on' {
+        Initialize-Entry
+        $Fake.packages = @()
+        $code = Invoke-StartCheck 'Off'
+        Assert ($code -eq 2 -and $Fake.questions -eq 0) "exit $code questions $($Fake.questions)"
+        Assert ((Read-Offer) -eq 'developer-mode-off') "answer kept: $(Read-Offer)"
+        $code = Invoke-StartCheck 'Off'
+        Assert ($code -eq 0 -and $Fake.questions -eq 0) "second start: exit $code questions $($Fake.questions)"
+        $code = Invoke-StartCheck 'On'
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "developer mode on: exit $code questions $($Fake.questions)"
+        Assert-Log 'add store'
     }
     Check 'start check: an older worker is replaced and recorded for the uninstaller' {
         Initialize-Entry

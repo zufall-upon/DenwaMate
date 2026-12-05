@@ -98,6 +98,16 @@ class TrialSetup:
         self.browser_audio = False
         self.phone_worker_factory = None  # Only a trusted local supervisor can supply this; never a UI path.
         self.phone_package_status = "unconfirmed"
+        # Registering the phone worker from the setup screen: the Windows tray,
+        # which polls /tray-status, runs its own confirmation (yes, developer
+        # mode, administrator approval). This only passes the request on and
+        # reads the package inventory again until the worker is there.
+        self.tray_seen = None
+        self.phone_enable_request = 0
+        self.phone_enable_taken = 0
+        self.phone_enable_recheck = None
+        self.phone_enable_deadline = 0.0
+        self.phone_enable_inventory = None  # Desk checks only; None reads normal_policy.approved_worker.
         self.phone_session = None
         # Headset hands-free (HFP AG) off during real phone standby; None when
         # not registered on this PC. Desk checks replace it with None.
@@ -211,6 +221,75 @@ class TrialSetup:
         with self.lock:
             self._observe_phone_failure()
             return dict(self.phone_left_call) if self.phone_left_call else None
+
+    # Package states the tray's "スマホ受付を有効にする" can change while this
+    # server runs: none registered. (Replacing another version needs DenwaMate
+    # stopped; the next start offers that.)
+    PHONE_ENABLE_PACKAGES = frozenset({"absent"})
+    TRAY_FRESH_SECONDS = 15
+    PHONE_RECHECK_SECONDS = 3
+    PHONE_RECHECK_LIMIT_SECONDS = 900
+
+    def _phone_enable_state(self):
+        """'available', 'requested', 'opened' or None for the setup screen (lock held)."""
+        if self.phone_worker_factory is not None:
+            return None
+        if self.phone_enable_request > self.phone_enable_taken:
+            return "requested"
+        if self.phone_enable_recheck is not None and self.phone_enable_recheck.is_alive():
+            return "opened"
+        if (self.tray_seen is not None and time.monotonic() - self.tray_seen < self.TRAY_FRESH_SECONDS and
+                self.phone_package_status in self.PHONE_ENABLE_PACKAGES):
+            return "available"
+        return None
+
+    def request_phone_enable(self, owner):
+        """Ask the Windows tray to open its phone worker registration."""
+        with self.lock:
+            if not owner or self._phone_enable_state() not in {"available", "opened"}:
+                raise ValueError("phone enable unavailable")
+            self.phone_enable_request += 1
+
+    def tray_phone_enable(self):
+        """The latest registration request for the tray; marks the tray as present."""
+        with self.lock:
+            self.tray_seen = time.monotonic()
+            if self.phone_enable_request > self.phone_enable_taken:
+                self.phone_enable_taken = self.phone_enable_request
+                self.phone_enable_deadline = time.monotonic() + self.PHONE_RECHECK_LIMIT_SECONDS
+                if self.phone_enable_recheck is None or not self.phone_enable_recheck.is_alive():
+                    self.phone_enable_recheck = threading.Thread(target=self._recheck_phone_worker,
+                                                                 name="phone-enable-recheck", daemon=True)
+                    self.phone_enable_recheck.start()
+            return self.phone_enable_request
+
+    def _recheck_phone_worker(self):
+        # The same read-only inventory as at startup; never activates a phone.
+        inventory = self.phone_enable_inventory
+        if inventory is None:
+            from windows_phone.normal_policy import approved_worker as inventory
+        while True:
+            time.sleep(self.PHONE_RECHECK_SECONDS)
+            with self.lock:
+                if self.phone_worker_factory is not None or time.monotonic() > self.phone_enable_deadline:
+                    return
+            try:
+                status, factory = inventory()
+            except Exception:
+                continue
+            with self.lock:
+                if self.phone_worker_factory is not None:
+                    return
+                self.phone_package_status = status
+                if factory is not None:
+                    self.phone_worker_factory = factory
+                    if self.port == 8765 and self.phone_enable_inventory is None:
+                        try:
+                            from windows_phone.normal_policy import release_availability
+                            self.release_status = release_availability()
+                        except Exception:
+                            pass
+                    return
 
     def _rearm_saved_normal_call(self):
         # A worker cannot certify its own termination. Rearm only from a later
@@ -333,6 +412,7 @@ class TrialSetup:
                     "windows_phone_available": self.phone_worker_factory is not None and
                         (self.connector is not None or isinstance(self.phone_worker_factory, NormalWorker)),
                     "windows_phone_package": self.phone_package_status,
+                    "windows_phone_enable": self._phone_enable_state(),
                     "windows_phone_waiting": bool(self.phone_session and self.phone_session.idle_route.is_set() and
                                                   not self.phone_session.admitted.is_set() and not self.phone_session.finished.is_set()
                                                   and self.phase=="starting" and not self.stop_event.is_set()),

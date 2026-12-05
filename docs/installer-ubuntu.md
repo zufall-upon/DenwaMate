@@ -27,15 +27,15 @@
 
 ## 1. 導入
 
-[GitHub Releases（v0.2.10）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.10) から `DenwaMate-v0.2.10-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
+[GitHub Releases（v0.2.11）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.11) から `DenwaMate-v0.2.11-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
 
 ```sh
-tar -xzf DenwaMate-v0.2.10-ubuntu.tar.gz
-sh DenwaMate-v0.2.10/installer/ubuntu/install.sh
+tar -xzf DenwaMate-v0.2.11-ubuntu.tar.gz
+sh DenwaMate-v0.2.11/installer/ubuntu/install.sh
 ~/.local/share/denwamate/app/bin/denwamate-start --open
 ```
 
-初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.2.10` フォルダです。
+初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.2.11` フォルダです。
 
 既定:
 

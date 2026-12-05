@@ -1704,7 +1704,8 @@ def _serve_console(console, port, setup=None, history_store=None):
                     request.headers.get("Origin") is not None or setup is None):
                 return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
             body = json.dumps({"state": setup.tray_state(console.status().get("state")),
-                               "left_call": setup.tray_left_call()}).encode()
+                               "left_call": setup.tray_left_call(),
+                               "enable_phone": setup.tray_phone_enable()}).encode()
             return Response(200, "OK", Headers({"Content-Type": "application/json; charset=utf-8",
                 "Content-Length": str(len(body)), "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"}), body)
@@ -1786,6 +1787,10 @@ def _serve_console(console, port, setup=None, history_store=None):
                             if set(command) != {"token", "action"}:
                                 raise ValueError("unexpected recovery parameters")
                             setup.request_phone_release(token)
+                        elif action == "enable-phone-reception":
+                            if set(command) != {"token", "action"}:
+                                raise ValueError("unexpected registration parameters")
+                            setup.request_phone_enable(token)
                         elif action == "claim-personal-browser":
                             setup.claim_personal_browser(token, command.get("capability"))
                         elif action == "prepare":
@@ -1814,7 +1819,7 @@ def _serve_console(console, port, setup=None, history_store=None):
                                             **({"candidates": candidates} if candidates is not None else {}), **setup.snapshot(owner=token)}))
                     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError, RuntimeError) as error:
                         name = command.get("action") if isinstance(command, dict) else None
-                        if name not in ("confirm-phone-release", "claim-personal-browser", "prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
+                        if name not in ("confirm-phone-release", "enable-phone-reception", "claim-personal-browser", "prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
                             name = None
                         phone_reason = None
                         settings = command.get("settings") if isinstance(command, dict) else None

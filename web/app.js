@@ -1605,6 +1605,9 @@ let phoneSessionError = null;
 let phoneLastOutcome = null;
 let phoneHangup = null;
 let phonePackage = "unconfirmed";
+// Registering the phone worker through the Windows tray: "available",
+// "requested" (the tray has not taken it yet), "opened", or null.
+let phoneEnable = null;
 const phoneNormal = () => $("api-source").value === "windows-phone" && !setupTestBackend;
 
 function phoneFailureView(result) {
@@ -2002,6 +2005,7 @@ function setupRender(status, ok = true) {
   if (typeof status.test_backend === "boolean") setupTestBackend = status.test_backend;
   if (typeof status.windows_phone_available === "boolean") phoneAvailable = status.windows_phone_available;
   if (typeof status.windows_phone_package === "string") phonePackage = status.windows_phone_package;
+  if (Object.hasOwn(status, "windows_phone_enable")) phoneEnable = typeof status.windows_phone_enable === "string" ? status.windows_phone_enable : null;
   if (typeof status.windows_phone_waiting === "boolean") phoneWaiting = status.windows_phone_waiting;
   phoneLastSkip = status.phone_last_skip && typeof status.phone_last_skip === "object" ? status.phone_last_skip : null;
   phoneRouteCan = typeof status.phone_route_can === "boolean" ? status.phone_route_can : null;
@@ -2459,12 +2463,16 @@ function wizardBlockedReason() {
 }
 function wizardPhoneHelp() {
   if (phoneAvailable) return "スマホとこのPCをBluetoothでつないでおいてください。";
-  const lead = ["conflict", "identity-only", "build-match", "normal-release-unverified", "normal-unsupported"].includes(phonePackage) ?
-    "スマホ受付の部品がこの版と合っていません。次の順に準備してください。" :
-    phonePackage === "absent" ? "次の順に準備してください。" :
+  const local = "このPCのマイクでAIの受付を試すだけなら、上の「設定」の「このPCで会話する」を使えます。";
+  if (phoneEnable === "available")
+    return "下の「このPCでスマホ受付を有効にする」を押すと、Windowsに確認の画面が出ます。内容を読み、登録する場合は「はい」を選んでください。登録できると、この画面に数秒で反映されます。\n" + local;
+  if (phoneEnable === "requested" || phoneEnable === "opened")
+    return "Windowsに出た「スマホ受付を有効にする」の画面で操作してください（ほかの窓の後ろに隠れていることがあります）。登録できると、この画面に数秒で反映されます。";
+  if (["conflict", "identity-only", "build-match", "normal-release-unverified", "normal-unsupported"].includes(phonePackage))
+    return "スマホ受付の部品がこの版と合っていません。タスクトレイ（画面右下）のDenwaMateで「終了」を選んでから、DenwaMateを起動し直してください。入れ替えの確認画面が出ます。\n" + local;
+  const lead = phonePackage === "absent" ? "次の順に準備してください。" :
     "スマホの着信を受けられるのはWindows版です。Windowsで次の順に準備してください。";
-  return lead + "\n1. Windowsのスタートメニューを開く\n2. 「スマホ受付を有効にする」を選んで実行する\n3. DenwaMateを開き直す\n" +
-    "このPCのマイクでAIの受付を試すだけなら、上の「設定」の「このPCで会話する」を使えます。";
+  return lead + "\n1. タスクトレイ（画面右下）のDenwaMateのアイコンを右クリックする\n2. 「スマホ受付を有効にする」を選び、確認の画面で「はい」を選ぶ\n3. この画面に反映されないときは、DenwaMateを終了して起動し直す\n" + local;
 }
 function wizardSet(id, value) { if ($(id).value !== value) $(id).value = value; }
 function wizardRender(open) {
@@ -2497,6 +2505,8 @@ function wizardRender(open) {
     "このPCは、スマホの着信を受ける準備ができています。" : "このPCは、まだスマホの着信を受けられません。";
   $("wizard-phone-state").dataset.ready = String(phoneAvailable);
   $("wizard-phone-help").textContent = wizardPhoneHelp();
+  $("wizard-phone-enable").hidden = phoneAvailable || !["available", "requested", "opened"].includes(phoneEnable);
+  $("wizard-phone-enable").disabled = phoneEnable === "requested" || !setupToken || setupBusy;
   $("wizard-phone-detail").textContent = $("phone-availability").textContent;
   $("wizard-destination").textContent = gemini ?
     "相手の声と、用件の整理に使う会話は、Google（Gemini Live）へ送ります。" :
@@ -2629,6 +2639,9 @@ $("wizard-next").onclick = () => {
     if (!setupBusy) { wizard.saving = false; wizard.feedback = "キーを保存できませんでした。画面との接続を確認してください。"; }
   } else wizardMove(1);
   renderJourney();
+};
+$("wizard-phone-enable").onclick = () => {
+  if (!$("wizard-phone-enable").disabled && setupSend("enable-phone-reception")) $("wizard-phone-enable").disabled = true;
 };
 $("wizard-back").onclick = () => { if (wizard && !$("wizard-back").disabled) { wizardMove(-1); renderJourney(); } };
 $("wizard-cancel").onclick = () => { if (wizard && !$("wizard-cancel").disabled) { wizard.confirming = true; renderJourney(); } };

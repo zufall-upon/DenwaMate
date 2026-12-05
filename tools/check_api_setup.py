@@ -5454,6 +5454,63 @@ if __name__ == "__main__":
                     for server in servers: server.shutdown()
                     for thread in threads: thread.join(3); self.assertFalse(thread.is_alive())
 
+        def test_setup_screen_asks_the_tray_to_register_the_phone_worker(self):
+            # Wizard 3/5 on a PC without the phone worker: the button only passes
+            # the request to the Windows tray (which asks the person itself), and
+            # the package inventory is read again until the worker is there.
+            port = app.lab.reserve_port(socket.SOCK_STREAM)
+            origin = f"http://127.0.0.1:{port}"
+            worker = SimpleNamespace(release_reason=None, release_error=None)
+            reads = []
+            def inventory():
+                reads.append(len(reads))
+                return ("ready", worker) if len(reads) >= 2 else ("absent", None)
+            def tray():
+                with urlopen(f"http://127.0.0.1:{port}/tray-status", timeout=3) as reply:
+                    return json.load(reply)
+            with app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                                setup_history_store=ReceptionHistory(self.root / "history")) as server:
+                server.setup.budget_ledger = api_budget.BudgetLedger(self.root / 'enable-budget')
+                server.setup.phone_package_status = "absent"
+                server.setup.phone_enable_inventory = inventory
+                server.setup.PHONE_RECHECK_SECONDS = 0.05
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    with connect(f"ws://127.0.0.1:{port}/setup", origin=origin, proxy=None) as ws:
+                        token = None
+                        def send(action, **fields):
+                            ws.send(json.dumps({"token": token, "action": action, **fields}))
+                            return json.loads(ws.recv(timeout=3))
+                        hello = json.loads(ws.recv(timeout=3))
+                        token = hello["token"]
+                        # Without the tray (Ubuntu, or a server started from a terminal) nothing is offered.
+                        self.assertIsNone(hello["windows_phone_enable"])
+                        self.assertFalse(send("enable-phone-reception")["ok"])
+                        self.assertEqual(tray()["enable_phone"], 0)
+                        self.assertEqual(send("status")["windows_phone_enable"], "available")
+                        self.assertFalse(send("enable-phone-reception", settings={})["ok"])
+                        reply = send("enable-phone-reception")
+                        self.assertTrue(reply["ok"])
+                        self.assertEqual(reply["windows_phone_enable"], "requested")
+                        self.assertEqual(reads, [])
+                        self.assertEqual(tray()["enable_phone"], 1)
+                        self.assertEqual(tray()["enable_phone"], 1)
+                        deadline = time.monotonic() + 5
+                        while server.setup.phone_worker_factory is None and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                        self.assertIs(server.setup.phone_worker_factory, worker)
+                        reply = send("status")
+                        self.assertEqual(reply["windows_phone_package"], "ready")
+                        self.assertIsNone(reply["windows_phone_enable"])
+                        self.assertFalse(send("enable-phone-reception")["ok"])
+                        self.assertEqual(tray()["enable_phone"], 1)
+                        self.assertEqual(len(reads), 2)
+                finally:
+                    server.shutdown()
+                    thread.join(3)
+                    self.assertFalse(thread.is_alive())
+
         def test_existing_projection_and_capability_checks(self):
             capability_checks(self)
             projection_and_thread_failure_checks(self)

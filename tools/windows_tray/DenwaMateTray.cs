@@ -169,17 +169,20 @@ namespace DenwaMate
         }
     }
 
-    // The /tray-status reply: the state, and a failed reception whose call may
-    // still be connected. DenwaMate never ends a call for such a failure.
+    // The /tray-status reply: the state, a failed reception whose call may still
+    // be connected (DenwaMate never ends a call for such a failure), and the
+    // latest request from the setup screen to register the phone worker.
     internal sealed class ReceptionStatus
     {
         internal string State, LeftId, LeftResult;
+        internal int EnablePhone;
 
         internal static ReceptionStatus Parse(string json)
         {
             var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(json);
             var status = new ReceptionStatus { State = data["state"] as string };
             object value;
+            if (data.TryGetValue("enable_phone", out value) && value is int) status.EnablePhone = (int)value;
             var left = data.TryGetValue("left_call", out value) ? value as Dictionary<string, object> : null;
             if (left != null)
             {
@@ -549,7 +552,8 @@ namespace DenwaMate
         private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer();
         private readonly Log log;
         private Job server;
-        private ScriptWindow preflight;
+        private ScriptWindow preflight, enabling;
+        private int enableTaken;
         private bool ready, stopping, leaving, polling, slowNoted;
         private DateTime started;
         private readonly LeftCallNotice leftCall = new LeftCallNotice();
@@ -598,11 +602,13 @@ namespace DenwaMate
             open.Font = new Font(open.Font, FontStyle.Bold);
             open.Click += (s, e) => OpenScreen();
             statusItem = new ToolStripMenuItem("待受の状態: 起動中") { Enabled = false };
+            var enable = new ToolStripMenuItem("スマホ受付を有効にする");
+            enable.Click += (s, e) => EnablePhone();
             var logs = new ToolStripMenuItem("ログを開く");
             logs.Click += (s, e) => OpenLog();
             var exit = new ToolStripMenuItem("終了");
             exit.Click += (s, e) => Exit();
-            menu.Items.AddRange(new ToolStripItem[] { open, statusItem, new ToolStripSeparator(), logs, exit });
+            menu.Items.AddRange(new ToolStripItem[] { open, statusItem, new ToolStripSeparator(), enable, logs, exit });
             icon.Icon = Art.Icon(SystemInformation.SmallIconSize);
             icon.ContextMenuStrip = menu;
             icon.Text = "DenwaMate - 起動中";
@@ -651,7 +657,8 @@ namespace DenwaMate
                         Notify(ToolTipIcon.Error, "DenwaMateは起動していません。通話workerの登録を確認してください。");
                         return;
                     }
-                    if (preflight.Spoke && code != 0) preflight.Report("通話workerは入れ替えていません。DenwaMateは起動します。");
+                    if (preflight.Spoke && code == 2) preflight.Report("開発者モードがオフのため、通話workerは登録していません。DenwaMateは起動します。");
+                    else if (preflight.Spoke && code != 0) preflight.Report("通話workerは入れ替えていません。DenwaMateは起動します。");
                     if (!stopping) StartServer();
                 };
                 preflight.Run(install.Script("Enable-PhoneReception.ps1", "-OnlyIfOutdated"));
@@ -667,6 +674,7 @@ namespace DenwaMate
                 server.Line += line => log.Add(line);
                 server.Finished += ServerFinished;
                 started = DateTime.Now;
+                enableTaken = 0; // A new server counts its requests from zero.
                 server.Start(install.Server());
                 poll.Start();
             }
@@ -700,6 +708,12 @@ namespace DenwaMate
                 }
                 return;
             }
+            if (status.EnablePhone > enableTaken)
+            {
+                enableTaken = status.EnablePhone;
+                log.Add("tray: phone worker registration requested from the screen");
+                EnablePhone();
+            }
             if (!ready)
             {
                 ready = true;
@@ -728,6 +742,32 @@ namespace DenwaMate
             else Notify(ToolTipIcon.Info, "起動の準備中です。少し待ってから開いてください。");
         }
 
+        // The same entry as the Start menu's "スマホ受付を有効にする", from the tray
+        // menu or the setup screen (wizard 3/5). The script asks the person itself:
+        // yes, developer mode, and the administrator approval for the headset switch.
+        private void EnablePhone()
+        {
+            if (enabling != null && !enabling.IsDisposed)
+            {
+                if (!enabling.Visible) enabling.Show();
+                enabling.Activate();
+                return;
+            }
+            if (preflight != null && preflight.Running) { preflight.Activate(); return; }
+            try
+            {
+                var window = new ScriptWindow("スマホ受付を有効にする", "スマホ受付の状態を確認しています...", log, false);
+                window.FormClosed += (s, e) => { if (enabling == window) enabling = null; };
+                enabling = window;
+                window.Run(install.Script("Enable-PhoneReception.ps1", ""));
+            }
+            catch (Exception error)
+            {
+                enabling = null;
+                Dialogs.Error("スマホ受付を有効にする画面を開けませんでした。\n\n" + error.Message);
+            }
+        }
+
         private void OpenLog()
         {
             if (!File.Exists(log.FilePath)) log.Add("tray: log opened");
@@ -744,6 +784,12 @@ namespace DenwaMate
             {
                 preflight.Activate();
                 Notify(ToolTipIcon.Info, "起動の準備中です。表示された確認に答えてから、終了してください。");
+                return;
+            }
+            if (enabling != null && enabling.Running)
+            {
+                enabling.Activate();
+                Notify(ToolTipIcon.Info, "スマホ受付の登録中です。表示された確認に答えてから、終了してください。");
                 return;
             }
             if (server == null || !server.Running) { Leave(0); return; }

@@ -214,9 +214,7 @@ try {
 if ($outdated) {
     Write-Host '  古い版の通話workerが登録されています。DenwaMateを起動すると入れ替えの確認画面が出るので、内容を読んで「はい」を選んでください。' -ForegroundColor Yellow
 } elseif (!$receipt.phone_worker_registered) {
-    $entry = Join-Path $InstallRoot 'Enable-PhoneReception.cmd'
-    if ($shortcutDir) { $entry = 'スタートメニューの「スマホ受付を有効にする」' }
-    Write-Host "  スマホ受付は未登録です。使うときは $entry を実行してください。"
+    Write-Host '  スマホ受付の通話workerは未登録です。DenwaMateを起動すると、登録するかを確認する画面が出ます。'
 }
 if ($worker -eq 'restore-failed') {
     Write-Host 'DenwaMateは導入しましたが、通話workerが登録されていない状態です。次にDenwaMateを起動すると、登録し直す案内が出ます。' -ForegroundColor Red

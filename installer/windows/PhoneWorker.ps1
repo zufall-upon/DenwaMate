@@ -169,6 +169,27 @@ function Test-DenwaMateSamePath([string]$Left, [string]$Right) {
 # Installations before v0.2.10 registered their own windows-phone folder.
 function Get-DenwaMateWorkerStoreRoot { return (Join-Path $env:LOCALAPPDATA 'DenwaMate\PhoneWorker') }
 
+# The start check offers a first registration until the person answers it. The
+# answer is kept for this user outside the installation, so an update does not
+# ask again: 'declined', or 'developer-mode-off' (asked again once it is on).
+function Get-DenwaMateOfferPath { return (Join-Path $env:LOCALAPPDATA 'DenwaMate\phone-worker-offer.json') }
+function Read-DenwaMateOffer {
+    $path = Get-DenwaMateOfferPath
+    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    try { return [string](Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json).answer }
+    catch { return $null }
+}
+function Save-DenwaMateOffer([string]$Answer) {
+    $path = Get-DenwaMateOfferPath
+    $null = New-Item -ItemType Directory -Force -Path (Split-Path -Parent $path)
+    $text = [pscustomobject]@{ answer = $Answer; at = (Get-Date).ToString('o') } | ConvertTo-Json
+    [IO.File]::WriteAllText($path, $text, (New-Object Text.UTF8Encoding $false))
+}
+function Clear-DenwaMateOffer {
+    $path = Get-DenwaMateOfferPath
+    if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+}
+
 function Test-DenwaMateInWorkerStore([string]$Location) {
     if (!$Location) { return $false }
     return Test-DenwaMateSamePath (Split-Path -Parent ([IO.Path]::GetFullPath($Location).TrimEnd('\'))) (Get-DenwaMateWorkerStoreRoot)
@@ -511,7 +532,7 @@ function Register-DenwaMatePhoneWorker {
     }
     if (!(Test-DenwaMateDeveloperMode $DeveloperMode)) {
         Write-Host '開発者モードがオフのため、通話workerは登録していません。' -ForegroundColor Yellow
-        Write-Host '次の順に開発者モードをオンにしてから、「スマホ受付を有効にする」を実行してください。'
+        Write-Host '次の順に開発者モードをオンにしてから、もう一度「スマホ受付を有効にする」を選んでください(受付画面の準備(3/5)、またはタスクトレイのDenwaMateのメニューにあります)。'
         Write-Host '  設定 → システム → 開発者向け → 開発者モード'
         if (!$NoSettings) {
             try { Start-Process 'ms-settings:developers' }
