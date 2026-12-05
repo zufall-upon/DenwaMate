@@ -2,7 +2,7 @@
 
 Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.9-windows.zip` は [GitHub Releases（v0.2.9）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.9) から入手します。
+配布zip `DenwaMate-v0.2.10-windows.zip` は [GitHub Releases（v0.2.10）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.10) から入手します。
 
 ## 配布物の中身
 
@@ -33,7 +33,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.2.9）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.9) から `DenwaMate-v0.2.9-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.2.10）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.10) から `DenwaMate-v0.2.10-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -73,9 +73,11 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 
 開発者モードがオフの場合は登録を試さずに止まり、上の手順を表示して「開発者向け」の設定画面（`ms-settings:developers`）を開きます。登録した内容は `install.json` に記録します。
 
+`v0.2.10` から、通話workerは導入先の外の `%LOCALAPPDATA%\DenwaMate\PhoneWorker\<版>-<ファイルのハッシュ12桁>` にコピーしてから登録します（導入先の `windows-phone` は配布物と照合した元のファイルとして残します）。更新で導入先を消しても登録は残り、次の版の通話workerが同じなら、そのまま使います（登録の解除も確認もしません）。版が変わる場合は、下の「入れ替えの流れ」で1回確認して入れ替え、使わなくなった古い版のフォルダを消します。`v0.2.9` までは導入先の `windows-phone` に登録していました。
+
 ### 登録済みの通話workerがある場合
 
-通話workerは版番号で新旧を比べます（`v0.2.9` の通話workerは `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
+通話workerは版番号で新旧を比べます（`v0.2.6`〜`v0.2.10` の通話workerは `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
 
 | 登録の状態 | DenwaMateの起動時 | 「スマホ受付を有効にする」 |
 | --- | --- | --- |
@@ -151,6 +153,16 @@ AI受付がエラーで止まっても、DenwaMateは**電話を切りません*
 - エラー: 起動に失敗した場合や受付がエラーで止まった場合は、直近の出力とログの場所を日本語の画面で表示します。ログは導入先の `logs\denwamate.log`（前回分は `.1`）と `logs\action.log` です。
 - アイコンのファイルは `tools/windows_tray/denwamate.ico` の1つです。原画 `denwamate-icon-original.png` から `make_icons.py`（Pillowが必要）で、このファイルと通話workerの `Assets` を作ります。
 
+## 最新版に更新する入口（テスト用のフォルダ）
+
+`tools/windows_update/DenwaMate.cmd` は、置いたフォルダの `.denwamate\app` に最新のReleaseを導入して起動する入口です（同じフォルダに `DenwaMate.exe` があれば窓なしで動き、記録は `.denwamate\update.log` に残します）。先頭の設定（WSLのディストリビューション名・ポート）を、使う環境に合わせます。
+
+- 新しい版があれば、配布zipを取得してハッシュを照合し、入っている版を外してから新しい版を導入します。新しい版を導入できなければ、前の版を入れ直します。
+- 入っている版の `Uninstall.ps1` が `-KeepPhoneWorker` に対応していれば付けて呼び、通話workerの登録を残します。
+- 外したあとに `install.json` のない導入先が残った場合（`v0.2.9` まではWindowsが作るフォルダが残りました）や、前回の更新・削除が途中で止まって `install.json` や `Uninstall.ps1` のない導入先が残っている場合は、消さずに `.denwamate\leftover\app-<日時>` へ移して、新しい版を導入します。
+- `v0.2.9` までの版が導入先の中の通話workerの登録を外した場合は、新しい版に伝え、次の起動で登録し直すかを1回確認します。
+- デスクチェック: `tools/windows_update/check_update.ps1`（作り物のReleaseとインストーラーで、ダウンロード・導入・登録はしません）。`-Launcher` で別の入口のファイルも確かめられます。
+
 ## 削除
 
 スタートメニューの「DenwaMateをアンインストール」または導入先の `Uninstall.cmd`。確認画面で「はい」を選ぶと、進み具合と結果を画面に表示します。
@@ -158,7 +170,9 @@ AI受付がエラーで止まっても、DenwaMateは**電話を切りません*
 - 通話中は削除しません。先に停止を確認し、タスクトレイの常駐が終わらない場合や停止を確認できない場合は削除しません。
 - `install.json` に記録したファイル・ショートカット、この導入のログ、WSL側のアプリとこの導入で作ったPython環境・ランタイムだけを削除します。記録にないものは残して表示します。
 - 履歴とAPIキー（WSL側のデータ置き場）は残します。消す場合は端末で `Uninstall.cmd -RemoveUserData`（この導入で作ったデータ置き場だけが対象。この場合はコマンドの窓で実行します）。
-- 通話workerは、この導入で登録した場合（「スマホ受付を有効にする」または `-RegisterPhoneWorker`）だけ登録を解除します。別の場所の登録は残して表示します。`-RemoveUserData` を付けない削除では、通話workerがPC内に持つ記録は残します。
+- 通話workerは、この導入で登録した場合（「スマホ受付を有効にする」または `-RegisterPhoneWorker`）だけ登録を解除し、その登録に使っていた `%LOCALAPPDATA%\DenwaMate\PhoneWorker` のフォルダも消します。別の場所の登録は残して表示します。`-RemoveUserData` を付けない削除では、通話workerがPC内に持つ記録は残します。
+- 更新に使う `-KeepPhoneWorker` を付けると、導入先の外の登録は残します（導入先の中にある `v0.2.9` までの登録は、ファイルが消えるため解除します）。
+- 導入先の中で登録していた場合にWindowsが作る隠しフォルダ `windows-phone\microsoft.system.package.metadata` は、登録がなくなっていれば消します（`v0.2.9` まではこれが残り、導入先が消えずに更新が止まりました）。
 - ヘッドセット切替も、この導入で登録した場合だけ削除します（管理者の確認が1回出ます）。ハンズフリーを元に戻してから、タスクと `C:\ProgramData\DenwaMate\HeadsetSwitch` を消します。以前から登録されていたものは残します。
 
 ## 配布物を作る（開発者向け）

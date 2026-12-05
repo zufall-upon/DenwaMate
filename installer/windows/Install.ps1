@@ -7,7 +7,11 @@
     [string]$ShortcutDirectory = (Join-Path ([Environment]::GetFolderPath('Programs')) 'DenwaMate'),
     [switch]$NoShortcuts,
     [switch]$DisableHeadsetSwitch,
-    [switch]$RegisterPhoneWorker
+    [switch]$RegisterPhoneWorker,
+    # Set by an update: the phone worker registration the replaced version
+    # removed (versions before v0.2.10 registered inside their own folder).
+    # The next start offers to register this version (one typed answer).
+    [string]$PhoneWorkerRemovedFrom
 )
 # DenwaMate installer for Windows + WSL. Windows PowerShell 5.1 or later.
 $ErrorActionPreference = 'Stop'
@@ -138,8 +142,23 @@ try {
     }
 
     $worker = $null
+    . (Join-Path $InstallRoot 'PhoneWorker.ps1')
+    $workerBefore = $null
+    try {
+        $workerBefore = (Get-DenwaMateWorkerStatus -InstallRoot $InstallRoot).State
+        if ($workerBefore -eq 'here') {
+            # Registered by the version this one replaces, from the same files.
+            $receipt.phone_worker_registered = $true
+            $receipt.phone_package_name = (Read-DenwaMateWorkerManifest (Join-Path $InstallRoot 'windows-phone\AppxManifest.xml')).Name
+            Write-Host '通話workerは前の版と同じため、登録済みのものをそのまま使います。' -ForegroundColor Green
+        } elseif ($PhoneWorkerRemovedFrom -and $workerBefore -eq 'absent') {
+            Set-DenwaMateRecovery $receipt ([pscustomobject]@{ InstallLocation = $PhoneWorkerRemovedFrom }) 'update'
+            $receipt.phone_worker_recovery.old_manifest = $null
+            $receipt.phone_package_name = (Read-DenwaMateWorkerManifest (Join-Path $InstallRoot 'windows-phone\AppxManifest.xml')).Name
+            Write-Host '前の版の通話workerの登録が外れました。次の起動で、登録し直すかを確認します。' -ForegroundColor Yellow
+        }
+    } catch { Write-Host "通話workerの登録状態を確認できませんでした: $($_.Exception.Message)" -ForegroundColor Yellow }
     if ($RegisterPhoneWorker) {
-        . (Join-Path $InstallRoot 'PhoneWorker.ps1')
         $worker = Register-DenwaMatePhoneWorker -Receipt $receipt -InstallRoot $InstallRoot
         if ($worker -eq 'registered' -or $worker -eq 'current-elsewhere') {
             try { $null = Add-DenwaMateHeadsetSwitch -Receipt $receipt -InstallRoot $InstallRoot }
@@ -156,9 +175,13 @@ try {
             . (Join-Path $InstallRoot 'PhoneWorker.ps1')
             if (!(Remove-DenwaMateHeadsetSwitch -Receipt $receipt -InstallRoot $InstallRoot)) { $keepRoot = $true }
             if ($receipt.phone_worker_registered) {
-                $folder = Join-Path $InstallRoot 'windows-phone'
-                foreach ($package in @(Get-AppxPackage -Name $receipt.phone_package_name | Where-Object { Test-DenwaMateSamePath $_.InstallLocation $folder })) {
+                # Not a registration this installation found already there.
+                $folders = @((Join-Path $InstallRoot 'windows-phone'))
+                if ($workerBefore -ne 'here') { try { $folders += Get-DenwaMateWorkerFolder $InstallRoot } catch { } }
+                foreach ($package in @(Get-AppxPackage -Name $receipt.phone_package_name)) {
+                    if (!@($folders | Where-Object { Test-DenwaMateSamePath $package.InstallLocation $_ }).Count) { continue }
                     Remove-AppxPackage -Package $package.PackageFullName -PreserveApplicationData -ErrorAction Stop
+                    Remove-DenwaMateUnusedWorkerFolder $package.InstallLocation $receipt.phone_package_name
                 }
                 if ($receipt.phone_worker_replaced_manifest) {
                     Add-AppxPackage -Register $receipt.phone_worker_replaced_manifest -ErrorAction Stop

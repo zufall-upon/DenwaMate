@@ -1,5 +1,7 @@
-﻿param([switch]$RemoveUserData)
-# Remove only what install.json records for this installation.
+﻿param([switch]$RemoveUserData, [switch]$KeepPhoneWorker)
+# Remove only what install.json records for this installation. An update passes
+# -KeepPhoneWorker: a phone worker registered outside this folder stays
+# registered, and the next version uses it when it is the same.
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $env:WSL_UTF8 = '1'
@@ -38,11 +40,17 @@ if ($r.headset_switch_installed) {
 }
 
 if ($r.phone_worker_registered) {
-    $expected = [IO.Path]::GetFullPath((Join-Path $root 'windows-phone'))
+    # This version's registration folder, and the folder used before v0.2.10.
+    $inside = [IO.Path]::GetFullPath((Join-Path $root 'windows-phone'))
+    $own = @($inside)
+    try { $own += Get-DenwaMateWorkerFolder $root } catch { }
     foreach ($package in @(Get-AppxPackage -Name $r.phone_package_name)) {
         if (!$package.InstallLocation) { continue }
-        if (!(Test-DenwaMateSamePath $package.InstallLocation $expected)) {
+        $mine = @($own | Where-Object { Test-DenwaMateSamePath $package.InstallLocation $_ }).Count -gt 0
+        if (!$mine) {
             Write-Host "通話workerの登録は別の場所のものなので残します: $($package.InstallLocation)"
+        } elseif ($KeepPhoneWorker -and !(Test-DenwaMateSamePath $package.InstallLocation $inside)) {
+            Write-Host "更新のため、通話workerの登録は残します: $($package.InstallLocation)"
         } else {
             Write-Host '通話workerの登録を解除しています...'
             # The worker's own records stay with the history unless user data is removed.
@@ -55,7 +63,19 @@ if ($r.phone_worker_registered) {
                 Write-Host "この導入は、別の導入先の通話workerを入れ替えていました: $($r.phone_worker_replaced_from)" -ForegroundColor Yellow
                 Write-Host 'そちらでスマホ受付を使うときは、そちらの「スマホ受付を有効にする」を実行してください。' -ForegroundColor Yellow
             }
+            Remove-DenwaMateUnusedWorkerFolder $package.InstallLocation $r.phone_package_name
         }
+    }
+}
+# Windows makes this hidden folder in a folder it registers a worker from, and
+# leaves it there after the registration is removed. Not in install.json.
+$metadata = Join-Path $root 'windows-phone\microsoft.system.package.metadata'
+if (Test-Path -LiteralPath $metadata) {
+    $folder = Join-Path $root 'windows-phone'
+    $name = $r.phone_package_name
+    if (!$name) { try { $name = (Read-DenwaMateWorkerManifest (Join-Path $folder 'AppxManifest.xml')).Name } catch { } }
+    if ($name -and !@(Get-AppxPackage -Name $name | Where-Object { Test-DenwaMateSamePath $_.InstallLocation $folder }).Count) {
+        Remove-Item -LiteralPath $metadata -Recurse -Force
     }
 }
 

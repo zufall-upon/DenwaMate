@@ -6,6 +6,9 @@ param([string]$InstallerDirectory = (Join-Path $PSScriptRoot '..\..\installer\wi
 $ErrorActionPreference = 'Stop'
 $installer = [IO.Path]::GetFullPath($InstallerDirectory)
 $work = Join-Path ([IO.Path]::GetTempPath()) ('denwamate-worker-update-' + [guid]::NewGuid().ToString('N'))
+# The registration folders (under %LOCALAPPDATA%\DenwaMate\PhoneWorker) go to the work folder.
+$localAppData = $env:LOCALAPPDATA
+$env:LOCALAPPDATA = Join-Path $work 'LocalAppData'
 $workerFiles = 'AppxManifest.xml', 'inspect.exe', 'inspect.exe.manifest', 'NormalRelay.dll',
     'Assets\Logo150.png', 'Assets\Logo44.png', 'Assets\StoreLogo.png', 'Assets\reception-closing.wav'
 $manifestText = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'AppxManifest.xml'))
@@ -20,16 +23,22 @@ $Fake = @{}
 function Get-AppxPackage { [CmdletBinding()] param([string]$Name)
     $Fake.packages | Where-Object { $_.Name -eq $Name }
 }
+# 'store' is this version's registration folder; other folders by their name.
+function Get-Label([string]$location) {
+    if ($Fake.newFolder -and $location -and [IO.Path]::GetFullPath($location).TrimEnd('\') -eq [IO.Path]::GetFullPath($Fake.newFolder).TrimEnd('\')) { return 'store' }
+    return (Split-Path -Leaf $location)
+}
 function Remove-AppxPackage { [CmdletBinding()] param([string]$Package, [switch]$PreserveApplicationData)
     $found = @($Fake.packages | Where-Object { $_.PackageFullName -eq $Package })
     if ($found.Count -ne 1) { throw 'synthetic: no such package' }
-    $Fake.log += 'remove ' + (Split-Path -Leaf $found[0].InstallLocation) + $(if ($PreserveApplicationData) { ' keep-data' })
+    $Fake.log += 'remove ' + (Get-Label $found[0].InstallLocation) + $(if ($PreserveApplicationData) { ' keep-data' })
     $Fake.packages = @($Fake.packages | Where-Object { $_.PackageFullName -ne $Package })
 }
 function Add-AppxPackage { [CmdletBinding()] param([switch]$Register, [Parameter(Position=0)][string]$Path)
     $location = Split-Path -Parent $Path
-    $leaf = Split-Path -Leaf $location
+    $leaf = Get-Label $location
     $Fake.log += 'add ' + $leaf
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) { throw "synthetic: no manifest to register at $Path" }
     if ($Fake.failAdd -contains $leaf) { throw 'synthetic registration failure' }
     $Fake.packages = @($Fake.packages) + (New-Package $location)
 }
@@ -74,9 +83,15 @@ function Reset-State {
     $script:case++
     $base = Join-Path $work "case$($script:case)"
     $Fake.root = Join-Path $base 'app'
-    $Fake.newFolder = Join-Path $Fake.root 'windows-phone'
+    $Fake.source = Join-Path $Fake.root 'windows-phone'
     $Fake.oldFolder = Join-Path $base 'normal-old'
-    New-WorkerFolder $Fake.newFolder 'new'
+    New-WorkerFolder $Fake.source 'new'
+    # Installers before v0.2.10 (checked with -InstallerDirectory) register the installation's own folder.
+    $Fake.newFolder = $Fake.source
+    if (Get-Command Get-DenwaMateWorkerFolder -ErrorAction SilentlyContinue) {
+        $Fake.newFolder = Get-DenwaMateWorkerFolder $Fake.root
+        if (Test-Path -LiteralPath $Fake.newFolder) { Remove-Item -LiteralPath $Fake.newFolder -Recurse -Force }
+    }
     New-WorkerFolder $Fake.oldFolder 'old' $oldVersion
     $Fake.packages = @(New-Package $Fake.oldFolder)
     $Fake.log = @(); $Fake.probed = @(); $Fake.processes = @(); $Fake.running = @(); $Fake.consoleLines = @()
@@ -126,18 +141,18 @@ try {
     }
     Check 'b: the old registration is removed (keeping its data), then the new one added' {
         $null = Invoke-Register
-        Assert-Log 'remove normal-old keep-data', 'add windows-phone'
+        Assert-Log 'remove normal-old keep-data', 'add store'
     }
     Check 'c: a failed registration registers the old manifest again' {
-        $Fake.failAdd = @('windows-phone')
+        $Fake.failAdd = @('store')
         $result = Invoke-Register
-        Assert-Log 'remove normal-old keep-data', 'add windows-phone', 'add normal-old'
+        Assert-Log 'remove normal-old keep-data', 'add store', 'add normal-old'
         Assert ($result -eq 'restored') "result $result"
         Assert (!$Fake.receipt.phone_worker_registered) 'receipt must not claim the worker'
         Assert-Registered $Fake.oldFolder
     }
     Check 'c: a failed restore is reported as such' {
-        $Fake.failAdd = @('windows-phone', 'normal-old')
+        $Fake.failAdd = @('store', 'normal-old')
         $result = Invoke-Register
         Assert ($result -eq 'restore-failed') "result $result"
         Assert (!$Fake.receipt.phone_worker_registered) 'receipt must not claim the worker'
@@ -212,7 +227,7 @@ try {
         $Fake.packages = @()
         $result = Invoke-Register
         Assert ($result -eq 'registered') "result $result"
-        Assert-Log 'add windows-phone'
+        Assert-Log 'add store'
     }
 
     Check 'a newer registration is never replaced by an older version' {
@@ -286,13 +301,13 @@ try {
         Initialize-Entry
         $code = Invoke-StartCheck
         Assert ($code -eq 0) "exit $code"
-        Assert-Log 'remove normal-old keep-data', 'add windows-phone'
+        Assert-Log 'remove normal-old keep-data', 'add store'
         $record = Get-Content -LiteralPath (Join-Path $Fake.root 'install.json') -Raw | ConvertFrom-Json
         Assert ([bool]$record.phone_worker_registered) 'install.json not updated'
     }
     Check 'start check: a failed replacement ends with exit 5 and the old worker' {
         Initialize-Entry
-        $Fake.failAdd = @('windows-phone')
+        $Fake.failAdd = @('store')
         $code = Invoke-StartCheck
         Assert ($code -eq 5) "exit $code"
         Assert-Registered $Fake.oldFolder
@@ -300,7 +315,7 @@ try {
     function Read-Record { Get-Content -LiteralPath (Join-Path $Fake.root 'install.json') -Raw -Encoding UTF8 | ConvertFrom-Json }
     Check 'start check: no worker left stops with exit 6 and the next start guides again' {
         Initialize-Entry
-        $Fake.failAdd = @('windows-phone', 'normal-old')
+        $Fake.failAdd = @('store', 'normal-old')
         $code = Invoke-StartCheck
         Assert ($code -eq 6) "exit $code"
         Assert ($Fake.packages.Count -eq 0) 'a worker is still registered'
@@ -353,8 +368,91 @@ try {
         $global:LASTEXITCODE = 0
         & (Join-Path $Fake.root 'Uninstall.ps1') | Out-Null
         Assert ($global:LASTEXITCODE -eq 0) "exit $($global:LASTEXITCODE)"
-        Assert-Log 'remove windows-phone keep-data'
+        Assert-Log 'remove store keep-data'
         Assert (!(Test-Path -LiteralPath (Join-Path $Fake.root 'logs'))) 'logs left'
+    }
+    # Updates (v0.2.10): the registration folder is outside the installation.
+    function Initialize-Removable([string]$root, [string[]]$extraFiles = @()) {
+        foreach ($name in 'PhoneWorker.ps1', 'Uninstall.ps1') { Copy-Item -LiteralPath (Join-Path $installer $name) -Destination $root }
+        $record = @{ product = 'DenwaMate'; format = 1; install_id = 'synthetic'; install_root = $root; port = 1
+            distro = 'Synthetic-A'; wsl_app = '/x/app'; wsl_private = '/x/private'; wsl_scripts = '/x/wsl'
+            headset_switch_installed = $false; phone_worker_registered = $true; phone_package_name = 'DenwaMate.NativeCallProbe.IncomingAO'
+            files = @((Join-Path $root 'PhoneWorker.ps1'), (Join-Path $root 'Uninstall.ps1'), (Join-Path $root 'install.json')) + $extraFiles
+            shortcuts = @(); shortcut_directory = $null }
+        [IO.File]::WriteAllText((Join-Path $root 'install.json'), ($record | ConvertTo-Json))
+    }
+    function Invoke-Uninstall([string]$root, [switch]$KeepPhoneWorker) {
+        $global:LASTEXITCODE = 0
+        & (Join-Path $root 'Uninstall.ps1') -KeepPhoneWorker:$KeepPhoneWorker | Out-Null
+        return $global:LASTEXITCODE
+    }
+    Check 'registration copies the worker outside the installation and registers it from there' {
+        $Fake.packages = @()
+        $result = Invoke-Register
+        Assert ($result -eq 'registered') "result $result"
+        Assert-Registered $Fake.newFolder
+        Assert (!$Fake.newFolder.StartsWith($Fake.root, [StringComparison]::OrdinalIgnoreCase)) "registered inside the installation: $($Fake.newFolder)"
+        Assert ((Split-Path -Leaf $Fake.newFolder) -like "$currentVersion-*") "folder $($Fake.newFolder)"
+    }
+    Check 'update: the same worker stays registered through the removal and the next start' {
+        $Fake.packages = @()
+        $null = Invoke-Register
+        Initialize-Removable $Fake.root
+        $code = Invoke-Uninstall $Fake.root -KeepPhoneWorker
+        Assert ($code -eq 0) "uninstall exit $code"
+        Assert-Registered $Fake.newFolder
+        Assert (Test-Path -LiteralPath (Join-Path $Fake.newFolder 'inspect.exe')) 'the registered files were removed'
+        # The next version, with the same worker files, in a new installation folder.
+        $next = Join-Path (Split-Path -Parent $Fake.root) 'app-next'
+        New-WorkerFolder (Join-Path $next 'windows-phone') 'new'
+        Assert ((Get-DenwaMateWorkerStatus -InstallRoot $next).State -eq 'here') 'the next version does not find its registration'
+        $Fake.root = $next
+        Initialize-Entry
+        $Fake.log = @(); $Fake.questions = 0
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 0) "start exit $code questions $($Fake.questions)"
+        Assert-Log @()
+        Assert-Registered $Fake.newFolder
+    }
+    Check 'update: a changed worker is replaced after one yes, and the unused old folder removed' {
+        $older = Join-Path (Split-Path -Parent $Fake.root) 'app-older'
+        New-WorkerFolder (Join-Path $older 'windows-phone') 'old' $oldVersion
+        $olderStatus = Get-DenwaMateWorkerStatus -InstallRoot $older
+        Install-DenwaMateWorkerFolder $olderStatus
+        $Fake.packages = @(New-Package $olderStatus.Folder)
+        Initialize-Entry
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "exit $code questions $($Fake.questions)"
+        Assert-Log ('remove ' + (Split-Path -Leaf $olderStatus.Folder) + ' keep-data'), 'add store'
+        Assert-Registered $Fake.newFolder
+        Assert (!(Test-Path -LiteralPath $olderStatus.Folder)) 'the unused old registration folder was kept'
+    }
+    Check 'uninstall: the folder Windows made for a worker registered inside the installation does not stay' {
+        # How versions before v0.2.10 registered: from the installation's own folder.
+        $inside = $Fake.source
+        $metadata = Join-Path $inside 'microsoft.system.package.metadata'
+        $null = New-Item -ItemType Directory -Path (Join-Path $metadata 'S-1-5-21-0')
+        [IO.File]::WriteAllText((Join-Path $metadata 'S-1-5-21-0\data.bin'), 'made by Windows')
+        (Get-Item -LiteralPath $metadata -Force).Attributes = 'Hidden, Directory'
+        Initialize-Removable $Fake.root @($workerFiles | ForEach-Object { Join-Path $inside $_ })
+        $Fake.packages = @(New-Package $inside)
+        $code = Invoke-Uninstall $Fake.root -KeepPhoneWorker
+        Assert ($code -eq 0) "exit $code"
+        Assert-Log ('remove ' + (Get-Label $inside) + ' keep-data')
+        Assert (!(Test-Path -LiteralPath $Fake.root)) 'the installation folder was left'
+    }
+    Check 'start check: a registration an update removed is offered again once' {
+        Initialize-Entry
+        $record = Read-Record
+        $record | Add-Member -NotePropertyName phone_worker_recovery -NotePropertyValue ([pscustomobject]@{
+            old_location = (Join-Path $Fake.root 'old-app\windows-phone'); old_manifest = $null; at = 'synthetic'; reason = 'update' }) -Force
+        [IO.File]::WriteAllText((Join-Path $Fake.root 'install.json'), ($record | ConvertTo-Json -Depth 4))
+        $Fake.packages = @()
+        $code = Invoke-StartCheck
+        Assert ($code -eq 0 -and $Fake.questions -eq 1) "exit $code questions $($Fake.questions)"
+        Assert-Log 'add store'
+        $record = Read-Record
+        Assert ($null -eq $record.phone_worker_recovery -and $record.phone_worker_registered) 'record not updated'
     }
     Check 'without a console the question is written out and answered on standard input' {
         $script = Join-Path $work 'ask.ps1'
@@ -373,6 +471,7 @@ try {
         Assert ($line -match '@@ASK:question$' -and $process.ExitCode -eq 0) "line $line exit $($process.ExitCode)"
     }
 } finally {
+    $env:LOCALAPPDATA = $localAppData
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
 }
 if ($script:failed.Count) { Write-Host "FAILED: $($script:failed.Count) of $($script:case) checks"; exit 1 }

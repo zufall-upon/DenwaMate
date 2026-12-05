@@ -242,6 +242,8 @@ allowed = EXPECTED | {
     "tools/windows_phone/check.ps1", "tools/windows_phone/check_exchange.py", "tools/windows_phone/check_headset_switch.py",
     "tools/windows_phone/check_peer.py", "tools/windows_phone/check_reception.py", "tools/windows_phone/closing.hpp",
     "tools/windows_phone/check_worker_update.ps1",
+    # 最新版に更新する入口（テスト用のフォルダ）
+    "tools/windows_update/DenwaMate.cmd", "tools/windows_update/check_update.ps1",
     # Windowsのタスクトレイ常駐
     "tools/windows_tray/DenwaMateTray.cs", "tools/windows_tray/app.manifest", "tools/windows_tray/build_tray.ps1",
     "tools/windows_tray/denwamate.ico", "tools/windows_tray/denwamate-icon-original.png",
