@@ -1075,7 +1075,7 @@ function renderJourney(s = lastStatus) {
   $("mode-tag").textContent = state;
   $("try-reason").textContent = canTry ? "合成音と架空データの模擬体験です。" : "試験中は二重に開始できません。";
   $("journey-link").href = "#call-panel"; $("journey-link").textContent = "受付へ戻る";
-  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? `${live && !injected ? "発信者" : "相手役"}と同じマイクは同時に使えません。交代には別の音声準備が必要です。` : "AIから自分に替わる操作です（AIには戻りません）。先に下の「自分で対応する音声を準備」でマイクか合成音声を準備してください。") : "準備できました。押すとAIから自分に替わります（AIには戻りません）。";
+  $("handoff-reason").textContent = !connected ? "画面を再接続してください。" : pending ? "操作の完了を待ってください。" : humanDisconnected ? "音声が切断しています。音声を再準備して確認するか終話してください。AIへは自動復帰しません。" : s?.state === "human" ? "交代済みです。AIへは自動復帰しません。" : s?.state !== "mock-ai" ? "AI応対中に使えます。" : preparationUnconfirmed ? "準備応答は未確認です。通話の状態を確認して再試行または終話してください。" : !s.human.ready ? (callerBinding ? `${live && !injected ? "発信者" : "相手役"}と同じマイクは同時に使えません。交代には別の音声準備が必要です。` : "自分の声で話します。AIには戻りません。先に下で音声を準備します。") : "押すと自分の声で話します。AIには戻りません。";
   if (preparationUnconfirmed || preparationFailed) $("handoff-reason").textContent = "";
   $("hangup-reason").textContent = incoming && !targetStoppable ? "操作対象を確認できません。接続先で状態を確認してください。" :
     !active ? "通話が始まると使えます。" : pending ? `操作の完了を待つか、${incoming ? "安全停止を要求" : "試験停止"}を選んでください。` : "この通話を通常の手順で終了します。";
@@ -2520,7 +2520,7 @@ function wizardRender(open) {
     $(id).disabled = busy;
   $("wizard-summary-ai").textContent = `AI：${gemini ? "Google Gemini" : "OpenAI"}`;
   $("wizard-summary-wait").textContent = `着信から${wizard.answerWait || "?"}秒、本人が出なければAIが出ます。`;
-  $("wizard-summary-proxy").textContent = wizard.proxy ? "文字で代わりに伝える機能（代弁）：次の1通話で使います。" : "文字で代わりに伝える機能（代弁）：使いません。";
+  $("wizard-summary-proxy").textContent = wizard.proxy ? "文字で代わりに伝える機能：次の1通話で使います。" : "文字で代わりに伝える機能：使いません。";
   $("wizard-next").textContent = wizard.step === "start" ? "待受を始める" : "次へ";
   $("wizard-back").disabled = busy || index === 0;
   $("wizard-next").disabled = busy || !wizardCanAdvance();

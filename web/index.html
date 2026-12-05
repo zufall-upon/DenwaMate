@@ -51,7 +51,7 @@
             <div><dt>音声の送り先</dt><dd id="wizard-destination"></dd></div>
             <div><dt>別にかかる料金</dt><dd id="wizard-price"></dd></div>
           </dl>
-          <label class="wizard-check"><input id="wizard-consent" type="checkbox" autocomplete="off"> <span>電話の相手の声を上の送り先に送り、AIの声を相手に届けることと、別に料金がかかることに同意します</span></label>
+          <label class="wizard-check"><input id="wizard-consent" type="checkbox" autocomplete="off"> <span>電話の相手の声をこの画面に書いた送り先に送り、AIの声を相手に届けることと、別に料金がかかることに同意します</span></label>
           <p class="small">この同意は、待受を止めるか、この画面を閉じるまで有効です。</p>
         </div>
         <div id="wizard-step-start" class="wizard-step" hidden>
@@ -296,7 +296,7 @@
     <div class="columns">
       <section id="call-panel" class="panel call-panel"><div class="panel-heading"><h2>会話と受付内容</h2><span id="connection" class="pill">画面接続中…</span></div>
         <div class="call-state"><span id="state-dot" class="dot"></span><div><span class="label">現在の状態</span><h3 id="call-state">待機</h3></div></div>
-        <div class="buttons call-actions"><div><button id="handoff" disabled aria-describedby="handoff-reason">人相当へ模擬交代</button><small id="handoff-reason">試験中に使えます。</small></div><div id="call-end-slot"><small id="call-end-reason" hidden>AIの応対を終えて、この電話を切ります。</small></div><div><button id="hangup" disabled aria-describedby="hangup-reason">終話</button><small id="hangup-reason">通話を終了します。</small></div><div><button id="stop" class="danger" disabled aria-describedby="stop-reason">試験停止</button><small id="stop-reason">準備中も中断できます。</small></div></div>
+        <div class="buttons call-actions"><div><button id="handoff" disabled aria-describedby="handoff-reason">人相当へ模擬交代</button><small id="handoff-reason">試験中に使えます。</small></div><div id="call-end-slot"><small id="call-end-reason" hidden>AIの応対を終えます。音声がこのPCにあるときは電話も切ります。</small></div><div><button id="hangup" disabled aria-describedby="hangup-reason">終話</button><small id="hangup-reason">通話を終了します。</small></div><div><button id="stop" class="danger" disabled aria-describedby="stop-reason">試験停止</button><small id="stop-reason">準備中も中断できます。</small></div></div>
         <div class="handoff-feedback" role="status" aria-live="polite"><strong id="handoff-status">未要求</strong><small id="handoff-detail">操作の受理と媒体観測を分離</small></div>
         <p id="action-message" role="status" aria-live="polite"></p>
         <details id="action-detail" hidden><summary>詳しく見る</summary><p id="action-detail-text" class="small"></p></details>
