@@ -89,7 +89,8 @@ public:
     OutputEffects output_effects{};
     // Phone audio accounting for the media outcome: counts only, no audio.
     // sent/refused: 20 ms caller frames written to WSL or not; age: the oldest
-    // frame (first sample to write); played/expired: AI frames from WSL.
+    // frame (first sample to write); played/expired: AI frames from WSL
+    // (expired: dropped as too old, or as surplus beyond the bounded delay).
     uint64_t frames_sent=0,frames_refused=0,frame_age_max_ms=0,output_played=0,output_expired=0;
     bool handshake(){
         DWORD nonblocking=PIPE_NOWAIT;
@@ -251,27 +252,38 @@ public:
         if(!write(p.data(),329)){++frames_refused;return false;}
         ++frames_sent;return true;
     }
+    // AI frames queued in the pipe beyond the one taken and this many more
+    // (about 60 ms) are dropped, oldest first. The phone pins consume exactly
+    // real time, and WSL sends exactly real time, so a queue built by any stall
+    // (an underrun of this pull) never shrinks by itself: on the 12/07 v0.2.13
+    // call the delay grew past the expiry within a second.
+    static constexpr DWORD OutputQueueFrames=3;
     template<class Closing> Reply pull(CallInput::Frame& f,Closing closing){
-        if(!ready_||stopped_)return Reply::stopped;
-        DWORD n=0;
-        if(!available(n))return Reply::stopped;
-        if(!n)return Reply::empty;
-        char cmd{};
-        if(!read(&cmd,1))return Reply::stopped;
-        if(cmd=='S'){stopped_=true;stop_received_=true;return Reply::stopped;}
-        if(cmd=='F'||cmd=='C'){
-            char token[32];
-            if((!owner_ && n<33)||!read(token,32)||!closing(cmd,std::string(token,32)))stopped_=true;
-            return stopped_?Reply::stopped:Reply::empty;
+        // An expired or surplus frame is skipped for the next one, not answered
+        // with silence: one skipped frame per render packet consumed fewer frames
+        // (33 a second) than WSL sends (50), so every later frame expired too.
+        for(;;){
+            if(!ready_||stopped_)return Reply::stopped;
+            DWORD n=0;
+            if(!available(n))return Reply::stopped;
+            if(!n)return Reply::empty;
+            char cmd{};
+            if(!read(&cmd,1))return Reply::stopped;
+            if(cmd=='S'){stopped_=true;stop_received_=true;return Reply::stopped;}
+            if(cmd=='F'||cmd=='C'){
+                char token[32];
+                if((!owner_ && n<33)||!read(token,32)||!closing(cmd,std::string(token,32)))stopped_=true;
+                return stopped_?Reply::stopped:Reply::empty;
+            }
+            double expiry=0;
+            if(cmd!='A'||(!owner_ && n<329)||!read(&expiry,8)||!read(f.data(),320)||!std::isfinite(expiry)){
+                stopped_=true;return Reply::stopped;
+            }
+            double t=tick();
+            if(expiry<t || expiry>t+.201 || n>=329*(OutputQueueFrames+2)){++output_expired;continue;}
+            ++output_played;
+            return Reply::available;
         }
-        double expiry=0;
-        if(cmd!='A'||(!owner_ && n<329)||!read(&expiry,8)||!read(f.data(),320)||!std::isfinite(expiry)){
-            stopped_=true;return Reply::stopped;
-        }
-        double t=tick();
-        if(expiry<t || expiry>t+.201){f.fill(0);++output_expired;return Reply::empty;}
-        ++output_played;
-        return Reply::available;
     }
     bool closing_result(char state,std::string const& token){
         if(!ready_ || stopped_ || token.size()!=32 || std::string("BDIE").find(state)==std::string::npos)return false;

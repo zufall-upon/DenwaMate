@@ -166,6 +166,47 @@ int main(int argc,char** argv) {
         link.settle(true);
         return call.ends?99:20;
     }
+    if(std::string(argv[1])=="paced-reply"){
+        // Paced like the phone pins: every 30 ms one 480-sample capture packet
+        // and one render packet (16 kHz), for 8 s; then the caller hangs up and
+        // the media outcome reports the AI frames played and dropped.
+        WorkerLink link(GetStdHandle(STD_INPUT_HANDLE),GetStdHandle(STD_OUTPUT_HANDLE),nullptr);
+        if(!link.handshake()||!link.idle_route(true)||!link.accepted()||!link.output_ready())return 8;
+        CallInput input([]{return true;},[&](double first,auto const& f){return link.capture(first,f);});
+        ClosingAudio closing(std::vector<int16_t>(4800,2400),[&](char state,std::string const& token){
+            return link.closing_result(state,token);});
+        CallOutput output([&](auto& f){return link.pull(f,[&](char c,std::string const& t){return closing.command(c,t);});});
+        HANDLE timer=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+        if(!timer)return 21;
+        LARGE_INTEGER frequency{},start{},now{};
+        QueryPerformanceFrequency(&frequency);QueryPerformanceCounter(&start);
+        constexpr int packets=267;
+        for(int packet=0;packet<packets;++packet){
+            std::array<int16_t,480> samples{};
+            for(size_t j=0;j<samples.size();++j)samples[j]=static_cast<int16_t>(
+                9000*std::sin(6.283185307179586*530*(packet*480+j)/16000.));
+            if(!input.receive(samples.data(),samples.size())){CloseHandle(timer);return 9;}
+            if(!output.fill(samples.data(),samples.size())){CloseHandle(timer);return 10;}
+            if(!closing.render(samples.data(),samples.size())){CloseHandle(timer);return 16;}
+            const long long due=start.QuadPart+(packet+1LL)*frequency.QuadPart*30/1000;
+            QueryPerformanceCounter(&now);
+            if(due>now.QuadPart){
+                LARGE_INTEGER relative{};relative.QuadPart=-((due-now.QuadPart)*10000000/frequency.QuadPart);
+                if(!SetWaitableTimer(timer,&relative,0,nullptr,nullptr,FALSE) ||
+                   WaitForSingleObject(timer,INFINITE)!=WAIT_OBJECT_0){CloseHandle(timer);return 21;}
+            }
+        }
+        CloseHandle(timer);
+        link.output_effects.normal_duration=true;
+        link.media_seen=3;link.media_audio=3;
+        hf_incoming::media::Result r{};r.stage="stream";r.status="authorization-stopped";
+        link.media_outcome(r,packets*30);
+        SyntheticCall call{"gone"};
+        link.settle_call=[&](bool failed){return failed?observe_failed_call(call):end_retained_call(call);};
+        if(!link.await_stop(30000))return 19;
+        link.settle(true);
+        return call.ends?99:20;
+    }
     bool missing_end=std::string(argv[1])=="reception-finish-unconfirmed";
     bool require_finish=missing_end || std::string(argv[1])=="reception-finish";
     if(require_finish || std::string(argv[1])=="exchange" || std::string(argv[1])=="reception" || std::string(argv[1])=="reception-ended"){

@@ -232,7 +232,10 @@ def _exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_second
     def enqueue(expiry, pcm):
         nonlocal blocked_since
         check()
+        dropped = getattr(peer, "note_output_dropped", None)
         if remote_end_at is not None:
+            if callable(dropped):
+                dropped()
             return True  # Consume trailing PCM; the ended call cannot play it.
         try:
             write_once(b"A" + struct.pack("<d", expiry) + pcm)
@@ -240,6 +243,8 @@ def _exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_second
         except BlockingIOError:
             # Drop only this 20 ms frame, never queue stale speech. Return to the
             # duplex loop so capture and O (native end) are still serviced.
+            if callable(dropped):
+                dropped()
             tick = now()
             if blocked_since is None:
                 blocked_since = tick

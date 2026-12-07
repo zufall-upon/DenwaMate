@@ -405,6 +405,7 @@ exit $code
                                 assert audio and audio["worker"] and audio["wsl"], audio
                                 assert audio["wsl"]["received"]>0 and audio["wsl"]["sent"]>0, audio
                                 assert audio["worker"]["frames_sent"]>=audio["wsl"]["received"], audio
+                                assert audio["output"] and audio["output"]["received"]>=audio["output"]["sent"], audio
                                 print("REMOTE",json.dumps({"history":len(rows),"end_reason":rows[-1].get("end_reason"),
                                       "end_status":rows[-1].get("end_status"),"launches":len(launches),
                                       "external_failed":caller.external_failed,"fault":caller.first_external_fault is not None,
@@ -513,7 +514,9 @@ exit $code
                                 audio=server.setup.snapshot()["phone_last_audio"]
                                 assert audio and audio["recorded"] is True and audio["wsl"]["sent"]>0, audio
                                 assert server.setup.history_store.read()[0].get("phone_audio")=={
-                                    k:audio[k] for k in ("version","worker","wsl")}, audio
+                                    k:audio[k] for k in ("version","worker","wsl","output")}, audio
+                                # The AI's voice to the phone is counted on its way through WSL.
+                                assert audio["version"]==2 and audio["output"]["received"]>0, audio
                         if auto:
                             def saved_first():
                                 return [row for row in server.setup.history_store.read()

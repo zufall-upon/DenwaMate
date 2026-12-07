@@ -150,14 +150,25 @@ function phoneAudioText(audio) {
   const n = value => Number.isInteger(value) && value >= 0;
   const w = audio.worker && typeof audio.worker === "object" && Object.values(audio.worker).every(n) ? audio.worker : null;
   const s = audio.wsl && typeof audio.wsl === "object" && Object.values(audio.wsl).every(n) ? audio.wsl : null;
+  const o = audio.output && typeof audio.output === "object" && Object.values(audio.output).every(n) ? audio.output : null;
   if (!w && !s) return "";
   const pct = (part, whole) => whole > 0 ? Math.round(100 * Math.max(0, part) / whole) + "%" : "不明";
   const lines = ["相手の声の受け取り（このPC内・20msフレーム）"], lost = [];
+  // The person cannot hear the far side: how much of the AI's voice the worker
+  // played to the phone, of what the reception sent (or what reached the worker).
+  let ai = "";
+  if (w) {
+    const sent = o && o.received > 0 ? o.received : w.output_played + w.output_expired;
+    const seconds = frames => (frames * 0.02).toFixed(1);
+    ai = `AIの声：再生 ${seconds(w.output_played)}秒／破棄 ${seconds(Math.max(0, sent - w.output_played))}秒（相手に届いた割合 ${pct(w.output_played, sent)}）`;
+    if (sent > 0 && w.output_played < 0.8 * sent) ai += "\n※AIの声の多くが相手に届いていない可能性があります。";
+  }
   if (w) {
     const heard = w.samples / 16000, streamed = w.stream_ms / 1000, made = Math.floor(w.samples / 320);
     lines.push(`Bluetoothから受信：${heard.toFixed(1)}秒分（音声処理 ${streamed.toFixed(1)}秒のうち）・受信の間隔 最大${w.read_gap_max_ms}ms（60ms以上空いた ${w.read_late}回）`);
     lines.push(`通話workerからWSLへ：送信 ${w.frames_sent}・送れず ${w.frames_refused}（作成 ${made}）・worker内の最大の遅れ ${w.frame_age_max_ms}ms`);
-    lines.push(`AIの声（WSLから）：再生 ${w.output_played}・期限切れで破棄 ${w.output_expired}`);
+    if (o) lines.push(`AIの声（受付→WSL）：受付から ${o.received}・通話workerへ送信 ${o.sent}・WSLで遅れて破棄 ${o.stale}・送れず ${o.dropped}`);
+    lines.push(`AIの声（通話worker）：再生 ${w.output_played}・遅れて破棄 ${w.output_expired}`);
     if (streamed > 0) lost.push("Bluetooth→通話worker " + pct(streamed - heard, streamed));
     if (made > 0) lost.push("通話worker " + pct(made - w.frames_sent, made));
     if (s && w.frames_sent > 0) lost.push("通話worker→WSL " + pct(w.frames_sent - s.received, w.frames_sent));
@@ -168,6 +179,7 @@ function phoneAudioText(audio) {
     if (s.received > 0) lost.push("WSL→受付 " + pct(s.received - s.sent, s.received));
   }
   if (lost.length) lines.splice(1, 0, "抜けた割合の目安：" + lost.join("・"));
+  if (ai) lines.splice(1, 0, ai);
   return lines.join("\n");
 }
 function receptionHistory() {

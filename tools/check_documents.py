@@ -239,7 +239,8 @@ allowed = EXPECTED | {
     "tools/windows_phone/AppxManifest.xml", "tools/windows_phone/Assets/Logo150.png", "tools/windows_phone/Assets/Logo44.png",
     "tools/windows_phone/Assets/StoreLogo.png", "tools/windows_phone/NormalRelay.cs", "tools/windows_phone/WorkerAlias.cs",
     "tools/windows_phone/activation_pipe.hpp", "tools/windows_phone/build_package.ps1", "tools/windows_phone/call_input.hpp",
-    "tools/windows_phone/check.ps1", "tools/windows_phone/check_exchange.py", "tools/windows_phone/check_headset_switch.py",
+    "tools/windows_phone/check.ps1", "tools/windows_phone/check_clock_slew.py", "tools/windows_phone/check_exchange.py",
+    "tools/windows_phone/check_headset_switch.py",
     "tools/windows_phone/check_peer.py", "tools/windows_phone/check_reception.py", "tools/windows_phone/closing.hpp",
     "tools/windows_phone/check_worker_update.ps1",
     # 最新版に更新する入口（テスト用のフォルダ）

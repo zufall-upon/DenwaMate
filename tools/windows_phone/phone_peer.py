@@ -86,11 +86,21 @@ class PhonePeer:
         # largest age when judged here, how many were 100 ms or older, and the
         # longest pause of this reader between two passes over the worker pipe.
         self.input_timing = {"age_max_ms": 0, "aged_100ms": 0, "loop_gap_max_ms": 0}
+        # The AI's voice on its way to the phone (counts only): frames from the
+        # reception, written to the worker, too old here, or not written
+        # (worker pipe full, or the caller already hung up).
+        self.output_counts = {"received": 0, "sent": 0, "stale": 0, "dropped": 0}
         self.media_outcome = None
 
     def note_media_outcome(self, outcome):
         # The worker's own media counts, kept even without a phone record.
         self.media_outcome = outcome if isinstance(outcome, dict) else None
+
+    def note_output_dropped(self):
+        # Called by the worker link for a counted frame it could not write.
+        if self.output_counts["sent"] > 0:
+            self.output_counts["sent"] -= 1
+        self.output_counts["dropped"] += 1
 
     def note_loop_gap(self, seconds):
         if math.isfinite(seconds) and seconds > 0:
@@ -207,11 +217,15 @@ class PhonePeer:
                 raise ValueError("invalid phone output")
             stamp, = struct.unpack("!d", message[:8])
             now = self.now()
+            self.output_counts["received"] += 1
             if 0 <= now - stamp <= .2:
                 # From the reception's clock to the raw clock, then the worker's tick.
                 expiry = clock.native + stamp + (self.raw() - now) + .2 - clock.latest
+                self.output_counts["sent"] += 1
                 if not enqueue(expiry, message[8:]):
                     raise ValueError("phone output unavailable")
+            else:
+                self.output_counts["stale"] += 1
             return
         command = json.loads(message)
         if command == {"type": "stopped"}:

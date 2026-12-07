@@ -1406,7 +1406,8 @@ class TrialSetup:
         outcome = (getattr(getattr(getattr(session, "owner", None), "retention", None), "outcome", None) or
                    getattr(peer, "media_outcome", None))
         summary = ReceptionHistory.phone_audio_summary(outcome, getattr(peer, "input_counts", None),
-                                                       getattr(peer, "input_timing", None))
+                                                       getattr(peer, "input_timing", None),
+                                                       getattr(peer, "output_counts", None))
         if summary is None:
             return
         recorded = False

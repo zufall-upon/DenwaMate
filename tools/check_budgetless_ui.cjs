@@ -70,6 +70,9 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   assert.match(shown.detail, /抜けた割合の目安：Bluetooth→通話worker 8%・通話worker 0%・通話worker→WSL 0%・WSL→受付 41%/);
   assert.match(shown.detail, /WSLで受信：3882・受付へ転送 2298・遅れて破棄 1581・時刻不整合 0・重複 3/);
   assert.match(shown.detail, /WSLの読み取りの空き 最大300ms/);
+  // The person cannot hear the far side: the AI's voice played to the phone comes first.
+  assert.match(shown.detail, /相手の声の受け取り（このPC内・20msフレーム）\nAIの声：再生 82\.0秒／破棄 0\.0秒（相手に届いた割合 100%）\n抜けた割合の目安/);
+  assert.doesNotMatch(shown.detail, /届いていない可能性/);
   // Without a saved history record or a confirmed channel end, the end stays unknown.
   context.setupResult = {...context.setupResult, history_saved: false};
   let unknown = vm.runInContext("phoneStatusView()", context);
@@ -1850,6 +1853,19 @@ const historyCoverageCheck = (async () => {
   assert.equal(audioEntry.children[0].textContent, "相手の声の受け取り（PC内の記録）");
   assert.match(audioEntry.children[1].textContent, /抜けた割合の目安：WSL→受付 41%/);
   assert.match(audioEntry.children[1].textContent, /WSLで受信：3882・受付へ転送 2298・遅れて破棄 1581/);
+  assert.doesNotMatch(audioEntry.children[1].textContent, /AIの声：/);  // No worker counts: nothing to say.
+  // The 12/07 13:47 call (v0.2.13): the reception sent 1634 AI frames, the worker played 54.
+  record.phone_audio = {version:2,
+    worker:{stream_ms:33040,samples:487680,reads:1016,read_gap_max_ms:56,read_late:0,frames_sent:1524,frames_refused:0,
+      frame_age_max_ms:56,output_played:54,output_expired:828},
+    wsl:{received:1524,sent:1520,stale:0,future:0,early:0,repeat:4,age_max_ms:73,aged_100ms:0,loop_gap_max_ms:6},
+    output:{received:1634,sent:1634,stale:0,dropped:0}};
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  const aiEntry = list.children[0].children[0].children.find(el => el.className === "history-phone-audio");
+  assert.match(aiEntry.children[1].textContent,
+    /AIの声：再生 1\.1秒／破棄 31\.6秒（相手に届いた割合 3%）\n※AIの声の多くが相手に届いていない可能性があります。/);
+  assert.match(aiEntry.children[1].textContent, /AIの声（受付→WSL）：受付から 1634・通話workerへ送信 1634/);
+  assert.match(aiEntry.children[1].textContent, /AIの声（通話worker）：再生 54・遅れて破棄 828/);
   delete record.phone_audio;
   console.log("PASS: coverage, history failure recovery and same-field confirmed-revision evidence.");
 })();

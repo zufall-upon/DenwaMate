@@ -46,14 +46,22 @@ class PhonePeerTest(unittest.TestCase):
         summary = ReceptionHistory.phone_audio_summary(
             decode_media_outcome(outcome_packet()),
             {"received": 3, "sent": 2, "stale": 1, "future": 0, "early": 0, "repeat": 0},
-            {"age_max_ms": 250, "aged_100ms": 2, "loop_gap_max_ms": 300})
+            {"age_max_ms": 250, "aged_100ms": 2, "loop_gap_max_ms": 300},
+            {"received": 1500, "sent": 1490, "stale": 4, "dropped": 6})
         ReceptionHistory._validate_phone_audio(summary)
         self.assertEqual((summary["worker"]["frames_sent"], summary["worker"]["samples"]), (1500, 480000))
         self.assertEqual((summary["wsl"]["stale"], summary["wsl"]["loop_gap_max_ms"]), (1, 300))
+        self.assertEqual((summary["version"], summary["output"]["received"], summary["output"]["dropped"]), (2, 1500, 6))
+        # Records of v0.2.12-v0.2.13 (version 1, no AI-voice part) stay valid.
+        ReceptionHistory._validate_phone_audio({k: summary[k] for k in ("worker", "wsl")} | {"version": 1})
+        ReceptionHistory._validate_phone_audio({**summary, "output": None})
         for bad in ({**summary, "extra": 1}, {**summary, "worker": None, "wsl": None},
                     {**summary, "worker": {**summary["worker"], "frames_sent": -1}},
                     {**summary, "wsl": {**summary["wsl"], "stale": True}},
-                    {**summary, "wsl": {**summary["wsl"], "audio": 1}}):
+                    {**summary, "wsl": {**summary["wsl"], "audio": 1}},
+                    {**summary, "output": {**summary["output"], "sent": -1}},
+                    {**summary, "version": 1}, {**summary, "version": True},
+                    {k: summary[k] for k in ("worker", "wsl")} | {"version": 2}):
             with self.assertRaises(ValueError):
                 ReceptionHistory._validate_phone_audio(bad)
         # An older worker outcome or missing reader counts are simply not kept.
@@ -106,6 +114,10 @@ class PhonePeerTest(unittest.TestCase):
         self.ws.recv.return_value = struct.pack("!d", 40.95) + bytes(320)
         self.peer.receive(self.clock, enqueue, closing)
         self.assertAlmostEqual(enqueue.call_args.args[0], 701.14)
+        # The AI's voice is counted on its way to the worker.
+        self.assertEqual(self.peer.output_counts, {"received": 2, "sent": 1, "stale": 1, "dropped": 0})
+        self.peer.note_output_dropped()
+        self.assertEqual(self.peer.output_counts, {"received": 2, "sent": 0, "stale": 1, "dropped": 1})
         token = "a"*32
         self.ws.recv.return_value = json.dumps({"type":"fixed-closing","token":token})
         self.peer.receive(self.clock, enqueue, closing)
@@ -357,6 +369,8 @@ class PhonePeerTest(unittest.TestCase):
                 self.assertEqual(exchange(peer, reader, writer, time.monotonic()+2), "stopped")
             self.assertEqual(os.read(native_in, 512), b"S")
             peer.remote_ended.assert_called_once_with()
+            # The frame refused by the full pipe and the one after the end are counted.
+            self.assertEqual(peer.note_output_dropped.call_count, 2)
         finally:
             os.close(native_out)
             os.close(native_in)

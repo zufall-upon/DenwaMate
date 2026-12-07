@@ -336,9 +336,12 @@ class ReceptionHistory:
                           'frames_refused', 'frame_age_max_ms', 'output_played', 'output_expired')
     PHONE_AUDIO_WSL = ('received', 'sent', 'stale', 'future', 'early', 'repeat',
                        'age_max_ms', 'aged_100ms', 'loop_gap_max_ms')
+    # Version 2 adds the AI's voice on its way to the phone through WSL: frames
+    # from the reception, written to the worker, too old, or not written.
+    PHONE_AUDIO_OUTPUT = ('received', 'sent', 'stale', 'dropped')
 
     @staticmethod
-    def phone_audio_summary(outcome, counts, timing):
+    def phone_audio_summary(outcome, counts, timing, output=None):
         """Durable phone audio counts from the worker outcome and the WSL reader, or None."""
         def pick(source, names):
             if not isinstance(source, dict):
@@ -353,14 +356,19 @@ class ReceptionHistory:
                    ReceptionHistory.PHONE_AUDIO_WSL) if isinstance(counts, dict) and isinstance(timing, dict) else None
         if worker is None and wsl is None:
             return None
-        return {'version': 1, 'worker': worker, 'wsl': wsl}
+        return {'version': 2, 'worker': worker, 'wsl': wsl,
+                'output': pick(output, ReceptionHistory.PHONE_AUDIO_OUTPUT)}
 
     @staticmethod
     def _validate_phone_audio(value):
-        if not isinstance(value, dict) or set(value) != {'version', 'worker', 'wsl'} or value['version'] != 1:
+        # Version 1 (v0.2.12-v0.2.13 records) has no output part.
+        if (not isinstance(value, dict) or type(value.get('version')) is not int or
+                (value['version'], set(value)) not in ((1, {'version', 'worker', 'wsl'}),
+                                                           (2, {'version', 'worker', 'wsl', 'output'}))):
             raise ValueError('invalid phone audio record')
-        for part, names in (('worker', ReceptionHistory.PHONE_AUDIO_WORKER), ('wsl', ReceptionHistory.PHONE_AUDIO_WSL)):
-            item = value[part]
+        for part, names in (('worker', ReceptionHistory.PHONE_AUDIO_WORKER), ('wsl', ReceptionHistory.PHONE_AUDIO_WSL),
+                            ('output', ReceptionHistory.PHONE_AUDIO_OUTPUT)):
+            item = value.get(part)
             if item is None:
                 continue
             if (not isinstance(item, dict) or set(item) != set(names) or
