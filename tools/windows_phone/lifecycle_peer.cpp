@@ -166,10 +166,15 @@ int main(int argc,char** argv) {
         link.settle(true);
         return call.ends?99:20;
     }
-    if(std::string(argv[1])=="paced-reply"){
-        // Paced like the phone pins: every 30 ms one 480-sample capture packet
-        // and one render packet (16 kHz), for 8 s; then the caller hangs up and
-        // the media outcome reports the AI frames played and dropped.
+    if(std::string(argv[1])=="paced-reply" || std::string(argv[1])=="paced-reply-slow"){
+        // Paced like the phone pins: one 480-sample capture packet and one
+        // render packet (16 kHz) every 30 ms, or every 35 ms as the real pins
+        // complete them (85.7% of real time on every measured call), for 8 s;
+        // then the caller hangs up and the media outcome reports the AI frames
+        // played, dropped and skipped. Standard error gets the voiced AI audio
+        // rendered, in 20 ms frames.
+        const long long period_ms=std::string(argv[1])=="paced-reply-slow"?35:30;
+        unsigned long long voiced=0;
         WorkerLink link(GetStdHandle(STD_INPUT_HANDLE),GetStdHandle(STD_OUTPUT_HANDLE),nullptr);
         if(!link.handshake()||!link.idle_route(true)||!link.accepted()||!link.output_ready())return 8;
         CallInput input([]{return true;},[&](double first,auto const& f){return link.capture(first,f);});
@@ -180,15 +185,16 @@ int main(int argc,char** argv) {
         if(!timer)return 21;
         LARGE_INTEGER frequency{},start{},now{};
         QueryPerformanceFrequency(&frequency);QueryPerformanceCounter(&start);
-        constexpr int packets=267;
+        const int packets=static_cast<int>(8000/period_ms);
         for(int packet=0;packet<packets;++packet){
             std::array<int16_t,480> samples{};
             for(size_t j=0;j<samples.size();++j)samples[j]=static_cast<int16_t>(
                 9000*std::sin(6.283185307179586*530*(packet*480+j)/16000.));
             if(!input.receive(samples.data(),samples.size())){CloseHandle(timer);return 9;}
             if(!output.fill(samples.data(),samples.size())){CloseHandle(timer);return 10;}
+            for(auto s:samples)voiced+=s>1000?1:0;
             if(!closing.render(samples.data(),samples.size())){CloseHandle(timer);return 16;}
-            const long long due=start.QuadPart+(packet+1LL)*frequency.QuadPart*30/1000;
+            const long long due=start.QuadPart+(packet+1LL)*frequency.QuadPart*period_ms/1000;
             QueryPerformanceCounter(&now);
             if(due>now.QuadPart){
                 LARGE_INTEGER relative{};relative.QuadPart=-((due-now.QuadPart)*10000000/frequency.QuadPart);
@@ -200,7 +206,8 @@ int main(int argc,char** argv) {
         link.output_effects.normal_duration=true;
         link.media_seen=3;link.media_audio=3;
         hf_incoming::media::Result r{};r.stage="stream";r.status="authorization-stopped";
-        link.media_outcome(r,packets*30);
+        link.media_outcome(r,packets*period_ms);
+        std::fprintf(stderr,"voiced_frames=%llu\n",voiced/320);std::fflush(stderr);
         SyntheticCall call{"gone"};
         link.settle_call=[&](bool failed){return failed?observe_failed_call(call):end_retained_call(call);};
         if(!link.await_stop(30000))return 19;

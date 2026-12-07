@@ -44,7 +44,10 @@ CLEANUP_WAIT_SECONDS = 50
 READ_CHUNK = 65536
 DRAIN_MESSAGES = 64
 # Whole messages the worker can still send after it answered the call.
-_LATE_SIZES = {b"A": 328, b"K": 33, b"O": 136, b"M": 61, b"R": 0, b"X": 0, b"U": 1}
+_LATE_SIZES = {b"A": 328, b"K": 33, b"M": 61, b"R": 0, b"X": 0, b"U": 1}
+# O (media outcome) body by its first byte, the version: 4 from workers 0.0.4.0
+# and 0.0.5.0, 5 from 0.0.6.0 (AI frames trimmed, left unread, oldest played).
+OUTCOME_SIZES = {4: 136, 5: 148}
 # What the worker saw of the answered call after a failed reception (native
 # HangUp). A failed reception never ends the call: the pinned worker reports
 # 2, 5 or 6. 1, 3 and 4 name older outcomes and are only displayed.
@@ -95,7 +98,7 @@ def decode_media_detail(packet):
 
 def decode_media_outcome(packet):
     """Post-readiness native media end: numbers and fixed code literals only."""
-    if len(packet) != 136:
+    if not packet or OUTCOME_SIZES.get(packet[0]) != len(packet):
         raise ValueError("invalid native media outcome length")
     version, seen, audio, reserved, error, reads, writes, samples, elapsed = struct.unpack("<BBBBIIIII", packet[:24])
     step, status = packet[24:48].rstrip(b"\0"), packet[48:72].rstrip(b"\0")
@@ -105,10 +108,17 @@ def decode_media_outcome(packet):
     # frame age at write, and AI frames played or dropped as expired by the worker.
     read_gap_ms, read_late, frames_sent, frames_refused, frame_age_ms, played, expired = struct.unpack(
         "<7I", packet[108:136])
-    if (version != 4 or reserved or seen > 5 or audio > 3 or
+    if (reserved or seen > 5 or audio > 3 or
             any(re.fullmatch(rb"[A-Za-z0-9_-]*", s) is None for s in (step, status))):
         raise ValueError("invalid native media outcome")
-    return {"version": 4, "media_step": step.decode(), "media_status": status.decode(), "media_error": error,
+    # v5: quiet AI frames skipped to keep the delay down (the phone pins take
+    # fewer samples than real time), AI frames still unread in the pipe when
+    # this outcome was written, and the largest delay of a played AI frame.
+    extra = {}
+    if version == 5:
+        trimmed, left, age_ms = struct.unpack("<3I", packet[136:148])
+        extra = {"output_trimmed": trimmed, "output_left": left, "output_age_max_ms": age_ms}
+    return {"version": version, **extra, "media_step": step.decode(), "media_status": status.decode(), "media_error": error,
             "reads": reads, "writes": writes, "samples": samples, "elapsed_ms": elapsed,
             "loops": loops, "wait_ms": wait_ms, "auth_ms": auth_ms, "receive_ms": receive_ms, "render_ms": render_ms,
             "write_completed_bytes": completed_bytes, "stream_ms": stream_ms,
@@ -127,7 +137,12 @@ def late_outcome(buffer, hangup=None):
     """
     outcome = None
     while buffer:
-        size = _LATE_SIZES.get(bytes(buffer[:1]))
+        if buffer[:1] == b"O":
+            if len(buffer) < 2:
+                break
+            size = OUTCOME_SIZES.get(buffer[1])
+        else:
+            size = _LATE_SIZES.get(bytes(buffer[:1]))
         if size is None:
             return outcome, False
         if len(buffer) < size + 1:
@@ -387,7 +402,11 @@ def _exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_second
                     # Native media ended after output readiness. The worker now
                     # waits for S. A positively ended call is the caller hanging
                     # up: let the reception finish normally instead of a fault.
-                    outcome = decode_media_outcome(body(136, min(deadline, now()+2)))
+                    until = min(deadline, now()+2)
+                    version = read(1, until)
+                    if version[0] not in OUTCOME_SIZES:
+                        raise ValueError("invalid native media outcome")
+                    outcome = decode_media_outcome(version + body(OUTCOME_SIZES[version[0]] - 1, until))
                     if retention is not None:
                         retention.pending_outcome = outcome
                     keep = getattr(peer, "note_media_outcome", None)

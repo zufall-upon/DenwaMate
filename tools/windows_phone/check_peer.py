@@ -20,6 +20,11 @@ def outcome_packet():
             + struct.pack("<7I", 65, 3, 1500, 0, 48, 1400, 7))
 
 
+def outcome_packet_v5():
+    # Worker 0.0.6.0: quiet AI frames skipped, frames left unread, longest wait.
+    return b"\5" + outcome_packet()[1:] + struct.pack("<3I", 210, 173, 180)
+
+
 class PhonePeerTest(unittest.TestCase):
     def test_media_outcome_v4(self):
         packet = outcome_packet()
@@ -35,10 +40,14 @@ class PhonePeerTest(unittest.TestCase):
                           result["frames_refused"], result["frame_age_max_ms"],
                           result["output_played"], result["output_expired"]), (65, 3, 1500, 0, 48, 1400, 7))
         # No silent acceptance of an old, truncated or extended packet.
-        for bad in (packet[:108], packet[:-1], packet + b"\0", b"\3" + packet[1:]):
+        for bad in (packet[:108], packet[:-1], packet + b"\0", b"\3" + packet[1:],
+                    b"\5" + packet[1:], outcome_packet_v5()[:-1], b"\4" + outcome_packet_v5()[1:]):
             with self.subTest(length=len(bad), version=bad[0]):
                 with self.assertRaises(ValueError):
                     decode_media_outcome(bad)
+        result = decode_media_outcome(outcome_packet_v5())
+        self.assertEqual((result["version"], result["output_played"], result["output_trimmed"],
+                          result["output_left"], result["output_age_max_ms"]), (5, 1400, 210, 173, 180))
 
     def test_phone_audio_history_record(self):
         # Counts kept with the call's history record: numbers only, both parts checked.
@@ -64,6 +73,16 @@ class PhonePeerTest(unittest.TestCase):
                     {k: summary[k] for k in ("worker", "wsl")} | {"version": 2}):
             with self.assertRaises(ValueError):
                 ReceptionHistory._validate_phone_audio(bad)
+        # Worker 0.0.6.0 adds the skipped, unread and longest-wait AI counts.
+        v5 = ReceptionHistory.phone_audio_summary(
+            decode_media_outcome(outcome_packet_v5()), {"received": 3, "sent": 2, "stale": 1, "future": 0, "early": 0,
+                                                        "repeat": 0},
+            {"age_max_ms": 250, "aged_100ms": 2, "loop_gap_max_ms": 300},
+            {"received": 1574, "sent": 1574, "stale": 0, "dropped": 0})
+        ReceptionHistory._validate_phone_audio(v5)
+        self.assertEqual((v5["worker"]["output_trimmed"], v5["worker"]["output_left"]), (210, 173))
+        with self.assertRaises(ValueError):
+            ReceptionHistory._validate_phone_audio({**v5, "worker": {**v5["worker"], "output_left": None}})
         # An older worker outcome or missing reader counts are simply not kept.
         self.assertIsNone(ReceptionHistory.phone_audio_summary({"version": 3}, None, None))
 
@@ -279,6 +298,14 @@ class PhonePeerTest(unittest.TestCase):
         self.assertEqual(outcome["version"], 4)
         self.assertEqual(bytes(buffer), frame[:10])
         self.assertEqual(late_outcome(bytearray(b"?" + frame)), (None, False))
+        # Worker 0.0.6.0's longer outcome, and an unknown outcome version.
+        v5 = outcome_packet_v5()
+        buffer = bytearray(b"O" + v5 + frame[:10])
+        outcome, parsable = late_outcome(buffer)
+        self.assertEqual((outcome["version"], outcome["output_left"], bytes(buffer)), (5, 173, frame[:10]))
+        self.assertEqual(late_outcome(bytearray(b"O\6" + v5[1:])), (None, False))
+        buffer = bytearray(b"O")
+        self.assertEqual(late_outcome(buffer), (None, True))  # The version byte has not arrived yet.
         child = Mock()
         child.poll.return_value = None
         child.phone_retention = Mock(pending_outcome=None)

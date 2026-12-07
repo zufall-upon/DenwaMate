@@ -90,8 +90,11 @@ public:
     // Phone audio accounting for the media outcome: counts only, no audio.
     // sent/refused: 20 ms caller frames written to WSL or not; age: the oldest
     // frame (first sample to write); played/expired: AI frames from WSL
-    // (expired: dropped as too old, or as surplus beyond the bounded delay).
+    // (expired: dropped as older than the 200 ms expiry).
     uint64_t frames_sent=0,frames_refused=0,frame_age_max_ms=0,output_played=0,output_expired=0;
+    // trimmed: quiet AI frames skipped to keep the delay down; age: the longest
+    // a played AI frame waited since the reception produced it.
+    uint64_t output_trimmed=0,output_age_max_ms=0;
     bool handshake(){
         DWORD nonblocking=PIPE_NOWAIT;
         if(GetFileType(in_)!=FILE_TYPE_PIPE || GetFileType(out_)!=FILE_TYPE_PIPE ||
@@ -218,7 +221,7 @@ public:
     // After R only: why the native media session ended. Fixed literals and counts.
     void media_outcome(hf_incoming::media::Result const& r,uint64_t elapsed_ms) noexcept{
         if(!ready_ || !output_effects.normal_duration)return;
-        std::array<unsigned char,137> p{'O',4,
+        std::array<unsigned char,149> p{'O',5,
             static_cast<unsigned char>(media_seen.value_or(0)),static_cast<unsigned char>(media_audio.value_or(0)),0};
         auto put=[&](size_t at,uint64_t v){
             auto x=static_cast<uint32_t>((std::min)(v,uint64_t{0xffffffffu}));
@@ -239,6 +242,11 @@ public:
         put(109,r.read_gap_max_us/1000);put(113,r.read_late);
         put(117,frames_sent);put(121,frames_refused);put(125,frame_age_max_ms);
         put(129,output_played);put(133,output_expired);
+        // v5: quiet AI frames skipped, AI frames still unread in the pipe now
+        // (they arrived after the phone audio stopped), and the longest wait.
+        DWORD queued=0;
+        if(!PeekNamedPipe(in_,nullptr,0,nullptr,&queued,nullptr))queued=0;
+        put(137,output_trimmed);put(141,queued/329);put(145,output_age_max_ms);
         DWORD wrote=0;
         if(!owner_live())return;
         (void)WriteFile(out_,p.data(),static_cast<DWORD>(p.size()),&wrote,nullptr);
@@ -252,16 +260,23 @@ public:
         if(!write(p.data(),329)){++frames_refused;return false;}
         ++frames_sent;return true;
     }
-    // AI frames queued in the pipe beyond the one taken and this many more
-    // (about 60 ms) are dropped, oldest first. The phone pins consume exactly
-    // real time, and WSL sends exactly real time, so a queue built by any stall
-    // (an underrun of this pull) never shrinks by itself: on the 12/07 v0.2.13
-    // call the delay grew past the expiry within a second.
-    static constexpr DWORD OutputQueueFrames=3;
+    // The phone's render pin takes the AI's voice slower than real time: 30 ms
+    // of PCM per 35 ms on every measured call (85.6-86.1% of the stream), while
+    // WSL sends 50 frames a second. A larger queue only delays the loss, so the
+    // voice is shortened where it is quiet: while a frame has waited longer
+    // than OutputTargetDelay since the reception produced it, quiet frames
+    // (silence between words and while the AI listens) are skipped. Voiced
+    // frames are played until the 200 ms expiry. On the 12/07 14:15 call the
+    // AI frames that arrived while the pins ran were 1401; 1205 played (86%).
+    static constexpr double OutputTargetDelay=.06;
+    static constexpr int OutputQuietLevel=64;
+    static bool quiet(CallInput::Frame const& f){
+        for(auto s:f)if(s>OutputQuietLevel || s<-OutputQuietLevel)return false;
+        return true;
+    }
     template<class Closing> Reply pull(CallInput::Frame& f,Closing closing){
-        // An expired or surplus frame is skipped for the next one, not answered
-        // with silence: one skipped frame per render packet consumed fewer frames
-        // (33 a second) than WSL sends (50), so every later frame expired too.
+        // A skipped frame is followed by the next one, not by silence: one
+        // skipped frame per render packet took fewer frames than WSL sends.
         for(;;){
             if(!ready_||stopped_)return Reply::stopped;
             DWORD n=0;
@@ -280,7 +295,11 @@ public:
                 stopped_=true;return Reply::stopped;
             }
             double t=tick();
-            if(expiry<t || expiry>t+.201 || n>=329*(OutputQueueFrames+2)){++output_expired;continue;}
+            if(expiry<t || expiry>t+.201){++output_expired;continue;}
+            // Time since the reception produced the frame (its expiry minus 200 ms).
+            const double waited=(std::max)(0.,t-(expiry-.2));
+            if(waited>OutputTargetDelay && quiet(f)){++output_trimmed;continue;}
+            output_age_max_ms=(std::max)(output_age_max_ms,static_cast<uint64_t>(waited*1000));
             ++output_played;
             return Reply::available;
         }

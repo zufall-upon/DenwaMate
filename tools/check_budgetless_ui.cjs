@@ -1863,9 +1863,28 @@ const historyCoverageCheck = (async () => {
   vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
   const aiEntry = list.children[0].children[0].children.find(el => el.className === "history-phone-audio");
   assert.match(aiEntry.children[1].textContent,
-    /AIの声：再生 1\.1秒／破棄 31\.6秒（相手に届いた割合 3%）\n※AIの声の多くが相手に届いていない可能性があります。/);
+    /AIの声：再生 1\.1秒／破棄 16\.6秒（相手に届いた割合 6%）\n※AIの声の多くが相手に届いていない可能性があります。/);
+  assert.match(aiEntry.children[1].textContent,
+    /AIの声の数え合わせ：受付から 1634 ＝ 再生 54・遅れて破棄 828・WSLで破棄 0・通話の音声が止まった後に届いた分 752\n/);
   assert.match(aiEntry.children[1].textContent, /AIの声（受付→WSL）：受付から 1634・通話workerへ送信 1634/);
-  assert.match(aiEntry.children[1].textContent, /AIの声（通話worker）：再生 54・遅れて破棄 828/);
+  assert.match(aiEntry.children[1].textContent, /AIの声（通話worker）：再生 54・遅れて破棄 828\n/);
+  // The 12/07 14:15 call (v0.2.14): seconds and share from the same frame counts.
+  record.phone_audio = {...record.phone_audio,
+    worker: {...record.phone_audio.worker, output_played: 1205, output_expired: 196},
+    output: {received: 1574, sent: 1574, stale: 0, dropped: 0}};
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  let shownAi = list.children[0].children[0].children.find(el => el.className === "history-phone-audio").children[1].textContent;
+  assert.match(shownAi, /AIの声：再生 24\.1秒／破棄 3\.9秒（相手に届いた割合 86%）\n※AIの声の一部が相手に届いていない可能性があります。/);
+  assert.match(shownAi, /受付から 1574 ＝ 再生 1205・遅れて破棄 196・WSLで破棄 0・通話の音声が止まった後に届いた分 173\n/);
+  // Worker 0.0.6.0 counts the quiet frames it skipped and the frames left unread.
+  record.phone_audio = {...record.phone_audio,
+    worker: {...record.phone_audio.worker, output_played: 1380, output_expired: 10, output_trimmed: 9, output_left: 173,
+      output_age_max_ms: 190}};
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  shownAi = list.children[0].children[0].children.find(el => el.className === "history-phone-audio").children[1].textContent;
+  assert.match(shownAi, /AIの声：再生 27\.6秒／破棄 0\.2秒（相手に届いた割合 99%）\nAIの声の数え合わせ/);
+  assert.match(shownAi, /受付から 1574 ＝ 再生 1380・遅れて破棄 10・遅れを縮めるため詰めた無音 9・WSLで破棄 0・通話の音声が止まった後に届いた分 173・その他 2\n/);
+  assert.match(shownAi, /AIの声（通話worker）：再生 1380・遅れて破棄 10・詰めた無音 9・再生した声の最大の遅れ 190ms/);
   delete record.phone_audio;
   console.log("PASS: coverage, history failure recovery and same-field confirmed-revision evidence.");
 })();

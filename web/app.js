@@ -155,20 +155,32 @@ function phoneAudioText(audio) {
   const pct = (part, whole) => whole > 0 ? Math.round(100 * Math.max(0, part) / whole) + "%" : "不明";
   const lines = ["相手の声の受け取り（このPC内・20msフレーム）"], lost = [];
   // The person cannot hear the far side: how much of the AI's voice the worker
-  // played to the phone, of what the reception sent (or what reached the worker).
+  // played to the phone, of the frames it took while the phone audio ran
+  // (played or dropped as late). Quiet frames skipped to shorten the delay and
+  // frames that came after the phone audio stopped are listed, not counted.
   let ai = "";
   if (w) {
-    const sent = o && o.received > 0 ? o.received : w.output_played + w.output_expired;
-    const seconds = frames => (frames * 0.02).toFixed(1);
-    ai = `AIの声：再生 ${seconds(w.output_played)}秒／破棄 ${seconds(Math.max(0, sent - w.output_played))}秒（相手に届いた割合 ${pct(w.output_played, sent)}）`;
-    if (sent > 0 && w.output_played < 0.8 * sent) ai += "\n※AIの声の多くが相手に届いていない可能性があります。";
+    const seconds = frames => (frames * 0.02).toFixed(1), taken = w.output_played + w.output_expired;
+    ai = `AIの声：再生 ${seconds(w.output_played)}秒／破棄 ${seconds(w.output_expired)}秒（相手に届いた割合 ${pct(w.output_played, taken)}）`;
+    if (taken > 0 && w.output_played < 0.8 * taken) ai += "\n※AIの声の多くが相手に届いていない可能性があります。";
+    else if (taken > 0 && w.output_played < 0.95 * taken) ai += "\n※AIの声の一部が相手に届いていない可能性があります。";
+    const trimmed = n(w.output_trimmed) ? w.output_trimmed : 0;
+    if (o) {
+      const known = w.output_played + w.output_expired + trimmed + o.stale + o.dropped;
+      const after = n(w.output_left) ? w.output_left : Math.max(0, o.received - known);
+      const rest = o.received - known - after;
+      ai += `\nAIの声の数え合わせ：受付から ${o.received} ＝ 再生 ${w.output_played}・遅れて破棄 ${w.output_expired}` +
+        (n(w.output_trimmed) ? `・遅れを縮めるため詰めた無音 ${trimmed}` : "") +
+        `・WSLで破棄 ${o.stale + o.dropped}・通話の音声が止まった後に届いた分 ${after}` + (rest ? `・その他 ${rest}` : "");
+    }
   }
   if (w) {
     const heard = w.samples / 16000, streamed = w.stream_ms / 1000, made = Math.floor(w.samples / 320);
     lines.push(`Bluetoothから受信：${heard.toFixed(1)}秒分（音声処理 ${streamed.toFixed(1)}秒のうち）・受信の間隔 最大${w.read_gap_max_ms}ms（60ms以上空いた ${w.read_late}回）`);
     lines.push(`通話workerからWSLへ：送信 ${w.frames_sent}・送れず ${w.frames_refused}（作成 ${made}）・worker内の最大の遅れ ${w.frame_age_max_ms}ms`);
     if (o) lines.push(`AIの声（受付→WSL）：受付から ${o.received}・通話workerへ送信 ${o.sent}・WSLで遅れて破棄 ${o.stale}・送れず ${o.dropped}`);
-    lines.push(`AIの声（通話worker）：再生 ${w.output_played}・遅れて破棄 ${w.output_expired}`);
+    lines.push(`AIの声（通話worker）：再生 ${w.output_played}・遅れて破棄 ${w.output_expired}` +
+      (n(w.output_trimmed) ? `・詰めた無音 ${w.output_trimmed}・再生した声の最大の遅れ ${w.output_age_max_ms}ms` : ""));
     if (streamed > 0) lost.push("Bluetooth→通話worker " + pct(streamed - heard, streamed));
     if (made > 0) lost.push("通話worker " + pct(made - w.frames_sent, made));
     if (s && w.frames_sent > 0) lost.push("通話worker→WSL " + pct(w.frames_sent - s.received, w.frames_sent));
