@@ -774,6 +774,14 @@ class TrialSetup:
             raise ValueError("explicit confirmation required")
         normal_user = budget_mode == api_budget.BROWSER_USER_OPERATION
         normal_phone = phone and self.connector is None
+        if (normal_phone or normal_user) and self.connector is None:
+            # Since v0.2.18 the text proxy can be used during any AI-answered
+            # call: it is offered whenever this OpenAI setup supports it, not
+            # chosen beforehand. Nothing is sent or charged unless the person
+            # sends an instruction; the standby/call consent covers that charge.
+            # A browser value (including saved settings of older versions) no
+            # longer decides it.
+            private_proxy = provider == "openai" and backend == "responses" and backend_model == "gpt-6-luna"
         if normal_user and (data["elapsed"], data["usage"]) != (0, 0):
             raise ValueError("normal browser calls require user-controlled timing")
         for field in ("elapsed", "usage"):
@@ -1092,9 +1100,10 @@ class TrialSetup:
                     return
             if not self._run(copy.copy(args), KeyInput(armed_key), connector, *options, repeat_phone=True):
                 return
-            # Standing permission to answer again is not permission to open
-            # another private sideband or charge for private instructions.
-            args.incoming_private_proxy = False
+            # Since v0.2.18 the text proxy is offered in every answered call of
+            # this standby: its sending and charge are part of the standby's
+            # consent, and each call has its own private budget. It never opens
+            # a private sideband (phone calls review text only).
 
     def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None, personal=False, captured_mode=None, *, repeat_phone=False):
         managed = getattr(args, "incoming_managed_audio", False) is True
@@ -1205,6 +1214,7 @@ class TrialSetup:
                            'observer': observe, 'history_store': self.history_store}
                 if phone_factory is not None:
                     session = self.phone_session
+                    connected = []
                     def phone_connector(**kw):
                         nonlocal budget_run_id, private_budget
                         with self.lock:
@@ -1212,8 +1222,18 @@ class TrialSetup:
                                     self.phone_session is not session or self.phone_active_owner is None or
                                     self.stop_event is not call_stop or self.phone_worker_factory is not phone_factory):
                                 raise ValueError("stale phone connection")
-                            session.claim_connection()
-                            if phone_ledger is not None:
+                            if connected:
+                                # The call's one replacement Live connection (its first
+                                # session became unusable): the same claimed call, usage
+                                # record and private budget, never a new admission.
+                                if (len(connected) != 1 or not session.connection_claimed or
+                                        session.finished.is_set() or session.stopping.is_set()):
+                                    raise ValueError("phone replacement connection unavailable")
+                                connected.append(True)
+                            else:
+                                session.claim_connection()
+                                connected.append(True)
+                            if phone_ledger is not None and len(connected) == 1:
                                 budget_run_id = phone_ledger.reserve_phone_connection(args)
                                 if args.incoming_private_proxy:
                                     private_budget = api_budget.PrivateResponsesBudget(
@@ -1379,7 +1399,8 @@ class TrialSetup:
                     visible.get("owned_pbx_stopped") is True and visible.get("channel_end_confirmed") is True and
                     visible.get("reason") in {"reception-complete", "no-response", "remote-end", "channel-ended"}):
                 self.current = self.result = None
-                self.phone_proxy_selected = False
+                # The next call of this standby is offered the proxy too (v0.2.18).
+                self.phone_proxy_selected = bool(getattr(args, "incoming_private_proxy", False))
                 self.phone_capability = secrets.token_urlsafe(32)
                 self.stop_event = threading.Event()
                 self.phase = "starting"

@@ -2986,6 +2986,8 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             for adapter in list(adapters):
                 if result.get('cleanup_running'):
                     break
+                if getattr(adapter, 'retired_by_reconnect', False):
+                    continue  # Lost; LiveMediaPeer already tried to close it.
                 if not adapter.finalized and adapter.state in {"new", "starting", "active"}:
                     if short:
                         closed = threading.Event()
@@ -3007,8 +3009,11 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             result["backend_usage"] = [item for adapter in adapters for item in adapter.backend_usage]
             adapter = adapters[0]
             result["structured_reception"] = "responses" if adapter.delegation_mode == "responses" else "not-connected-client-mode"
-            result["finalization"] = ("closed" if all(a.finalized for a in adapters) and not result.get('cleanup_running')
-                                      else "unconfirmed")
+            # A session replaced after its connection was lost cannot confirm its
+            # own close; the call's finalization is that of the session in use.
+            result["finalization"] = ("closed" if adapters[-1].finalized and
+                                      all(a.finalized or getattr(a, 'retired_by_reconnect', False) for a in adapters)
+                                      and not result.get('cleanup_running') else "unconfirmed")
             if capture_dir is not None:
                 captured = adapter.short_output_capture()
                 result["diagnostic_audio"] = {"saved": False, "pcmu_bytes": len(captured[0]) if captured else 0,

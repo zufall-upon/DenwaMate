@@ -997,6 +997,9 @@ class LiveMediaPeer:
                     except Exception:
                         pass
                     return False
+                # Its connection was lost or its session ended: its own close is
+                # not awaited by the call's finalization (its usage stays unknown).
+                failed.retired_by_reconnect = True
                 self.retired_ais.append(failed)
                 self.ai = new
                 self.transport = new.transport

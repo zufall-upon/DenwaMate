@@ -134,7 +134,9 @@ class Element {
     this.hidden = /\bhidden\b/.test(attributes);
     this.dataset = {};
     this.style = {};
-    this.classList = {toggle() {}, add() {}, remove() {}};
+    const classes = new Set();
+    this.classList = {toggle(name, force) { (force ?? !classes.has(name)) ? classes.add(name) : classes.delete(name); },
+      add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); }};
     this.listeners = {};
     this.textContent = "";
   }
@@ -208,7 +210,7 @@ assert.doesNotMatch(html, /2026年11月16日23時59分59秒（日本時間）/);
 // separate charge instead of the retired "not ready yet" note.
 assert.doesNotMatch(html, /実電話の接続・着信受付はまだ準備中/);
 assert.match(html, /電話専用の同意.*本人が出なかった着信だけ.*音声の送り先.*別にかかる料金/s);
-assert.match(html, /相手に届けることと、別に料金がかかることに同意します/);
+assert.match(html, /相手に届けることと、別に料金がかかること（通話中に文字で代弁を頼んだときの送信と料金を含む）に同意します/);
 assert.match(html, /保存された結果は履歴で見られます/);
 assert.match(html, /開始前に利用条件と費用を確認/);
 assert.match(html, /マイク音声はOpenAIのLiveへ.*受付処理に必要な会話文字はResponsesへ送信/);
@@ -218,7 +220,10 @@ assert(html.indexOf('id="call-panel"') < html.indexOf('class="conversation-and-i
   html.indexOf('id="private-proxy"') < html.indexOf('id="conversation"'),
   "private controls must remain beside conversation, inside the call panel, not in settings");
 const privatePanel = html.match(/<section id="private-proxy"[\s\S]*?<\/section>/)[0];
-assert.match(privatePanel, /外部に送信.*追加料金/);
+// v0.2.18: shown in the panel before anything is sent, every call.
+assert.match(privatePanel, /id="private-proxy-cost"[^>]*>送ると、この内容と必要な会話文字がOpenAI（Responses）へ送られ、別に料金がかかります/);
+assert.match(privatePanel, /本人からAIへの非公開メモ[\s\S]*相手に伝えたいこと・伝えないでほしいこと[\s\S]*指示を送る[\s\S]*指示を取り消す/);
+for (const retired of ["wizard-proxy", "beginner-proxy\"", "phone-proxy\"", "次の1通話"]) assert(!html.includes(retired), retired);
 assert.match(privatePanel, /本人の原文は通話中のAIに渡さず/);
 assert.match(privatePanel, /未送出.*送信済み処理の取消は確認できず.*送出済み音声は取り消せません/);
 assert.doesNotMatch(privatePanel, /試作|観測用接続/);
@@ -1176,11 +1181,40 @@ control.receive({...callStatus,private_proxy:{selected:true,available:true,revis
 assert.equal($("private-proxy-staged").hidden, true);
 assert.doesNotMatch($("private-proxy-staged").textContent, /fixture A/);
 $("private-proxy-input").value = "fixture B"; $("private-proxy-input").oninput();
+// v0.2.18: the charge is shown in the panel before anything is sent, and the
+// first send from this browser asks once; only the second press sends.
+assert.match($("private-proxy-cost").textContent, /^送ると、この内容と必要な会話文字がOpenAI（Responses）へ送られ、別に料金がかかります/);
+assert.equal($("private-proxy-send").textContent, "指示を送る");
+const sentBeforeConfirm = control.sent.length;
+$("private-proxy-send").click();
+assert.equal(control.sent.length, sentBeforeConfirm, "the first press only shows the charge");
+assert.equal($("private-proxy-send").textContent, "料金に同意して送る");
+assert.match($("private-proxy-cost").textContent, /^初回だけ確認します。送ると.*OpenAI（Responses）へ送られ、別に料金がかかります/);
+assert.equal($("private-proxy-cost").classList.contains("confirming"), true);
 $("private-proxy-send").click();
 assert.equal(control.sent.at(-1).action, "proxy-send");
+assert.equal($("private-proxy-cost").classList.contains("confirming"), false);
 assert.equal(control.sent.at(-1).revision, 2);
 assert.equal(control.sent.at(-1).text, "fixture B");
 control.receive({type:"result",ok:true});
+{
+  // v0.2.18: the panel needs no choice before the call. A call that cannot
+  // offer it says why in one line: Gemini, or a setup without Responses.
+  control.receive(callStatus);
+  assert.equal($("private-proxy").hidden, false);
+  assert.equal($("private-proxy-input").disabled, false);
+  const unavailable = {...callStatus,
+    private_proxy:{selected:false,available:false,revision:null,state:"unavailable",uncertain:false}};
+  $("api-provider").value = "gemini";
+  control.receive(unavailable);
+  assert.equal($("private-proxy").hidden, true);
+  assert.match($("journey-next").textContent, /Geminiでは文字による代弁を使えません。/);
+  $("api-provider").value = "openai";
+  control.receive(unavailable);
+  assert.equal($("private-proxy").hidden, true);
+  assert.match($("journey-next").textContent, /この設定（用件の整理なし等）では文字による代弁を使えません。/);
+  control.receive(callStatus);
+}
 control.receive({...callStatus,state:"human",binding:{...callStatus.binding,owner:"human"},
   private_proxy:{selected:true,available:false,revision:null,state:"frozen",uncertain:false}});
 assert.equal($("private-proxy-input").disabled, true);
@@ -1275,7 +1309,9 @@ assert(!setup.sent.some(message => message.action === "reconcile-budget"));
 // never sent merely because the backend says it has pending text.
 {
   const f = createFixtureDocument(), start = Socket.instances.length;
-  const page = {...context,document:f.document,window:{addEventListener() {}}};
+  // This browser already confirmed the charge once: it is not asked again.
+  const page = {...context,document:f.document,window:{addEventListener() {}},
+    localStorage:{getItem(key) { return key === "denwamate.proxyCostConfirmed" ? "1" : null; }, setItem() {}}};
   vm.runInNewContext(script,page,{filename:"app-private-staged-send.js",timeout:5000});
   const sockets = Socket.instances.slice(start), controlPage = sockets.find(s => s.url.endsWith("/control"));
   const setupPage = sockets.find(s => s.url.endsWith("/setup")), el = id => f.elements.get(id);
@@ -1411,12 +1447,12 @@ let normalCapture;
   assert.match(el("beginner-expiry").textContent, /有料.*アプリ外.*金額上限を保証しません/);
   assert.doesNotMatch(el("beginner-expiry").textContent, /期限|2026/);
   assert.doesNotMatch(el("beginner-cost-text").textContent, /30 USD|確認しました/);
-  el("beginner-proxy").checked = el("phone-proxy").checked = true;
+  // v0.2.18: nothing to choose beforehand; the note says what a proxy instruction
+  // sends and costs, or why it cannot be used (Gemini).
+  assert(!fixture.elements.has("beginner-proxy") && !fixture.elements.has("phone-proxy"));
   el("api-provider").value = "gemini"; el("api-provider").onchange();
-  for (const id of ["beginner-proxy", "phone-proxy"]) {
-    assert.equal(el(id).disabled, true);
-    assert.equal(el(id).checked, false);
-  }
+  assert.match(el("beginner-proxy-note").textContent, /Geminiでは文字による代弁を使えません/);
+  assert.match(el("phone-proxy-note").textContent, /Geminiのスマホ受付では文字による代弁を使えません/);
   el("api-provider").value = "openai"; el("api-provider").onchange();
   el("beginner-start").click();
   assert.equal(el("beginner-confirm-start").disabled, true);
@@ -2536,6 +2572,25 @@ Object.defineProperty(navigator,"mediaDevices",{configurable:true,value:{getUser
     await cdp("Emulation.setDeviceMetricsOverride", {width: 390, height: 1000, deviceScaleFactor: 1, mobile: false});
     assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth"), true, "conversation header overflows");
     await capture("active-narrow.png", 390);
+    // v0.2.18: the text proxy panel during an AI call, offered without any
+    // choice beforehand; its charge is shown before the first send, at 390px.
+    await evaluate(`fixture.emit({private_proxy:{selected:true,available:true,revision:0,state:"idle",held:false,uncertain:false}});true`);
+    await waitFor("!document.querySelector('#private-proxy').hidden && !document.querySelector('#private-proxy-input').disabled", "proxy panel not offered");
+    assert.match(await text("#private-proxy-cost"), /送ると、この内容と必要な会話文字がOpenAI（Responses）へ送られ、別に料金がかかります/);
+    await evaluate(`const i=document.querySelector('#private-proxy-input');i.value='明日の午前中に折り返すと伝えて';i.oninput();true`);
+    await cdp("Emulation.setDeviceMetricsOverride", {width: 390, height: 1000, deviceScaleFactor: 1, mobile: false});
+    await evaluate("document.querySelector('#private-proxy').scrollIntoView();true");
+    assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth"), true, "proxy panel overflows at 390px");
+    assert.equal(await evaluate("[...document.querySelectorAll('#private-proxy button')].every(b=>b.getBoundingClientRect().right<=innerWidth)"), true);
+    await capture("proxy-panel-narrow.png", 390);
+    const proxySends = await evaluate("fixture.actions.filter(x=>x.message.action==='proxy-send').length");
+    await click("#private-proxy-send");
+    assert.equal(await text("#private-proxy-send"), "料金に同意して送る");
+    assert.match(await text("#private-proxy-cost"), /^初回だけ確認します。/);
+    assert.equal(await evaluate("fixture.actions.filter(x=>x.message.action==='proxy-send').length"), proxySends);
+    assert.equal(await evaluate("document.documentElement.scrollWidth<=innerWidth"), true, "cost confirmation overflows at 390px");
+    await capture("proxy-cost-confirm-narrow.png", 390);
+    await evaluate(`document.querySelector('#private-proxy-input').value='';fixture.emit({private_proxy:{selected:false,available:false,revision:null,state:"unavailable",uncertain:false}});true`);
     await evaluate("fixture.external.close();true");
     assert.match(await text("#journey-state"), /マイクの接続を確認できません/);
     await assertHeaderState("microphone disconnected");

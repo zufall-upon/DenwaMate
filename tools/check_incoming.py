@@ -5101,8 +5101,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                                                  f"state={console.state}, failures={incoming_failures}") from None
                         lab.wait_for(lambda: console.call["ai"].input_sent > 3, 8, "synthetic caller PCM missing")
                         self.assertEqual(driver.js("return Number(document.documentElement.dataset.fixtureMicRequests)"), number)
+                        # v0.2.18: every normal OpenAI call is offered the text proxy.
                         self.assertEqual(owner_starts[-1][2:], ("browser-user-operation", "gpt-live-1.1",
-                            "harema", "gpt-6-luna", None, None, False, False, "external-pcm"))
+                            "harema", "gpt-6-luna", None, None, False, True, "external-pcm"))
                         return console
 
                     def reception(number, name, purpose):

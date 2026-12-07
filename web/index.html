@@ -52,7 +52,7 @@
             <div><dt>音声の送り先</dt><dd id="wizard-destination"></dd></div>
             <div><dt>別にかかる料金</dt><dd id="wizard-price"></dd></div>
           </dl>
-          <label class="wizard-check"><input id="wizard-consent" type="checkbox" autocomplete="off"> <span>電話の相手の声をこの画面に書いた送り先に送り、AIの声を相手に届けることと、別に料金がかかることに同意します</span></label>
+          <label class="wizard-check"><input id="wizard-consent" type="checkbox" autocomplete="off"> <span>電話の相手の声をこの画面に書いた送り先に送り、AIの声を相手に届けることと、別に料金がかかること（通話中に文字で代弁を頼んだときの送信と料金を含む）に同意します</span></label>
           <p class="small">この同意は、待受を止めるか、この画面を閉じるまで有効です。</p>
         </div>
         <div id="wizard-step-start" class="wizard-step" hidden>
@@ -60,8 +60,6 @@
           <ul class="wizard-summary"><li id="wizard-summary-ai"></li><li id="wizard-summary-wait"></li><li id="wizard-summary-proxy"></li></ul>
           <details id="wizard-advanced"><summary>詳しい設定（このままで大丈夫です）</summary>
             <label class="wizard-field">AIが電話に出るまでの秒数（1〜60）<input id="wizard-answer-wait" type="number" min="1" max="60" step="1" value="5" autocomplete="off"></label>
-            <label class="wizard-check"><input id="wizard-proxy" type="checkbox" autocomplete="off"> <span>次の1通話で、文字による代弁を使う（通話中に入力した内容をAIが相手に伝えます）</span></label>
-            <p id="wizard-proxy-note" class="small"></p>
             <label class="wizard-field">AIが応対する時間の上限（秒）<input id="wizard-elapsed" type="number" min="0" step="any" autocomplete="off" placeholder="空欄は上限なし"></label>
             <label class="wizard-field">AIの利用時間の上限（秒）<input id="wizard-usage" type="number" min="0" step="any" autocomplete="off" placeholder="空欄は上限なし"></label>
             <p class="small">上限を指定すると、終わりの案内のために少し早く（最大10秒前）止め始めます。利用時間は、通知の遅れで指定を超えることがあります。秒数はこのブラウザに覚えておきます。</p>
@@ -119,7 +117,6 @@
         <details><summary>モデルと接続条件</summary><p id="beginner-call-conditions">gpt-live-1.1 / harema、受付処理 gpt-6-luna、出力上限1024。接続は今回の明示操作ごとに1回で、自動再接続しません。時間条件は設定を確認してください。</p></details>
         <label class="setup-check"><input id="beginner-terms" type="checkbox"> 上記の送信と利用条件に同意します</label>
         <label class="setup-check"><input id="beginner-cost" type="checkbox"> <span id="beginner-cost-text">音声会話と受付処理の料金を理解し、今回の接続に同意します</span></label>
-        <label class="setup-check"><input id="beginner-proxy" type="checkbox" autocomplete="off"> この会話で文字による代弁を使う（任意）</label>
         <p id="beginner-proxy-note" class="small"></p>
         <p class="small">料金はアプリ外で管理します。このアプリでは金額の上限を設定できません。</p>
         <div class="buttons"><button id="beginner-confirm-start" class="primary" disabled>同意して会話を始める</button><button id="beginner-back">戻る</button></div>
@@ -209,7 +206,6 @@
           <button id="phone-answer-save" type="button">応答までの秒数を保存</button>
           <p id="phone-answer-feedback" class="small" role="status"></p>
           <p class="small">実通話は検証中です。AIの利用には料金がかかります。</p>
-          <label><input id="phone-proxy" type="checkbox" autocomplete="off"> 次にAIが応答する1通話で文字による代弁を使う（任意）</label>
           <p id="phone-proxy-note" class="small"></p>
           <details><summary>詳しい説明</summary>
           <p>実電話の双方向音声はまだ確認できていません。画面が表示されても、実用可能になったことを意味しません。</p>
@@ -233,7 +229,7 @@
 
           </div>
           <label><input type="checkbox" id="phone-audio"> 本人が応答しなかった通話の相手の音声をOpenAIのLiveに送信し、生成音声をその通話へ届けることに同意します。停止・画面切断で受付と音声処理を止めますが、同じスマホ・ユーザーのDenwaMate電話登録は残します。</label>
-          <label><input type="checkbox" id="phone-cost"> 表示されたモデル・音声・停止条件を確認し、OpenAI Liveの利用と、受付処理にResponsesを選んだ場合はOpenAI Responsesへの会話文字の送信・別途課金を含む利用に同意します。利用先ごとに料金が生じます。</label>
+          <label><input type="checkbox" id="phone-cost"> 表示されたモデル・音声・停止条件を確認し、OpenAI Liveの利用と、受付処理にResponsesを選んだ場合はOpenAI Responsesへの会話文字の送信・別途課金を含む利用に同意します。通話中に文字で代弁を頼んだときの、その内容と会話文字のOpenAI Responsesへの送信と別途課金も含みます。利用先ごとに料金が生じます。</label>
         </fieldset>
         <p class="small">「電話なしの日本語音声試験（固定録音）」を選んだ場合は、私有Local channelに架空の日本語録音を一回、等速で送ります。この固定録音では外線・電話機・マイクは使いません。固定入力では相手に応じた会話や人の聴取を証明できません。ブラウザの発信者マイクを選んだ場合、マイクの取得は選択とは別の明示操作です。</p>
         <label class="setup-check"><input id="api-external-consent" type="checkbox" disabled> 今回の発信者用マイク・返答出力、または指定の外部PCM音声の利用を確認した（取得は別の明示操作）</label>
@@ -303,15 +299,15 @@
         <details id="action-detail" hidden><summary>詳しく見る</summary><p id="action-detail-text" class="small"></p></details>
         <div class="conversation-and-intake">
       <section id="private-proxy" class="private-proxy" hidden aria-labelledby="private-proxy-title">
-        <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開指示</h3><span class="pill">会話文字とは別</span></div>
+        <div class="panel-heading"><h3 id="private-proxy-title">本人からAIへの非公開メモ</h3><span class="pill">会話文字とは別</span></div>
         <p id="private-proxy-status" class="small" role="status" aria-live="polite">AI応対中に使えます。</p>
-        <p class="small">AIへの指示は外部に送信され、追加料金が生じる場合があります。</p>
         <p id="private-proxy-staged" class="small" hidden></p>
-        <label for="private-proxy-input">相手に伝えたいこと・言わないでほしいこと</label>
+        <p id="private-proxy-cost" class="small private-proxy-cost">送ると、この内容と必要な会話文字がOpenAI（Responses）へ送られ、別に料金がかかります。あなたが書いた文はAIにそのまま渡さず、確認した「相手に伝える文」だけを話させます。</p>
+        <label for="private-proxy-input">相手に伝えたいこと・伝えないでほしいこと</label>
         <textarea id="private-proxy-input" rows="3" maxlength="400" autocomplete="off" spellcheck="false" placeholder="例：明日までに返事すると伝えて。理由は言わなくていい"></textarea>
-        <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>AIに送る</button><button id="private-proxy-cancel" type="button" disabled>指示を取消</button></div>
+        <div class="buttons"><button id="private-proxy-send" type="button" class="primary" disabled>指示を送る</button><button id="private-proxy-cancel" type="button" disabled>指示を取り消す</button></div>
         <details><summary>返事を保留する</summary><div class="buttons"><button id="private-proxy-stage" type="button" disabled>送らず保留</button><button id="private-proxy-hold" type="button" disabled>発話を保留</button></div></details>
-        <details><summary>詳しく見る</summary><p class="small">本人の原文は通話中のAIに渡さず、確認済みの「相手に伝える文」だけをAIに話させます。取消や失敗の後は、相手が話すとAIは通常の応対に戻ります。相手の聴取や言い回しの正確さは未確認です。</p><p class="small">入力欄は本人がAIへ伝える指示用です。「送らず保留」は入力した指示を保留します。「発話を保留」と「指示を取消」はAIから相手への音声を保留し、未送出の待機音声を破棄します。AI全体を停止する操作ではありません。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p></details>
+        <details><summary>詳しく見る</summary><p class="small">本人の原文は通話中のAIに渡さず、確認済みの「相手に伝える文」だけをAIに話させます。取消や失敗の後は、相手が話すとAIは通常の応対に戻ります。相手の聴取や言い回しの正確さは未確認です。</p><p class="small">入力欄は本人がAIへ伝える指示用です。「送らず保留」は入力した指示を保留します。「発話を保留」と「指示を取り消す」はAIから相手への音声を保留し、未送出の待機音声を破棄します。AI全体を停止する操作ではありません。送信済み処理の取消は確認できず、送出済み音声は取り消せません。有人交代後はAIへ自動復帰しません。</p></details>
       </section>
         <section id="conversation" class="conversation" aria-label="AI区間の会話文字" hidden>
           <div class="conversation-heading"><h3 id="conversation-title">AI応対中の会話文字</h3><button id="clear-transcript" disabled>表示窓を消去</button></div>

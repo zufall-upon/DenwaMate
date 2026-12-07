@@ -79,7 +79,9 @@ def synthetic_phone(control):
         ready = select.select([inp, control], [], [], None if ended else max(0, due - time.monotonic()))[0]
         if control in ready:
             assert os.read(control, 1) == b"E" and not ended
-            send(b"O" + bytes([3, 3]) + bytes(106))  # Native v3 outcome: remote call ended.
+            # Native v4 outcome (workers 0.0.4.0+; v3 has not been read since
+            # v0.2.12): the remote call ended (seen 3).
+            send(b"O" + struct.pack("<BBBB", 4, 3, 3, 0) + bytes(132))
             ended = True
         if inp in ready:
             cmd = inp.read(1)
@@ -188,12 +190,15 @@ def exercise(phone, demo, check_limit):
             session_wire = wire
             if phone:
                 assert server.setup.phone_session.connection_claimed
+                # v0.2.18: every call of the standby has its own private budget.
+                first_budget = getattr(connect, "first_budget", None)
+                assert server.setup.private_budget is not None
                 if connected:
-                    assert server.setup.private_budget is None
+                    assert server.setup.private_budget is not first_budget and server.setup.private_budget.count() == 0
                     session_wire = app.LoopbackLiveServer()
                     stack.callback(session_wire.close)
                 else:
-                    assert server.setup.private_budget is not None
+                    connect.first_budget = server.setup.private_budget
             adapter = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{session_wire.port}/v1/live/sessions")
             adapter.transport = BoundedWebSocketTransport(adapter.transport)
             connected.append(adapter)
@@ -274,7 +279,7 @@ def exercise(phone, demo, check_limit):
         wait(lambda: "保存済み" in driver.text("#beginner-key"), "fixture key unavailable")
         if phone:
             if demo:
-                print("Firefoxで「受付」の手順を進め、最後の「詳しい設定」で「次の1通話で、文字による代弁を使う」を選んで待受を始めてください。架空の着信が1件入ります。", flush=True)
+                print("Firefoxで「受付」の手順を進めて待受を始めてください（代弁は通話中にいつでも使えます）。架空の着信が1件入ります。", flush=True)
             else:
                 # The setup wizard: one screen per decision, explicit phone consent.
                 wizard_step(driver, "1/5", "電話に出るAIを選ぶ")
@@ -287,6 +292,8 @@ def exercise(phone, demo, check_limit):
                 wizard_step(driver, "4/5", "同意と料金の確認")
                 consent = driver.text("#wizard-step-consent")
                 assert "電話専用の同意" in consent and "OpenAI（Live）へ送ります" in consent and "利用料がかかります" in consent
+                # v0.2.18: the standby's consent covers what a proxy instruction sends and costs.
+                assert "文字で代弁を頼んだときは" in consent and "代弁を頼んだときの送信と料金を含む" in consent
                 assert driver.js("return !document.querySelector('#wizard-consent').checked && document.querySelector('#wizard-next').disabled")
                 # Only the wizard's consent screen gives the phone consent: the settings
                 # start button must stay unusable until the wizard starts the standby.
@@ -296,25 +303,23 @@ def exercise(phone, demo, check_limit):
                 click("wizard-consent")
                 click("wizard-next")
                 wizard_step(driver, "5/5", "待受を始める")
-                assert driver.js("return !document.querySelector('#wizard-advanced').open && !document.querySelector('#wizard-proxy').checked")
-                driver.click("#wizard-advanced > summary")
-                click("wizard-proxy")
+                # Nothing to choose beforehand: the proxy is offered during every AI call.
+                assert driver.js("return !document.querySelector('#wizard-advanced').open && !document.querySelector('#wizard-proxy')")
+                assert "通話中にいつでも使えます" in driver.text("#wizard-summary-proxy")
                 capture("choice")
                 click("wizard-next")
             wait(lambda: server.setup.snapshot()["windows_phone_waiting"], "standby unavailable", 300 if demo else 10)
             assert server.setup.snapshot()["private_proxy_selected"]
-            def locked_proxy(expected):
-                return driver.js("const e=document.getElementById('phone-proxy');return e.disabled && "
-                                 + ("e.checked" if expected else "!e.checked"))
-            wait(lambda: locked_proxy(True), "standby lost the accepted private choice")
+            assert driver.js("return !document.getElementById('phone-proxy')")
             assert not connected and not server.setup.budget_ledger.snapshot()["attempt_observations"]
             os.write(signal, b"I")
             # Keep using the page where standby was started.
         elif demo:
-            print("Firefoxで「このPCで会話する」→「この会話で文字による代弁を使う」と利用条件・費用を選び、会話を開始して模擬マイクを接続してください。", flush=True)
+            print("Firefoxで「このPCで会話する」→利用条件・費用を選び、会話を開始して模擬マイクを接続してください（代弁は会話中にいつでも使えます）。", flush=True)
         else:
             open_pc_call_confirmation(driver)
-            click("beginner-proxy")
+            assert driver.js("return !document.getElementById('beginner-proxy')")
+            assert "OpenAI（Responses）へ送り" in driver.text("#beginner-proxy-note")
             click("beginner-terms")
             click("beginner-cost")
             capture("choice")
@@ -351,6 +356,13 @@ def exercise(phone, demo, check_limit):
         click("private-proxy-stage")
         wait(lambda: "未送信" in driver.text("#private-proxy-status"), "stage missing")
         capture("held")
+        # The first send from this browser shows the charge once; the next press sends.
+        assert "OpenAI（Responses）へ送られ、別に料金がかかります" in driver.text("#private-proxy-cost")
+        click("private-proxy-send")
+        wait(lambda: driver.text("#private-proxy-send") == "料金に同意して送る" and
+             "初回だけ確認します" in driver.text("#private-proxy-cost"), "first-send charge confirmation missing")
+        assert not waiting.is_set() and server.setup.private_budget.count() == 0
+        capture("cost")
         click("private-proxy-send")
         assert waiting.wait(3)
         click("private-proxy-cancel")
@@ -427,7 +439,12 @@ def exercise(phone, demo, check_limit):
         assert "辞退" in driver.text("#history-list")
         driver.click("#history-list details > summary")
         driver.click("#history-list .history-transcript-button")
-        wait(lambda: caller_line in driver.text("#history-list .history-transcript-container"), "saved transcript unavailable")
+        try:
+            wait(lambda: caller_line in driver.text("#history-list .history-transcript-container"), "saved transcript unavailable")
+        except AssertionError:
+            raise AssertionError("saved transcript unavailable: " +
+                                 driver.text("#history-list .history-transcript-container")[:400] + " / archive=" +
+                                 str(console.transcript_archive.status)) from None
         archived = driver.text("#history-list .history-transcript-container")
         assert "代弁開始後のAI生成文字は非表示" not in archived and "内緒の事情" not in archived
         assert archived.count(SPEECH) == 1 and OUTWARD[A] not in archived
@@ -441,25 +458,33 @@ def exercise(phone, demo, check_limit):
         assert not privacy_fault.is_set() and not contains_private(json.dumps(console.status(), ensure_ascii=False))
         if phone:
             child = worker.children[0]
-            assert child.wait(10) == 20 and child.stderr.read() == b"[9000]\n"
+            code, played_report = child.wait(10), child.stderr.read()
+            assert (code, played_report) == (20, b"[9000]\n"), (code, played_report)
             child.stderr.close()
             wait(lambda: server.setup.snapshot()["windows_phone_waiting"] and len(worker.children) == 2,
                  "standby not resumed", 15)
-            assert not server.setup.snapshot()["private_proxy_selected"]
-            wait(lambda: locked_proxy(False), "private choice still checked on second standby")
+            # v0.2.18: the next call of the same standby is offered the proxy too.
+            assert server.setup.snapshot()["private_proxy_selected"]
             assert len(connected) == 1 and len(server.setup.budget_ledger.snapshot()["attempt_observations"]) == 1
             os.write(signal, b"I")
             click("nav-reception")
-            wait(lambda: len(connected) == 2 and server.setup.current and server.setup.current.call and
-                 server.setup.current.state == "mock-ai", "second fictional call missing", 15)
+            try:
+                wait(lambda: len(connected) == 2 and server.setup.current and server.setup.current.call and
+                     server.setup.current.state == "mock-ai", "second fictional call missing", 15)
+            except AssertionError:
+                raise AssertionError(f"second fictional call missing: connected={len(connected)} "
+                                     f"phase={server.setup.phase} result={server.setup.result} "
+                                     f"session_error={server.setup.snapshot().get('phone_session_error')}") from None
             second = server.setup.current
-            assert second.call_record_id != binding["call_record_id"] and not enabled("private-proxy-input")
-            assert not connected[1].private_proxy_enabled and sideband.call_count == 0
+            assert second.call_record_id != binding["call_record_id"]
+            wait(lambda: enabled("private-proxy-input"), "proxy not offered in the second call")
+            assert driver.js("return document.querySelector('#private-proxy-input').value") == ""
+            assert connected[1].private_proxy_enabled and sideband.call_count == 0
             click("beginner-stop")
             wait(lambda: second.history_save == "saved" and worker.children[1].poll() is not None, "next call not closed")
             assert worker.children[1].stderr.read() == b"[]\n"
             worker.children[1].stderr.close()
-            print("PASS no reservation in standby, automatic second call without private permission or previous PCM")
+            print("PASS no reservation in standby, automatic second call offered the proxy without a choice or previous PCM")
         print("PASS same binding, cancelled A withheld, B spoken without audio review, three fields reopened", flush=True)
 
 

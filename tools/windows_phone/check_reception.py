@@ -25,6 +25,12 @@ from worker_link import OwnedWorker
 #   --ai-error[=NAME]   the AI reception fails during an answered call: the call
 #                       is never hung up; the person is told and it is recorded
 REMOTE_END = "--remote-end" in sys.argv[2:]
+#   --proxy             OpenAI Responses gpt-6-luna: every answered call is offered
+#                       the text proxy without choosing it beforehand (v0.2.18)
+#   --reconnect         the first Live connection is lost mid-call; the call's one
+#                       replacement connection goes through the phone connector
+PROXY = "--proxy" in sys.argv[2:]
+RECONNECT = "--reconnect" in sys.argv[2:]
 ANSWER_WAIT = next((int(a.split("=", 1)[1]) for a in sys.argv[2:] if a.startswith("--answer-wait=")), None)
 
 
@@ -186,10 +192,12 @@ def main(exe, selection=False, missing_end=False, auto=False, human=False, inher
     live=app.LoopbackLiveServer()
     attempts=[]
     receipts={}
+    dropped=[]
     def connector(**options):
         nonlocal live
         assert options["api_key"]=="synthetic-key"
-        if selection:
+        replacing=bool(dropped) and len(attempts)==1
+        if selection and not replacing:
             session=server.setup.phone_session
             assert session is not None and session.connection_claimed and session.admitted.is_set()
             rows=ledger_rows()
@@ -305,7 +313,7 @@ exit $code
                                 nonce=reply["preparation_nonce"]
                         config=settings(source="external-pcm",external_audio_consent=True,backend="client",
                                         backend_model="",backend_consent=False,elapsed=20,usage=60)
-                        if auto:
+                        if auto or PROXY:
                             config.update(backend="responses",backend_model="gpt-6-luna",backend_consent=True)
                         if long_call:
                             config["elapsed"]=60
@@ -322,6 +330,14 @@ exit $code
                                 assert not json.loads(ui.recv(timeout=3))["ok"] and not launches and not attempts
                             config["phone_cost_consent"]=True
                             if ANSWER_WAIT is not None: config["phone_answer_wait"]=ANSWER_WAIT
+                        assert "private_proxy" not in config
+                        offered=[]
+                        if PROXY:
+                            original_run=server.setup._run
+                            def recording_run(args,*rest,**options):
+                                offered.append(args.incoming_private_proxy)
+                                return original_run(args,*rest,**options)
+                            server.setup._run=recording_run
                         request("prepare",settings=config)
                         assert not launches
                         if production:
@@ -382,6 +398,16 @@ exit $code
                                                     for _,x in list(live.engine.inputs)),12,"no native input in reception")
                             lab.wait_for(lambda:console.local_caller.external_counts["output_forwarded"]>=55,
                                          7,"no reception output")
+                            if PROXY:
+                                # No choice was made before the call; it is offered now.
+                                proxy=console.status()["private_proxy"]
+                                assert proxy["selected"] and proxy["available"], proxy
+                            if RECONNECT:
+                                first=live
+                                dropped.append(True)
+                                threading.Thread(target=first.abort,daemon=True).start()
+                                lab.wait_for(lambda:len(attempts)==2 and live is not first,10,"no replacement Live connection")
+                                lab.wait_for(lambda:len(live.engine.inputs)>0,10,"caller audio not reaching the new session")
                             if selection and REMOTE_END:
                                 try: lab.wait_for(lambda:len(server.setup.history_store.read())>=1,25,"remote end: history missing")
                                 except AssertionError:
@@ -406,6 +432,15 @@ exit $code
                                 assert audio["wsl"]["received"]>0 and audio["wsl"]["sent"]>0, audio
                                 assert audio["worker"]["frames_sent"]>=audio["wsl"]["received"], audio
                                 assert audio["output"] and audio["output"]["received"]>=audio["output"]["sent"], audio
+                                if PROXY:
+                                    # The standby's next call (the synthetic worker admits
+                                    # one at once) is offered the proxy too.
+                                    lab.wait_for(lambda:len(offered)>=2,20,"second call of the standby missing")
+                                    assert offered[:2]==[True,True], offered
+                                if RECONNECT:
+                                    recovery=(rows[-1].get("media_diagnostic") or {}).get("live_recovery")
+                                    assert recovery and recovery["result"]=="reconnected", rows[-1].get("media_diagnostic")
+                                    assert len(attempts)==2 and rows[-1]["end_reason"]!="media-fault", rows[-1]
                                 print("REMOTE",json.dumps({"history":len(rows),"end_reason":rows[-1].get("end_reason"),
                                       "end_status":rows[-1].get("end_status"),"launches":len(launches),
                                       "external_failed":caller.external_failed,"fault":caller.first_external_fault is not None,

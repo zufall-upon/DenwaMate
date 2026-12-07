@@ -95,6 +95,7 @@ run "$1/check_clock_slew.py" "$exe"
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3 --long
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3 --remote-end
+run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3 --remote-end --proxy --reconnect
 run "$1/check_reception.py" "$exe" --selection --production --stop-unconfirmed
 run "$1/check_reception.py" "$exe" --ai-error
 echo 'PASS: desk checks (synthetic worker; not real-call evidence)'

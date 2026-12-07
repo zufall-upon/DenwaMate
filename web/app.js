@@ -20,6 +20,12 @@ let transcriptIdentity = null, transcriptMinimumRevision = 0, clearRequest = nul
 let proxyIdentity = null, proxySeenAvailable = false, proxySelectedForCall = false;
 let proxySelectedAuthoritative = null, pendingProxySelection = false, pendingAction = null;
 let stagedProxy = null;
+// The first instruction sent from this browser asks once to confirm its charge.
+const proxyCostKey = "denwamate.proxyCostConfirmed";
+let proxyCostConfirming = false;
+function proxyCostConfirmed() {
+  try { return localStorage.getItem(proxyCostKey) === "1"; } catch { return false; }
+}
 const observedCallBindings = new Map();
 let latestBoundCall = null;
 const stats = {inputFrames: 0, outputFrames: 0, playedFrames: 0, resets: 0, errors: [], playedSourceFeatures: [], postGainPeak: 0};
@@ -692,15 +698,21 @@ function render(s) {
   $("private-proxy-input").disabled = !proxyReady;
   const typedProxy = !!$("private-proxy-input").value.trim();
   $("private-proxy-send").disabled = !proxyReady || (!typedProxy && !knownStagedProxy(s));
-  $("private-proxy-send").textContent = typedProxy ?
-    (proxy?.state === "pending" ? "入力した指示で置き換えて送る" : "入力した指示を送る") :
+  if (!proxyReady) proxyCostConfirming = false;
+  $("private-proxy-send").textContent = proxyCostConfirming ? "料金に同意して送る" : typedProxy ?
+    (proxy?.state === "pending" ? "入力した指示で置き換えて送る" : "指示を送る") :
     knownStagedProxy(s) ? "保留中の指示を送る" : "指示を入力して送る";
+  $("private-proxy-cost").classList.toggle("confirming", proxyCostConfirming);
+  $("private-proxy-cost").textContent = (proxyCostConfirming ? "初回だけ確認します。" : "") +
+    "送ると、この内容と必要な会話文字がOpenAI（Responses）へ送られ、別に料金がかかります" +
+    (phoneNormal() ? "（1通話で解釈・審査は合計4回まで）。" : "。") +
+    "あなたが書いた文はAIにそのまま渡さず、確認した「相手に伝える文」だけを話させます。";
   $("private-proxy-stage").disabled = !proxyReady || !$("private-proxy-input").value.trim();
   $("private-proxy-hold").disabled = !proxyReady;
   $("private-proxy-hold").textContent = proxy?.held || ["pending", "holding", "uncertain"].includes(proxy?.state) ?
     "発話の保留を再要求" : "発話を保留";
   $("private-proxy-cancel").disabled = !proxyReady || proxy.state === "idle";
-  $("private-proxy-cancel").textContent = proxy?.state === "uncertain" || proxy?.uncertain ? "取消を再要求" : "指示を取消";
+  $("private-proxy-cancel").textContent = proxy?.state === "uncertain" || proxy?.uncertain ? "取消を再要求" : "指示を取り消す";
   const proxyStates = {idle: "指示はまだありません。", pending: "未送信の指示を保留中です。送るか取消できます。",
     sent: "指示の送信を要求しました。AIの判断・発話と相手の聴取は未確認です。",
     ready: "指示の判断を受け取りました。発話の送出・相手の聴取は未確認です。",
@@ -1099,9 +1111,11 @@ function renderJourney(s = lastStatus) {
     const localCallerLive = !!callerBinding && !!callerStream?.getTracks().some(track => track.readyState === "live");
     if (incoming && ["greeting", "mock-ai"].includes(s?.state) && s?.external_caller?.ready &&
         (!browserCallerSelected || localCallerLive)) {
-      const privateNote = s.private_proxy?.selected === false ||
+      const privateNote = selectedProvider() === "gemini" ? "Geminiでは文字による代弁を使えません。" :
+        s.private_proxy?.selected === false ||
         (privateProxyIdentity(s) === proxyIdentity && proxySelectedAuthoritative === false) ?
-        "" : privateProxyReady(s) ? "必要に応じてAIに指示できます。" :
+        (s.binding?.owner === "ai" ? "この設定（用件の整理なし等）では文字による代弁を使えません。" : "") :
+        privateProxyReady(s) ? "必要に応じてAIに指示できます。" :
         s.private_proxy?.available ? "AIへの指示は指示欄で状態を確認してください。" : "";
       state = "AIが応対中です"; next = `${browserCallerSelected && injected ? "相手役が用件を話せます。" : "会話の状態を確認できます。"}${privateNote}`;
     } else if (callerDisconnected) {
@@ -1588,6 +1602,12 @@ for (const [id, action] of [["private-proxy-send", "proxy-send"], ["private-prox
   $(id).onclick = () => {
     if ($(id).disabled || !privateProxyReady(lastStatus)) return;
     if (action === "proxy-send" && !$("private-proxy-input").value.trim() && !knownStagedProxy(lastStatus)) return;
+    if (action === "proxy-send" && !proxyCostConfirmed()) {
+      // The first send only shows the charge; the next press sends.
+      if (!proxyCostConfirming) { proxyCostConfirming = true; render(lastStatus); return; }
+      try { localStorage.setItem(proxyCostKey, "1"); } catch { /* asked again next time */ }
+    }
+    proxyCostConfirming = false;
     send(action, {revision: lastStatus?.private_proxy?.revision,
       ...(["proxy-send", "proxy-stage"].includes(action) ? {text: $("private-proxy-input").value} : {})});
   };
@@ -1917,7 +1937,7 @@ function applyProvider(provider, persist = true) {
   provider = provider === "gemini" ? "gemini" : "openai";
   const d = providerDefaults[provider];
   if (provider !== selectedProvider() || provider === "gemini") {
-    $("beginner-proxy").checked = $("phone-proxy").checked = $("api-private-proxy").checked = false;
+    $("api-private-proxy").checked = false;
   }
   $("api-provider").value = provider;
   $("api-model").value = d.model; $("api-voice").value = d.voice; $("api-backend").value = "responses";
@@ -2170,23 +2190,16 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("legacy-elapsed").hidden = $("legacy-usage").hidden = normalPhone;
   document.body.dataset.phoneNormal = String(normalPhone);
   const gemini = selectedProvider() === "gemini";
-  const proxyConsent = "非公開の指示と必要な会話文字をOpenAI Responsesへ送信し、確認した「相手に伝える文」だけを通話中のAIに話させます。別途料金がかかります。";
-  $("beginner-proxy").disabled = gemini || !editable || setupBudget?.mode !== "browser-user-operation";
-  $("beginner-proxy-note").textContent = gemini ? "Geminiでは代弁を使えません。通常の会話は使えます。" :
-    setupBudget?.mode !== "browser-user-operation" ? "この試験モードでは通常受付の代弁を選べません。" : proxyConsent;
-  const phoneProxyEligible = normalPhone && phoneAvailable && !gemini &&
-    $("api-backend").value === "responses" && $("api-backend-model").value.trim() === "gpt-6-luna";
-  const phoneProxy = $("phone-proxy");
-  phoneProxy.disabled = !phoneProxyEligible || !editable;
-  if (!phoneProxyEligible || !setupToken || setupPhase === "finished" ||
-      (setupPhase === "idle" && previousPhase !== "idle") || (!ok && status.action === "prepare")) {
-    phoneProxy.checked = false;
-  } else if (setupPhase !== "idle" && typeof status.private_proxy_selected === "boolean") {
-    // Locked during standby: show the server's one-call choice, never resubmit it.
-    phoneProxy.checked = status.private_proxy_selected;
-  }
-  $("phone-proxy-note").textContent = gemini ? "Geminiのスマホ受付では代弁を使えません。" :
-    `${proxyConsent} 次の1通話のみ。解釈・審査は合計4回まで（1指示に2回）。枠を使い切っても通話は続き、追加の代弁は送りません。`;
+  // Since v0.2.18 the text proxy is offered during every AI-answered call
+  // (OpenAI with Responses gpt-6-luna); nothing is chosen beforehand.
+  const proxyOffered = !gemini && $("api-backend").value === "responses" && $("api-backend-model").value.trim() === "gpt-6-luna";
+  const proxyConsent = "会話中に文字で代弁を頼むと、その内容と必要な会話文字をOpenAI（Responses）へ送り、別に料金がかかります。" +
+    "確認した「相手に伝える文」だけを通話中のAIに話させます。";
+  $("beginner-proxy-note").textContent = gemini ? "Geminiでは文字による代弁を使えません。通常の会話は使えます。" :
+    setupBudget?.mode !== "browser-user-operation" ? "" : proxyOffered ? proxyConsent : "今の設定では文字による代弁を使えません。";
+  $("phone-proxy-note").textContent = gemini ? "Geminiのスマホ受付では文字による代弁を使えません。" :
+    proxyOffered ? `${proxyConsent}1通話で解釈・審査は合計4回まで（1指示に2回）。枠を使い切っても通話は続き、追加の代弁は送りません。` :
+    "今の設定では文字による代弁を使えません。";
   const phoneBackend = $("api-backend").value === "responses" ?
     (gemini ? "受付内容の整理：同じGeminiモデル" : `OpenAI Responses ${$("api-backend-model").value.trim() || "未入力"}`) :
     $("api-backend").value === "client" ? "追加の受付backendなし" : "受付backend未選択";
@@ -2466,8 +2479,7 @@ $("api-check").onclick = () => {
       settings.usage = phoneSeconds("phone-usage");
       settings.spec_reviewed = settings.live_consent = settings.phone_cost_consent;
       settings.backend_consent = settings.phone_cost_consent && settings.backend === "responses";
-      settings.private_proxy = !$("phone-proxy").disabled && $("phone-proxy").checked;
-      settings.technical_short = settings.managed_response_stop = false;
+        settings.technical_short = settings.managed_response_stop = false;
     }
   }
   if (settings.source === "browser-pcm") { settings.source = "external-pcm"; settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = false; settings.browser_audio = true; if (!setupTestBackend) { settings.budget_mode = setupBudget?.mode === "external-self-confirmation" ? "external-self-confirmation" : "browser-user-operation"; settings.external_cost_confirmed = $("api-external-cost-confirmed").checked; } }
@@ -2533,7 +2545,7 @@ function wizardDraft() {
     if (data?.version === 1 && validPhoneSeconds(data.elapsed) && validPhoneSeconds(data.usage)) timing = data;
   } catch (_) { /* Unreadable saved limits fall back to the visible defaults. */ }
   const wait = Number(wizardStored(phoneAnswerKey));
-  const draft = {step: "provider", provider, paid: wizardStored(geminiPaidKey) === "1", consent: false, proxy: false,
+  const draft = {step: "provider", provider, paid: wizardStored(geminiPaidKey) === "1", consent: false,
     answerWait: validAnswerWait(wait) ? String(wait) : "5", elapsed: timing.elapsed ? String(timing.elapsed) : "",
     usage: timing.usage ? String(timing.usage) : "", ...wizardModels(provider),
     saving: false, starting: false, confirming: false, feedback: "", detail: ""};
@@ -2611,29 +2623,28 @@ function wizardRender(open) {
   $("wizard-phone-enable").hidden = phoneAvailable || !["available", "requested", "opened"].includes(phoneEnable);
   $("wizard-phone-enable").disabled = phoneEnable === "requested" || !setupToken || setupBusy;
   $("wizard-phone-detail").textContent = $("phone-availability").textContent;
+  const proxyPossible = !gemini && wizard.backend === "responses" && wizard.backendModel.trim() === "gpt-6-luna";
   $("wizard-destination").textContent = gemini ?
     "相手の声と、用件の整理に使う会話は、Google（Gemini Live）へ送ります。" :
-    "相手の声はOpenAI（Live）へ送ります。" + (wizard.backend === "responses" ? "用件を整理するため、会話の文字もOpenAI（Responses）へ送ります。" : "");
-  $("wizard-price").textContent = `電話を受けるたびに、${company}の利用料がかかります（定額ではありません）。このアプリでは金額の上限を設定できません。`;
+    "相手の声はOpenAI（Live）へ送ります。" + (wizard.backend === "responses" ? "用件を整理するため、会話の文字もOpenAI（Responses）へ送ります。" : "") +
+    (proxyPossible ? "通話中に文字で代弁を頼んだときは、その内容と必要な会話の文字もOpenAI（Responses）へ送ります。" : "");
+  $("wizard-price").textContent = `電話を受けるたびに、${company}の利用料がかかります（定額ではありません）。` +
+    (proxyPossible ? "文字で代弁を頼んだときは、その分の料金も別にかかります（1通話で解釈・審査は合計4回まで）。" : "") +
+    "このアプリでは金額の上限を設定できません。";
   $("wizard-consent").checked = wizard.consent;
-  const proxyPossible = !gemini && wizard.backend === "responses" && wizard.backendModel.trim() === "gpt-6-luna";
-  if (!proxyPossible) wizard.proxy = false;
-  $("wizard-proxy").checked = wizard.proxy;
-  $("wizard-proxy-note").textContent = proxyPossible ?
-    "入力した指示と必要な会話の文字をOpenAI（Responses）へ送ります。別に料金がかかります。指示は2回までです。" :
-    gemini ? "Geminiでは代弁を使えません。" : "今の詳しい設定では代弁を使えません。";
   wizardSet("wizard-answer-wait", wizard.answerWait); wizardSet("wizard-elapsed", wizard.elapsed);
   wizardSet("wizard-usage", wizard.usage); wizardSet("wizard-model", wizard.model);
   wizardSet("wizard-voice", wizard.voice); wizardSet("wizard-backend", wizard.backend);
   wizardSet("wizard-backend-model", wizard.backendModel);
   $("wizard-backend-model").disabled = busy || gemini || wizard.backend !== "responses";
-  $("wizard-proxy").disabled = busy || !proxyPossible;
   for (const id of ["wizard-openai", "wizard-gemini", "wizard-key", "wizard-paid", "wizard-consent",
     "wizard-answer-wait", "wizard-elapsed", "wizard-usage", "wizard-model", "wizard-voice", "wizard-backend"])
     $(id).disabled = busy;
   $("wizard-summary-ai").textContent = `AI：${gemini ? "Google Gemini" : "OpenAI"}`;
   $("wizard-summary-wait").textContent = `着信から${wizard.answerWait || "?"}秒、本人が出なければAIが出ます。`;
-  $("wizard-summary-proxy").textContent = wizard.proxy ? "文字で代わりに伝える機能：次の1通話で使います。" : "文字で代わりに伝える機能：使いません。";
+  $("wizard-summary-proxy").textContent = proxyPossible ?
+    "文字で代わりに伝える機能：AIが応対している通話中にいつでも使えます（送ったときだけ別に料金がかかります）。" :
+    gemini ? "文字で代わりに伝える機能：Geminiでは使えません。" : "文字で代わりに伝える機能：今の詳しい設定（用件を整理しない等）では使えません。";
   $("wizard-next").textContent = wizard.step === "start" ? "待受を始める" : "次へ";
   $("wizard-back").disabled = busy || index === 0;
   $("wizard-next").disabled = busy || !wizardCanAdvance();
@@ -2683,8 +2694,6 @@ function wizardStart() {
   $("phone-answer-save").onclick();
   $("phone-timing-save").onclick();
   setupRender({phase: setupPhase});
-  $("phone-proxy").checked = wizard.proxy && !$("phone-proxy").disabled;
-  setupRender({phase: setupPhase});
   if ($("api-start").disabled) {
     phoneWizardConsent = false;
     wizard.feedback = "待受を始められません。設定を確認してください。";
@@ -2712,12 +2721,12 @@ function wizardAfterSetup(event) {
 }
 for (const [id, provider] of [["wizard-openai", "openai"], ["wizard-gemini", "gemini"]]) $(id).onchange = () => {
   if (!wizard || wizard.provider === provider) return;
-  Object.assign(wizard, {provider, consent: false, proxy: false, feedback: "", detail: ""}, wizardModels(provider));
+  Object.assign(wizard, {provider, consent: false, feedback: "", detail: ""}, wizardModels(provider));
   $("wizard-key").value = "";
   renderJourney();
 };
 $("wizard-key").addEventListener("input", () => { if (wizard) { wizard.feedback = ""; renderJourney(); } });
-for (const [id, name] of [["wizard-paid", "paid"], ["wizard-consent", "consent"], ["wizard-proxy", "proxy"]])
+for (const [id, name] of [["wizard-paid", "paid"], ["wizard-consent", "consent"]])
   $(id).onchange = () => { if (wizard) { wizard[name] = $(id).checked; wizard.feedback = ""; renderJourney(); } };
 for (const [id, name] of [["wizard-answer-wait", "answerWait"], ["wizard-elapsed", "elapsed"], ["wizard-usage", "usage"],
   ["wizard-model", "model"], ["wizard-voice", "voice"], ["wizard-backend", "backend"], ["wizard-backend-model", "backendModel"]])
@@ -2778,7 +2787,7 @@ $("beginner-phone").onclick = () => {
 $("beginner-start").onclick = () => {
   if ($("beginner-start").disabled) return;
   beginnerCancelled = false; beginnerError = "";
-  $("beginner-proxy").checked = $("beginner-terms").checked = $("beginner-cost").checked = false;
+  $("beginner-terms").checked = $("beginner-cost").checked = false;
   $("beginner-result").hidden = true; $("beginner-confirm").hidden = false;
   renderJourney();
 };
@@ -2808,10 +2817,9 @@ $("beginner-confirm-start").onclick = () => {
   const legacyTrial = setupTestBackend || setupBudget?.mode === "external-self-confirmation";
   $("api-elapsed").value = legacyTrial ? "300" : "0"; $("api-usage").value = legacyTrial ? "420" : "0";
   shortTimingPrevious = {};
-  // The beginner route never inherits a previous detailed-mode opt-in.
-  // Private instructions and their sideband require a separate explicit choice.
-  $("api-private-proxy").checked = selectedProvider() === "openai" && !$("beginner-proxy").disabled && $("beginner-proxy").checked;
-  $("beginner-proxy").checked = false;
+  // The beginner route never inherits a previous detailed-mode opt-in. The
+  // server offers the text proxy in every normal call it supports (v0.2.18).
+  $("api-private-proxy").checked = false;
   $("api-technical-short").checked = $("api-managed-stop").checked = false;
   $("api-use-saved").checked = setupKeyState === "saved" && !$("api-key").value.trim();
   $("api-spec").checked = $("api-external-consent").checked = $("beginner-terms").checked;

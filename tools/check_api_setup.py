@@ -1514,7 +1514,7 @@ if __name__ == "__main__":
                         page.close()
                     self.assertIn('追加費用も含めた確認と明示許可が必要', html)
                     self.assertIn('ブラウザー発信の費用は本人がアプリ外で管理します', html)
-                    self.assertIn('AIへの指示は外部に送信され、追加料金が生じる場合があります', html)
+                    self.assertIn('送ると、この内容と必要な会話文字がOpenAI（Responses）へ送られ、別に料金がかかります', html)
                     self.assertIn('相手の聴取や言い回しの正確さは未確認', html)
                     self.assertIn('実APIでの復帰は未検証', html)
                     self.assertIn('観測用接続を1本追加', html)
@@ -4543,7 +4543,12 @@ if __name__ == "__main__":
             gated = []
             adapter = SimpleNamespace(finalized=True, state='new', transport=SimpleNamespace(),
                                       usage_seconds=0, backend_usage=[], delegation_mode='responses',
-                                      private_reflection_connect=None)
+                                      private_reflection_connect=None, private_response_create=None,
+                                      review_private_proposals=False)
+            # v0.2.18: every normal call is offered the text proxy, so its
+            # private Responses route is configured (never used here).
+            adapter.configure_private_services = lambda *_args, **_kwargs: setattr(
+                adapter, 'private_response_create', lambda *_: None)
             connector = Mock(return_value=adapter)
             call_ids = [str(uuid4()), str(uuid4())]
             captured_args = [None]
@@ -4558,7 +4563,8 @@ if __name__ == "__main__":
                                     ('phase', 'budget', 'browser_user_budget')})
 
             def fake_incoming(_options, **hooks):
-                self.assertFalse(hooks['private_proxy_admitted'])
+                # The browser sent no proxy choice; the call is offered it anyway.
+                self.assertTrue(hooks['private_proxy_admitted'])
                 args = captured_args[0]
                 args.external_cost_confirmed = False
                 with self.assertRaisesRegex(RuntimeError, 'price or settings'):
@@ -4678,7 +4684,7 @@ if __name__ == "__main__":
                     started = request(endpoints[0], capture['start']['action'], nonce=nonces[0])
                     self.assertTrue(started['ok'])
                     retain_normal_projection(started)
-                    self.assertTrue(entered.wait(5))
+                    self.assertTrue(entered.wait(5), repr(endpoints[0][0].setup.result))
                     retain_normal_projection(request(endpoints[0], 'status'))
                     self.assertFalse(request(endpoints[0], 'start', nonce=nonces[0])['ok'])
                     self.assertFalse(request(endpoints[1], 'start', nonce=nonces[1])['ok'])
@@ -4873,7 +4879,8 @@ if __name__ == "__main__":
                                 self.assertTrue(prepared['ok'])
                                 values['private_proxy'] = not selected
                                 args = server.setup.prepared[0]
-                                self.assertIs(args.incoming_private_proxy, selected)
+                                # v0.2.18: offered in every normal OpenAI call, whatever the browser sent.
+                                self.assertIs(args.incoming_private_proxy, True)
                                 self.assertIsNone(args.max_elapsed)
                                 self.assertIsNone(args.max_usage_seconds)
                                 args.budget_mode = api_budget.EXTERNAL_SELF_CONFIRMATION
@@ -4883,13 +4890,15 @@ if __name__ == "__main__":
                                 self.assertTrue(request('start', nonce=prepared['preparation_nonce'])['ok'])
                                 server.setup.thread.join(5)
                                 self.assertFalse(server.setup.thread.is_alive())
-                                expected = ([(True, True, None)] if selected else []) + [(selected, selected, True)]
+                                expected = ([(True, True, None)] if selected else []) + [(True, True, True)]
                                 self.assertEqual(observed, expected)
                                 self.assertEqual(server.setup.result['reason'], 'test-stop')
                                 self.assertTrue(server.setup.result['budget_recorded'])
                                 data = json.loads((ledger.directory / 'ledger.json').read_text())
                                 journals = data.get('private_journals', {})
-                                self.assertEqual(bool(journals), selected)
+                                # v0.2.18: every normal call carries its own uncapped private journal.
+                                latest = journals[data['attempts'][-1]['id']]
+                                self.assertEqual((latest['mode'], latest['max_calls']), (api_budget.BROWSER_USER_OPERATION, None))
                                 if selected:
                                     self.assertEqual(data['version'], 7)
                                     self.assertEqual(data['attempts'][:-1], before['attempts'])

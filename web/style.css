@@ -236,6 +236,8 @@ body[data-journey-tone="success"] #mode-tag { background:#e9f4ee; border-color:#
 .call-actions small { margin-top:6px; }
 .private-proxy { margin:0 0 16px; min-width:0; }
 .private-proxy > label { margin-top:12px; }
+.private-proxy-cost { overflow-wrap:anywhere; }
+.private-proxy-cost.confirming { padding:8px 10px; border-left:4px solid #b7791f; background:#fff8e6; color:#5c3d00; font-weight:600; }
 .conversation-and-intake:has(.private-proxy:not([hidden])) .reception-panel { grid-column:1/-1; }
 .history-toolbar { display:flex; align-items:center; justify-content:space-between; gap:12px; }
 .history-toolbar p { margin:0; }
