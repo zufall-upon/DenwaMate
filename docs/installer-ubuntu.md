@@ -27,15 +27,15 @@
 
 ## 1. 導入
 
-[GitHub Releases（v0.2.16）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.16) から `DenwaMate-v0.2.16-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
+[GitHub Releases（v0.2.17）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.17) から `DenwaMate-v0.2.17-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
 
 ```sh
-tar -xzf DenwaMate-v0.2.16-ubuntu.tar.gz
-sh DenwaMate-v0.2.16/installer/ubuntu/install.sh
+tar -xzf DenwaMate-v0.2.17-ubuntu.tar.gz
+sh DenwaMate-v0.2.17/installer/ubuntu/install.sh
 ~/.local/share/denwamate/app/bin/denwamate-start --open
 ```
 
-初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.2.16` フォルダです。
+初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.2.17` フォルダです。
 
 既定:
 
@@ -243,7 +243,7 @@ E2E が確認すること(この環境で実行、`PASS`, exit 0、再実行可)
 
 ```sh
 cd <app>
-DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools/check_voice_contract.py   # 67 tests OK
+DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools/check_voice_contract.py   # 74 tests OK
 DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools/check_readiness.py        # 4 tests OK
 DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools/check_browser.py --caller-only
         # no_live_connector。Firefox161 + geckodriver + private rustc runtime。PASS。実mic不使用・合成PCM

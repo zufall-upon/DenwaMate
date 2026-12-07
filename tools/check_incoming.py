@@ -3351,6 +3351,138 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 manager.close()
             caller.close()
 
+    def test_handoff_incomplete_while_caller_speaks_keeps_the_answered_call(self):
+        """12/07 15:41: Live sent an uncorrelated "Responses handoff incomplete." while a backend
+        response was running and the caller spoke; the answered call ended as media-fault."""
+        from reception_history import ReceptionHistory
+
+        caller, manager, exercised, stopped = AudioCaller(), None, False, threading.Event()
+        commands, seen = [], {}
+
+        def observe(_stage, console):
+            nonlocal manager, exercised
+            if console.ready.is_set() and manager is None:
+                manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
+                manager.action("Originate", Channel="Local/s@denwamate-local-in/n", Application="AudioSocket",
+                               Data=f"{caller.uuid},127.0.0.1:{caller.port}", Async="true", Codecs="slin")
+            if not console.call or exercised or console.call["ai"].input_sent <= 3:
+                return
+            exercised = True
+            peer = console.call["ai"]
+            engine, original = peer.server.engine, peer.server.engine.send
+
+            def capture(message):
+                commands.append(json.loads(message))
+                original(message)
+
+            engine.send = capture
+            def response(event):
+                engine.emit({"type": "response.event", "delegation_id": "handoff-fixture", "event": event})
+
+            engine.emit({"type": "session.delegation.created",
+                         "delegation": {"id": "handoff-fixture", "target": "responses"}})
+            response({"type": "response.created", "response": {"id": "handoff-running"}})
+            # The caller starts a new turn while the backend is still responding.
+            caller_text = "\u3044\u3048\u3001\u5927\u4e08\u592b\u3067\u3059"
+            engine.emit({"type": "session.input_transcript.delta", "delta": caller_text, "start_ms": 1, "end_ms": 2})
+            engine.emit({"type": "error", "event_id": "handoff-event", "error": {
+                "type": "invalid_request_error", "code": "invalid_request_error",
+                "message": "Responses handoff incomplete."}})
+            lab.wait_for(lambda: getattr(peer.ai, "live_errors", None) or not peer.active, 4,
+                         "handoff error neither recorded nor gated")
+            seen["active"] = peer.active
+            lab.wait_for(lambda: any(p["text"] == caller_text for p in peer.ai.transcript_snapshot()),
+                         4, "caller text not retained")
+            # The running response still completes and is continued.
+            args = {"field": "name", "operation": "set", "value": "\u6728\u6751", "revision": 0,
+                    "evidence": caller_text, "question": "", "context_version": None}
+            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                      "call_id": "handoff-call", "name": "record_reception_update",
+                      "arguments": json.dumps(args, ensure_ascii=False)}})
+            response({"type": "response.completed", "response": {"id": "handoff-running", "output": []}})
+            lab.wait_for(lambda: not peer.active or any(c.get("type") == "response.create" for c in commands),
+                         4, "handoff not completed")
+            seen["continued"] = peer.active and any(c.get("type") == "response.create" for c in commands)
+            stopped.set()
+
+        try:
+            code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "15"],
+                                        observe, stopped)
+            self.assertTrue(exercised)
+            self.assertEqual(seen, {"active": True, "continued": True}, result)
+            self.assertEqual(code, 0, result)
+            records = ReceptionHistory(self.history_directory).read()
+            self.assertNotEqual(records[0]["end_reason"], "media-fault")
+            diagnostic = records[0]["media_diagnostic"]
+            self.assertIsNone(diagnostic["first_error"])
+            self.assertEqual([(e["branch"], e["client_command"], e["message"]) for e in diagnostic["live_errors"]],
+                             [("server_error", "unknown", "Responses handoff incomplete.")])
+        finally:
+            if manager:
+                manager.close()
+            caller.close()
+
+    def test_live_connection_lost_mid_call_reconnects_once_through_the_runner(self):
+        """The Live connection is lost during an answered call: the runner connects once more,
+        the new session continues without greeting again, and the call goes on."""
+        caller = AudioCaller()
+        servers = [app.LoopbackLiveServer("prompt"), app.LoopbackLiveServer("prompt")]
+        startups, attempts, dropped, consoles = [], [], [], []
+        manager = None
+        for index, server in enumerate(servers):
+            def wire(message, server=server, send=server.engine.send, index=index):
+                event = json.loads(message)
+                if event["type"] == "session.start":
+                    startups.append((index, event["session"]))
+                send(message)
+                if (index == 0 and event["type"] == "session.input_audio.append" and
+                        len(server.engine.inputs) == 5 and not dropped):
+                    dropped.append(True)
+                    threading.Thread(target=server.abort, daemon=True).start()
+            server.engine.send = wire
+        def connector(**options):
+            attempts.append(options)
+            self.assertEqual(options["api_key"], "synthetic-key")
+            server = servers[len(attempts) - 1]
+            ai = app.OpenAILiveAdapter.connect_local(f"ws://127.0.0.1:{server.port}/v1/live/sessions")
+            ai.transport = BoundedWebSocketTransport(ai.transport)
+            return ai
+        def observe(stage, console):
+            nonlocal manager
+            if not consoles: consoles.append(console)
+            if console.ready.is_set() and manager is None:
+                manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
+                manager.action("Originate", Channel="Local/s@denwamate-local-in/n", Application="AudioSocket",
+                               Data=f"{caller.uuid},127.0.0.1:{caller.port}", Async="true", Codecs="slin")
+        try:
+            argv = self.live_arguments()
+            argv[argv.index("--max-elapsed") + 1] = "12"
+            argv[argv.index("--max-usage-seconds") + 1] = "100"
+            capture = io.StringIO()
+            with redirect_stdout(capture):
+                live_trial.main(argv, connector=connector, stdin=io.StringIO("synthetic-key\n"), observer=observe)
+            result = json.loads(capture.getvalue().splitlines()[-1])
+            self.assertEqual(dropped, [True])
+            self.assertEqual((len(attempts), result["connection_attempts"]), (2, 2), result)
+            self.assertEqual([index for index, _ in startups], [0, 1])
+            self.assertIn("input", startups[0][1])       # the greeting, once
+            self.assertNotIn("input", startups[1][1])    # not again on the new session
+            self.assertIn("session.instructions.append", list(servers[1].commands))
+            diagnostic = result["media_diagnostic"]
+            self.assertEqual(diagnostic["live_recovery"]["result"], "reconnected", result)
+            self.assertEqual(diagnostic["live_recovery"]["cause"], "live-receive")
+            self.assertNotEqual(result.get("end_reason"), "media-fault", result)
+            self.assertIsNone(diagnostic["first_error"], result)
+            self.assertTrue(result["channel_end_confirmed"] and result["owned_pbx_stopped"])
+            # The lost session reported no usage: the call's usage is unknown, not zero.
+            self.assertIsNone(result["usage_seconds"])
+            self.assertGreater(len(servers[1].engine.inputs), 0)  # caller audio reaches the new session
+        finally:
+            if manager: manager.close()
+            caller.close()
+            for server in servers:
+                server.close()
+
     def test_reception_candidate_history_compatibility(self):
         """Old records remain readable; candidate metadata follows the Rust revision."""
         import copy
@@ -3786,16 +3918,21 @@ class IncomingAcceptanceTests(unittest.TestCase):
             put({"type": "session.delegation.created", "delegation": {"id": "d", "target": "responses"}})
             response({"type": "response.created", "response": {"id": "r"}})
             args = dict(field="name", operation="set", value="青木", revision=0, evidence="青木です", question="")
-            with self.assertRaises(UnicodeDecodeError):
-                response({"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "decode",
-                          "name": "propose_reception_update", "arguments": json.dumps(args, ensure_ascii=False)}})
+            # The backend is answered "unknown" (never a rejection, which could be
+            # false), so its handoff completes; the call goes on.
+            self.assertEqual(response({"type": "response.output_item.done", "item": {"type": "function_call",
+                "call_id": "decode", "name": "propose_reception_update",
+                "arguments": json.dumps(args, ensure_ascii=False)}}).kind, "control")
             adapter.stop_audio()
             response({"type": "response.completed", "response": {"id": "r", "output": []}})
         observation = adapter.delegation_observation()
         self.assertEqual(observation["counts"]["rust_result_unknown"], 2)
         self.assertEqual(observation["rejections"]["invalid_arguments"], 0)
+        self.assertEqual(observation["counts"]["proposal_rejected"], 0)
         self.assertEqual(observation["stages"]["rust"], "unknown")
-        self.assertFalse(any(event["type"] in {"response.item.create", "response.create"} for event in adapter.transport.sent))
+        outputs = [json.loads(e["item"]["output"]) for e in adapter.transport.sent if e["type"] == "response.item.create"]
+        self.assertEqual([(o["status"], o["reason"]) for o in outputs], [("unknown", "reception result unknown")])
+        self.assertFalse(any(event["type"] == "response.create" for event in adapter.transport.sent))
 
     def test_reception_unknown_control_reply_does_not_fabricate_rejection(self):
         from check_voice_contract import MemoryTransport
@@ -3833,16 +3970,19 @@ class IncomingAcceptanceTests(unittest.TestCase):
                     emit({'type': 'session.delegation.created', 'delegation': {'id': 'd', 'target': 'responses'}})
                     response({'type': 'response.created', 'response': {'id': 'r'}})
                     args = dict(field='name', operation='set', value='青木', revision=0, evidence='青木です', question='')
-                    with self.assertRaises(RuntimeError):
-                        response({'type': 'response.output_item.done', 'item': {'type': 'function_call', 'call_id': 'c',
-                                  'name': 'propose_reception_update', 'arguments': json.dumps(args, ensure_ascii=False)}})
+                    # Answered as "unknown", not as a fabricated rejection; the call goes on.
+                    self.assertEqual(response({'type': 'response.output_item.done', 'item': {'type': 'function_call',
+                        'call_id': 'c', 'name': 'propose_reception_update',
+                        'arguments': json.dumps(args, ensure_ascii=False)}}).kind, 'control')
                     adapter.stop_audio()
                     response({'type': 'response.completed', 'response': {'id': 'r'}})
                 observed = adapter.delegation_observation()
                 self.assertEqual(observed['counts']['rust_result_unknown'], 1)
                 self.assertEqual(observed['counts']['proposal_rejected'], 0)
-                self.assertEqual(observed['counts']['receipt_sent'], 0)
-                self.assertFalse(any(event['type'] in {'response.item.create', 'response.create'} for event in transport.sent))
+                self.assertEqual(observed['counts']['receipt_sent'], 1)
+                outputs = [json.loads(e['item']['output']) for e in transport.sent if e['type'] == 'response.item.create']
+                self.assertEqual([o['status'] for o in outputs], ['unknown'])
+                self.assertFalse(any(event['type'] == 'response.create' for event in transport.sent))
                 self.assertEqual(console.history_save, 'not-attempted')
 
     def test_incoming_responses_and_firefox_worklet_share_local_and_pjsip_call(self):
@@ -10194,8 +10334,10 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 injected = True
                 peer = console.call['ai']
                 peer.ai.append_instructions('fixture', marker)
+                # An account error still stops the reception (others are recorded and go on).
                 peer.server.engine.emit({'type': 'error', 'event_id': marker,
-                    'error': {'code': marker, 'message': marker, 'param': marker, 'client_event_id': marker}})
+                    'error': {'type': 'authentication_error', 'code': marker, 'message': marker, 'param': marker,
+                              'client_event_id': marker}})
                 lab.wait_for(lambda: not peer.active, 3, 'Live receive fault did not gate route')
                 snapshots.append(console.status())
                 self.assertFalse(peer.ai.audio_enabled)
@@ -10214,7 +10356,7 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 'state': 'active', 'delegation_mode': 'responses', 'audio_enabled': True,
                 'audio_gated': False, 'pending_count': 0,
                 # Not a token-shaped code, and an ID-like message: neither is kept.
-                'server_error': {'type': None, 'code': None, 'message': '[id]'}})
+                'server_error': {'type': 'authentication_error', 'code': None, 'message': '[id]'}})
             self.assertEqual(first['live_queue']['capacity'], 25)
             self.assertEqual(first['live_queue']['dropped'], 0)
             self.assertLessEqual(first['monotonic_ns'], diagnostic['end_request']['monotonic_ns'])
@@ -10263,7 +10405,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
             caller.close()
 
     def test_incoming_nested_backend_error_gates_and_reaches_public_history(self):
+        """Since v0.2.17 a failed backend step is recorded and the answered call goes on."""
         caller, manager, injected, consoles = AudioCaller(), None, False, []
+        stopped, seen = threading.Event(), {}
         marker = 'synthetic-private-backend-error'
         def observe(stage, console):
             nonlocal manager, injected
@@ -10276,21 +10420,21 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 injected = True
                 peer = console.call['ai']
                 peer.server.engine.emit({'type': 'response.event', 'event': {'type': 'error', 'message': marker}})
-                lab.wait_for(lambda: not peer.active, 3, 'backend error did not gate route')
-                self.assertFalse(peer.ai.audio_enabled)
+                lab.wait_for(lambda: peer.ai.live_errors or not peer.active, 3, 'backend error neither recorded nor gated')
+                seen['active'] = peer.active and peer.ai.audio_enabled
+                stopped.set()
         try:
-            code, result = self.execute(['--accept', '--wait-seconds', '5', '--max-elapsed', '15'], observe)
+            code, result = self.execute(['--accept', '--wait-seconds', '5', '--max-elapsed', '15'], observe, stopped)
             self.assertTrue(injected)
-            self.assertEqual((code, result['reason'], result['end_reason']), (1, 'media-fault', 'media-fault'))
+            self.assertEqual(seen, {'active': True})
+            self.assertEqual(code, 0, result)
+            self.assertNotEqual(result['end_reason'], 'media-fault')
             diagnostic = result['media_diagnostic']
-            first = diagnostic['first_error']
-            self.assertEqual((first['source'], first['code']), ('live-peer', 'live-receive'))
-            self.assertEqual((first['live_receive']['branch'], first['live_receive']['response_reference']),
-                             ('backend_error', 'missing'))
-            self.assertLessEqual(first['monotonic_ns'], diagnostic['end_request']['monotonic_ns'])
+            self.assertIsNone(diagnostic['first_error'])
+            self.assertEqual([e['branch'] for e in diagnostic['live_errors']], ['backend_error'])
             saved = consoles[0].history_store.read()[0]
             self.assertEqual(saved['media_diagnostic'], diagnostic)
-            self.assertEqual((saved['end_reason'], saved['end_status']), ('media-fault', 'fault'))
+            self.assertNotEqual(saved['end_reason'], 'media-fault')
             self.assertNotIn(marker, json.dumps((result, saved), ensure_ascii=False))
             import api_budget
             self.assertTrue(api_budget._safe_result(result)['responses_invalid_or_missing'])

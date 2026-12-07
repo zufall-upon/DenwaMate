@@ -579,7 +579,8 @@ class IncomingConsole(app.Console):
                                          backend_model=self.backend_model, sock=sock, live_greeting=self.live_greeting,
                                          transcript_archive=archive,
                                          private_proxy_enabled=self._private_proxy_enabled,
-                                         synthetic_dialogue_observation=self._synthetic_dialogue_observation)
+                                         synthetic_dialogue_observation=self._synthetic_dialogue_observation,
+                                         reconnect_factory=getattr(self.adapter_factory, "reconnect", None))
             return app.LiveMediaPeer("prompt" if scenario == "speech" else None, transport_mode=mode,
                                      wait_started=False, backend_model=self.backend_model, transcript_archive=archive,
                                      synthetic_dialogue_observation=self._synthetic_dialogue_observation)
@@ -1425,6 +1426,8 @@ class IncomingConsole(app.Console):
         ai.ai.reception_fragment = fragment
         ai.ai.reception_proposal = propose
         ai.ai.reception_complete_hook = lambda: self.request_reception_finish(ai)
+        if hasattr(ai, "reconnect_context"):
+            ai.reconnect_context = self.reconnect_context_text
         def proxy_proposal(args):
             with self.lock:
                 call = self.call
@@ -1825,6 +1828,22 @@ class IncomingConsole(app.Console):
         return (peer.media_queue_snapshot() if peer else None,
                 caller.external_queue_snapshot() if caller and caller.source == 'external-pcm' else None)
 
+    def reconnect_context_text(self):
+        """The reception's fields as text for a replacement Live session."""
+        snapshot = self.reception_snapshot
+        if not isinstance(snapshot, dict) or not isinstance(snapshot.get("fields"), dict):
+            return ""
+        states = {"confirmed": "相手が確認済み", "pending": "相手の確認待ち", "missing": "まだ聞いていない",
+                  "refused": "相手が辞退"}
+        parts = []
+        for field, label in (("name", "氏名"), ("purpose", "用件"), ("callback", "折り返し")):
+            item = snapshot["fields"].get(field)
+            if not isinstance(item, dict):
+                continue
+            value = item.get("value") if isinstance(item.get("value"), str) else ""
+            parts.append(f"{label}: {value or '（なし）'}（{states.get(item.get('state'), 'その他')}）")
+        return ("受付で記録済みの内容（もう一度聞き直さないこと）: " + "、".join(parts)) if parts else ""
+
     def note_media_failure(self, source, code, error=None):
         event = md.fault(source, code, error)
         event['live_queue'], event['external_queue'] = self._media_queues(self.call)
@@ -1966,6 +1985,10 @@ class IncomingConsole(app.Console):
             survived = copy.deepcopy(getattr(getattr(call['ai'], 'ai', None), 'live_errors', None))
             if isinstance(survived, list) and md.valid_live_errors(survived):
                 self.media_diagnostic['live_errors'] = survived
+            # The call's one automatic Live reconnection, if it was attempted.
+            recovery = copy.deepcopy(getattr(call['ai'], 'live_recovery', None))
+            if md.valid_live_recovery(recovery):
+                self.media_diagnostic['live_recovery'] = recovery
 
     def before_finish(self, call):
         if self.finish_request is None:
@@ -2617,7 +2640,8 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                         result["reason"] = "media-fault"
                         break
                 if max_usage_seconds is not None and console.resources and console.resources.get("ai"):
-                    usage = console.resources["ai"].ai.usage_seconds
+                    peer = console.resources["ai"]
+                    usage = peer.total_usage_seconds() if hasattr(peer, "total_usage_seconds") else peer.ai.usage_seconds
                     if usage is not None and usage >= max_usage_seconds:
                         result["reason"] = "usage-limit"
                         break
@@ -2755,9 +2779,11 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
     capture_dir = getattr(args, "incoming_live_capture_directory", None)
     del key
     def abort():
-        if adapters and hasattr(adapters[0].transport, "abort"):
-            try: adapters[0].transport.abort()
-            except Exception: pass  # An unconfirmed abort is never a successful close.
+        # Every session of this call, including one that replaced a lost one.
+        for adapter in list(adapters):
+            if hasattr(adapter.transport, "abort"):
+                try: adapter.transport.abort()
+                except Exception: pass  # An unconfirmed abort is never a successful close.
     console_box = [None]
     def stop_short_media():
         stop_event.set()
@@ -2791,9 +2817,18 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         timer.daemon = True
         timer.start()
         watchdogs.append(timer)
-    def factory():
+    def factory(reconnect=False):
         nonlocal attempts, diagnostic, failed_diagnostic
-        if attempts or stop_event.is_set() or time.monotonic() >= media_deadline:
+        # One connection per call, and one replacement of it during the call
+        # when that session became unusable (LiveMediaPeer._reconnect).
+        # The replacement must leave the same headroom before the call's limit
+        # as the first connection's media deadline does.
+        reconnect_limit = None if deadline is None else deadline - min(close_grace, args.max_elapsed / 4)
+        if reconnect:
+            if (attempts != 1 or not adapters or stop_event.is_set() or
+                    (reconnect_limit is not None and time.monotonic() >= reconnect_limit)):
+                raise RuntimeError("replacement incoming Live connection unavailable")
+        elif attempts or stop_event.is_set() or time.monotonic() >= media_deadline:
             raise RuntimeError("single incoming Live connection unavailable")
         if (getattr(args, 'budget_mode', None) != captured_mode or
                 (browser_user_operation and
@@ -2807,11 +2842,18 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                  api_budget._runtime_fingerprint() != api_budget._LOADED_FINGERPRINT))):
             raise RuntimeError("external price or settings unavailable")
         attempts += 1
-        diagnostic.mark("connect_attempt")
+        if reconnect:
+            # The first connection's startup record stays as it was.
+            own_diagnostic = StartupDiagnostics()
+        else:
+            own_diagnostic = diagnostic
+        own_diagnostic.mark("connect_attempt")
+        limit = (reconnect_limit if reconnect_limit is not None else time.monotonic() + 5) if reconnect else media_deadline
         try:
-            api_key = box.pop()
+            # Kept for the call's one replacement connection; cleared at the end.
+            api_key = box[0]
             adapter = connector(api_key=api_key, allow_network=True,
-                                open_timeout=min(5, max(0.001, media_deadline - time.monotonic())))
+                                open_timeout=min(5, max(0.001, limit - time.monotonic())))
             adapters.append(adapter)
             adapter.managed_response_stop = managed_stop
             if private_budget is not None:
@@ -2828,6 +2870,8 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                 adapter.review_private_proposals = True
             del api_key
         except Exception as error:
+            if reconnect:
+                raise
             try:
                 safe = clean_startup_diagnostic(getattr(error, "startup_diagnostic", None))
             except Exception:
@@ -2837,6 +2881,12 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             else:
                 diagnostic.fail(error)
             raise
+        if reconnect:
+            adapter.startup_diagnostic = own_diagnostic
+            own_diagnostic.mark("ws_established")
+            if capture_dir is not None:
+                adapter.enable_short_output_capture()
+            return adapter
         existing = getattr(adapter, "startup_diagnostic", None)
         if type(existing) is StartupDiagnostics and existing.snapshot()["stage"] is not None:
             diagnostic = existing
@@ -2862,6 +2912,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                 raise
             watchdogs.append(timer)
         return adapter
+    factory.reconnect = lambda: factory(reconnect=True)
     result = {"mode": "live", "media_mode": "incoming", "reason": "error", "finalization": "unconfirmed",
               "channel_end_confirmed": False}
     try:
@@ -2932,26 +2983,32 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
     finally:
         box.clear()
         if adapters and not result.get('cleanup_running'):
-            adapter = adapters[0]
-            if not adapter.finalized and adapter.state in {"new", "starting", "active"}:
-                if short:
-                    closed = threading.Event()
-                    def close_adapter():
-                        try: adapter.close(timeout=max(0, deadline - time.monotonic()))
+            for adapter in list(adapters):
+                if result.get('cleanup_running'):
+                    break
+                if not adapter.finalized and adapter.state in {"new", "starting", "active"}:
+                    if short:
+                        closed = threading.Event()
+                        def close_adapter(adapter=adapter):
+                            try: adapter.close(timeout=max(0, deadline - time.monotonic()))
+                            except Exception: abort()
+                            finally: closed.set()
+                        closer = threading.Thread(target=close_adapter, daemon=True)
+                        closer.start()
+                        if not closed.wait(max(0, deadline - time.monotonic())):
+                            stop_event.set(); abort()
+                            result.update(reason='cleanup-unconfirmed', cleanup_running=True)
+                    else:
+                        try: adapter.close(timeout=close_grace if unlimited else max(0, deadline - time.monotonic()))
                         except Exception: abort()
-                        finally: closed.set()
-                    closer = threading.Thread(target=close_adapter, daemon=True)
-                    closer.start()
-                    if not closed.wait(max(0, deadline - time.monotonic())):
-                        stop_event.set(); abort()
-                        result.update(reason='cleanup-unconfirmed', cleanup_running=True)
-                else:
-                    try: adapter.close(timeout=close_grace if unlimited else max(0, deadline - time.monotonic()))
-                    except Exception: abort()
-            result["usage_seconds"] = adapter.usage_seconds
-            result["backend_usage"] = list(adapter.backend_usage)
+            # A replaced session's usage counts too; unknown if any is unknown.
+            usages = [adapter.usage_seconds for adapter in adapters]
+            result["usage_seconds"] = None if any(value is None for value in usages) else sum(usages)
+            result["backend_usage"] = [item for adapter in adapters for item in adapter.backend_usage]
+            adapter = adapters[0]
             result["structured_reception"] = "responses" if adapter.delegation_mode == "responses" else "not-connected-client-mode"
-            result["finalization"] = "closed" if adapter.finalized and not result.get('cleanup_running') else "unconfirmed"
+            result["finalization"] = ("closed" if all(a.finalized for a in adapters) and not result.get('cleanup_running')
+                                      else "unconfirmed")
             if capture_dir is not None:
                 captured = adapter.short_output_capture()
                 result["diagnostic_audio"] = {"saved": False, "pcmu_bytes": len(captured[0]) if captured else 0,

@@ -107,6 +107,20 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
     message: "Conversation already has an active response"}]}};
   assert.match(vm.runInContext("phoneStatusView()", context).detail,
     /通話を続けたAI接続のエラー（response\.create への応答）：種類 invalid_request_error・コード conversation_already_has_active_response・内容 Conversation already has an active response/);
+  // v0.2.17: an uncorrelated error is not tied to a command; a lost connection was replaced.
+  context.setupResult = {...context.setupResult, media_diagnostic: {first_error: null,
+    live_recovery: {cause: "live-receive", result: "reconnected"},
+    live_errors: [{branch: "server_error", client_command: "unknown", type: "invalid_request_error",
+      code: "invalid_request_error", message: "Responses handoff incomplete."},
+      {branch: "backend_response_failed", client_command: "unknown", type: null, code: null, message: null}]}};
+  const recovered = vm.runInContext("phoneStatusView()", context).detail;
+  assert.match(recovered, /AIとの接続が使えなくなったため（受信できなくなった）、自動で接続し直して応対を続けました。/);
+  assert.match(recovered, /通話を続けたAI接続のエラー（AI接続のエラー・こちらの送信への応答ではない）：種類 invalid_request_error・コード invalid_request_error・内容 Responses handoff incomplete\./);
+  assert.match(recovered, /通話を続けたAI接続のエラー（受付整理の処理が失敗・こちらの送信への応答ではない）：種類・コードの記録なし/);
+  context.setupResult = {...context.setupResult, media_diagnostic: {first_error: null,
+    live_recovery: {cause: "live-closed-active", result: "failed"}}};
+  assert.match(vm.runInContext("phoneStatusView()", context).detail,
+    /AIとの接続が使えなくなり（AI側のセッションが終了した）、自動の接続し直しにも失敗しました。/);
   console.log("PASS: an ended, saved call is not reported as an unknown end; caller-audio counts are shown.");
 }
 

@@ -430,13 +430,30 @@ def safe_server_error(detail):
             'message': message}
 
 
-# Errors that leave this Live session or account unusable. Any other rejection
-# of a backend continuation (response.create) leaves the conversation itself
-# running: the reception stops only the delegated work it asked to continue.
-LIVE_FATAL_ERROR_TYPES = frozenset({'authentication_error', 'permission_error'})
-LIVE_FATAL_ERROR_CODES = frozenset({'insufficient_quota', 'session_expired', 'session_closed', 'session_not_found',
-                                    'invalid_api_key'})
+# What a Live error event does to the call. Only an unusable account or key
+# stops the reception (a new connection would fail the same way); an ended or
+# expired session is replaced once by a new connection (LiveMediaPeer). Every
+# other error, answered command or not, is recorded and the call goes on: on
+# the 12/07 15:41 call an uncorrelated invalid_request_error "Responses handoff
+# incomplete." (the caller spoke while a backend response was still running)
+# ended an answered call that could have continued.
+LIVE_STOP_ERROR_TYPES = frozenset({'authentication_error', 'permission_error'})
+LIVE_STOP_ERROR_CODES = frozenset({'insufficient_quota', 'invalid_api_key'})
+LIVE_RECONNECT_ERROR_CODES = frozenset({'session_expired', 'session_closed', 'session_not_found'})
+LIVE_FATAL_ERROR_TYPES = LIVE_STOP_ERROR_TYPES
+LIVE_FATAL_ERROR_CODES = LIVE_STOP_ERROR_CODES | LIVE_RECONNECT_ERROR_CODES
 LIVE_RECOVERED_ERRORS_LIMIT = 8
+# A session that keeps failing is replaced rather than skipped forever.
+LIVE_SKIPPED_ERRORS_LIMIT = 32
+
+
+def live_error_disposition(info):
+    """'stop', 'reconnect' or 'continue' for a safe_server_error() result."""
+    if info.get('type') in LIVE_STOP_ERROR_TYPES or info.get('code') in LIVE_STOP_ERROR_CODES:
+        return 'stop'
+    if info.get('code') in LIVE_RECONNECT_ERROR_CODES:
+        return 'reconnect'
+    return 'continue'
 # A sent continuation is outstanding until the backend starts its response.
 CONTINUATION_SETTLE_SECONDS = 10.0
 
@@ -972,9 +989,24 @@ class OpenAILiveAdapter:
         # Live errors the call survived (rejected backend continuations), with
         # their safe type/code/message, for the media diagnostic.
         self.live_errors = []
+        self._live_error_count = 0
+        self._answered_untracked = set()
         # (delegation ID, monotonic deadline) of a sent backend continuation that
         # has not yet started a response; no other response.create meanwhile.
         self._continuation_outstanding = None
+
+    def _note_live_error(self, branch, command, info):
+        """Record an error the call goes on after; a session that keeps failing is replaced."""
+        self._live_error_count += 1
+        if len(self.live_errors) < LIVE_RECOVERED_ERRORS_LIMIT:
+            self.live_errors.append({**md.clock(), 'branch': branch,
+                                     'client_command': command if command in md.LIVE_CLIENT_COMMANDS else 'unknown',
+                                     'type': info.get('type'), 'code': info.get('code'), 'message': info.get('message')})
+        if self._live_error_count > LIVE_SKIPPED_ERRORS_LIMIT:
+            error = live_receive_error(branch if branch in md.LIVE_RECEIVE_BRANCHES else 'unknown',
+                                       'Live errors kept recurring')
+            error._denwamate_disposition = 'reconnect'
+            raise error
 
     def _observe(self, name, *, rejection=False):
         # Only locally selected keys are accepted; never retain a wire value.
@@ -1360,6 +1392,13 @@ class OpenAILiveAdapter:
                     error._denwamate_receive_diagnostic = detail
                 except (AttributeError, TypeError):
                     pass
+            if (getattr(error, '_denwamate_disposition', None) is None and state == 'active' and not gated and
+                    not isinstance(error, (ConnectionClosed, OSError))):
+                # A malformed or unexpected event, a local callback failure or
+                # a processing timeout loses that one event, not the call.
+                self.delegation_diagnostics.append('Live event skipped (' + branch + ')')
+                self._note_live_error(branch, client_command, {})
+                return VoiceEvent("control")
             if processing_timeout:
                 raise error from None
             raise
@@ -1408,21 +1447,23 @@ class OpenAILiveAdapter:
             command, reference, context = self._sent_commands.correlate_detail(
                 detail.get('client_event_id'), event.get('client_event_id'))
             info = safe_server_error(detail)
-            if (self.state == "active" and command == 'response.create' and reference == 'matched' and
-                    context is not None and info['type'] not in LIVE_FATAL_ERROR_TYPES and
-                    info['code'] not in LIVE_FATAL_ERROR_CODES):
-                # A rejected backend continuation (12/07 14:55 call: one sent
-                # after a completed response, rejected with an unrecorded code)
-                # ends only that delegated work; the caller and GPT-Live go on.
-                with self._pending_lock:
-                    self._continuation_outstanding = None
-                if len(self.live_errors) < LIVE_RECOVERED_ERRORS_LIMIT:
-                    self.live_errors.append({**md.clock(), 'client_command': command, **info})
-                self.delegation_diagnostics.append("continuation rejected and skipped (" + code + ")")
+            disposition = live_error_disposition(info)
+            if self.state == "active" and disposition == 'continue':
+                # Recorded, and the call goes on: a rejected backend continuation
+                # (12/07 14:55) ends only that delegated work; an uncorrelated
+                # rejection (12/07 15:41 "Responses handoff incomplete.") only
+                # the turn the server could not hand to the backend.
+                if command == 'response.create' and reference == 'matched' and context is not None:
+                    with self._pending_lock:
+                        self._continuation_outstanding = None
+                self.delegation_diagnostics.append("Live error recorded and skipped (" + code + ")")
+                self._note_live_error('server_error', command, info)
                 return VoiceEvent("control")
-            raise live_receive_error('server_error', 'Live rejected command: ' + code, code, command,
-                                     client_reference=reference, continuation_context=context,
-                                     server_error=info)
+            error = live_receive_error('server_error', 'Live rejected command: ' + code, code, command,
+                                       client_reference=reference, continuation_context=context,
+                                       server_error=info)
+            error._denwamate_disposition = disposition
+            raise error
         if kind == "session.started":
             if self.state != "starting":
                 raise live_receive_error('unexpected_session_started', 'unexpected session.started')
@@ -1537,13 +1578,17 @@ class OpenAILiveAdapter:
             self.backend_usage.append({})
             self._backend_usage_unknown = True
 
-    def _untracked_function_call(self, diagnostic, after_gate):
+    def _untracked_function_call(self, diagnostic, after_gate, call_id=None):
         self.delegation_diagnostics.append(diagnostic)
         self._mark_backend_usage_unknown()
         if not after_gate and not self._audio_gated:
-            # There is no safe call/response association to return or retry.
-            # Do not let another delegation continue past the missing output.
-            raise live_receive_error('backend_call_untracked', 'Live function call could not be tracked')
+            # There is no safe call/response association to apply it to. Answer
+            # it as rejected, once, so the backend is not left waiting, and go on.
+            self._note_live_error('backend_call_untracked', 'unknown', {})
+            if (isinstance(call_id, str) and call_id and len(call_id) <= 256 and
+                    call_id not in self._answered_untracked and len(self._answered_untracked) < 512):
+                self._answered_untracked.add(call_id)
+                self._send_reception_result(call_id, {"status": "rejected", "reason": "untracked function call"})
 
     def _response_event_locked(self, envelope, after_gate):
         delegation_id, nested = envelope.get("delegation_id"), envelope.get("event")
@@ -1577,13 +1622,27 @@ class OpenAILiveAdapter:
                     # for other Responses usage and the Live closed event.
                     self.delegation_diagnostics.append(branches[kind] + " after audio gate (" + reference + ")")
                     return
-                raise live_receive_error(branches[kind], 'Live backend response did not complete',
-                                         response_reference=reference)
+                # The delegated work failed; the conversation does not. Retire
+                # that response so its delegation can start again, and drop
+                # results it can no longer use.
+                failure = (response.get('error') if isinstance(response, dict) else None) or nested.get('error') or nested
+                self.delegation_diagnostics.append(branches[kind] + " recorded and skipped (" + reference + ")")
+                if reference == 'matched':
+                    state = self.delegations[delegation_id]
+                    for call_id in list(state['pending']):
+                        self._pending_reception.pop(call_id, None)
+                    state.update(response=None, calls=0, completed=False, receipts=0, receipt_classes=set(), pending=set())
+                    if (self._continuation_outstanding is not None and
+                            self._continuation_outstanding[0] == delegation_id):
+                        self._continuation_outstanding = None
+                self._note_live_error(branches[kind], 'unknown', safe_server_error(failure))
+                return
         is_function_call = (isinstance(nested, dict) and nested.get('type') == 'response.output_item.done' and
                             isinstance(nested.get('item'), dict) and nested['item'].get('type') == 'function_call')
         if not isinstance(delegation_id, str) or not isinstance(nested, dict) or delegation_id not in self.delegations:
             if is_function_call:
-                self._untracked_function_call('unknown delegation for function call', after_gate)
+                self._untracked_function_call('unknown delegation for function call', after_gate,
+                                              nested.get('item', {}).get('call_id'))
             else:
                 self.delegation_diagnostics.append("unknown delegation or malformed event")
             return
@@ -1595,7 +1654,7 @@ class OpenAILiveAdapter:
                 if isinstance(response.get("id"), str) and isinstance(response.get("usage"), dict):
                     self._record_backend_usage(delegation_id, response["id"], response["usage"])
             if is_function_call:
-                self._untracked_function_call('quarantined ambiguous delegation', after_gate)
+                self._untracked_function_call('quarantined ambiguous delegation', after_gate, nested['item'].get('call_id'))
             else:
                 self.delegation_diagnostics.append("quarantined ambiguous delegation")
             return
@@ -1637,7 +1696,7 @@ class OpenAILiveAdapter:
                 return
             call_id, name, arguments = item.get("call_id"), item.get("name"), item.get("arguments")
             if state["response"] is None or not isinstance(call_id, str) or not call_id or len(call_id) > 256:
-                self._untracked_function_call('invalid function call identity', after_gate)
+                self._untracked_function_call('invalid function call identity', after_gate, call_id)
                 return
             if call_id in self.tool_calls:
                 self._observe("duplicate_function_call")
@@ -1652,8 +1711,10 @@ class OpenAILiveAdapter:
                 if after_gate or self._audio_gated:
                     return
                 # Silently dropping a valid call can let another delegation
-                # continue while this required output is still missing.
-                raise live_receive_error('backend_call_capacity', 'Live function call capacity exceeded')
+                # continue while this required output is still missing: answer it.
+                self._note_live_error('backend_call_capacity', 'unknown', {})
+                self._send_reception_result(call_id, {"status": "rejected", "reason": "function call capacity exceeded"})
+                return
             # A call ID is idempotent only within its original Response. A
             # collision elsewhere cannot borrow that Response's result output.
             self.tool_calls[call_id] = (delegation_id, state["response"])
@@ -1696,7 +1757,7 @@ class OpenAILiveAdapter:
                     if name == "record_reception_update":
                         args["_semantic"] = True
                     audit_args = args
-                    result = self.reception_proposal(delegation_id, call_id, args) if self.reception_proposal else {"status": "rejected", "reason": "reception not connected"}
+                    result = self._propose(delegation_id, call_id, args) if self.reception_proposal else {"status": "rejected", "reason": "reception not connected"}
             if result.get("status") == "pending":
                 if len(self._pending_reception) >= PENDING_RECEPTION_LIMIT:
                     result = {**result, "status": "rejected", "reason": "pending capacity exceeded"}
@@ -1722,6 +1783,22 @@ class OpenAILiveAdapter:
                 self._record_backend_usage(delegation_id, state["response"], response["usage"])
             state["completed"] = True
             self._continue_response(state, after_gate, trigger='response_completed')
+
+    def _propose(self, delegation_id, call_id, args):
+        """The reception's answer to a backend function call; never no answer.
+
+        A failed or timed-out reception callback used to end the call and left
+        the backend waiting for this output. Its result is unknown (Rust may
+        have applied it; revisions guard a repeat): the backend is told so and
+        asked to check again, and the call goes on.
+        """
+        try:
+            return self.reception_proposal(delegation_id, call_id, args)
+        except Exception:
+            self.delegation_diagnostics.append("reception callback failed; answered as unknown")
+            self._note_live_error('unknown', 'unknown', {})
+            # Not a rejection: the operation may have been applied.
+            return {"status": "unknown", "reason": "reception result unknown", "retry_required": True}
 
     def _send_reception_result(self, call_id, result, audit_args=None):
         if self.reception_diagnostic_observer is not None and audit_args is not None:
@@ -1826,7 +1903,7 @@ class OpenAILiveAdapter:
                     # application context, not a semantic rejection of assent.
                     # The bounded queue is released; the backend may re-review
                     # and make a new call if the material subsequently arrives.
-                    result = self.reception_proposal(pending["delegation"], call_id,
+                    result = self._propose(pending["delegation"], call_id,
                         {**pending["args"], "_material_timeout": True})
                     if result.get("status") == "pending":
                         result = {**result, "result": "error:evidence-pending", "retry_required": True,
@@ -1837,7 +1914,7 @@ class OpenAILiveAdapter:
                               "reason": "caller evidence timeout"}
                 else:
                     retry_args = {**pending["args"], "_deadline": pending["deadline"]}
-                    result = self.reception_proposal(pending["delegation"], call_id, retry_args)
+                    result = self._propose(pending["delegation"], call_id, retry_args)
                     if result.get("status") == "pending":
                         if pending['args'].get('_semantic') and time.monotonic() >= pending['deadline']:
                             result = {**result, "result": "error:evidence-pending", "retry_required": True,

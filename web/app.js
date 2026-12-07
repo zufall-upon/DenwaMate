@@ -201,11 +201,22 @@ function liveErrorText(diagnostic) {
   if (!diagnostic || typeof diagnostic !== "object") return "";
   const describe = e => [e.type ? "種類 " + e.type : "", e.code ? "コード " + e.code : "", e.message ? "内容 " + e.message : ""]
     .filter(Boolean).join("・") || "種類・コードの記録なし";
+  const kinds = {server_error: "AI接続のエラー", backend_response_failed: "受付整理の処理が失敗",
+    backend_response_incomplete: "受付整理の処理が途中で終了", backend_error: "受付整理のエラー",
+    backend_call_untracked: "受付整理の呼び出しを対応付けられず", backend_call_capacity: "受付整理の呼び出しが上限超過",
+    unexpected_session_started: "想定外の開始通知", unknown: "処理できなかった通知"};
+  const answered = command => command && command !== "unknown" ? command + " への応答" : "こちらの送信への応答ではない";
   const lines = [], live = diagnostic.first_error?.live_receive;
-  if (live && live.branch === "server_error") lines.push("受付を止めたAI接続のエラー（" + (live.client_command || "不明") + " への応答）：" +
+  const recovery = diagnostic.live_recovery;
+  const causes = {"live-receive": "受信できなくなった", "live-closed-active": "AI側のセッションが終了した", "live-input-send": "音声を送れなくなった"};
+  if (recovery && typeof recovery === "object") lines.push(recovery.result === "reconnected" ?
+    "AIとの接続が使えなくなったため（" + (causes[recovery.cause] || "原因不明") + "）、自動で接続し直して応対を続けました。" :
+    "AIとの接続が使えなくなり（" + (causes[recovery.cause] || "原因不明") + "）、自動の接続し直しにも失敗しました。");
+  if (live && live.branch === "server_error") lines.push("受付を止めたAI接続のエラー（" + answered(live.client_command) + "）：" +
     (live.server_error ? describe(live.server_error) : "分類 " + live.server_code + "（種類・内容は記録されていません）"));
   for (const e of Array.isArray(diagnostic.live_errors) ? diagnostic.live_errors : [])
-    if (e && typeof e === "object") lines.push("通話を続けたAI接続のエラー（" + e.client_command + " への応答）：" + describe(e));
+    if (e && typeof e === "object") lines.push("通話を続けたAI接続のエラー（" + (e.branch ? (kinds[e.branch] || e.branch) + "・" : "") +
+      answered(e.client_command) + "）：" + describe(e));
   return lines.join("\n");
 }
 function receptionHistory() {

@@ -53,14 +53,31 @@ def valid_server_error(value):
 
 
 def valid_live_errors(value):
-    """Live errors the call survived: at most eight, each with its time and command."""
+    """Live errors the call went on after: at most eight, each with its time and command.
+
+    v0.2.16 kept only rejected continuations (no branch); from v0.2.17 every
+    recorded error has its local branch and may answer no command ('unknown').
+    """
     keys = {'at_ms', 'monotonic_ms', 'monotonic_ns', 'client_command', 'type', 'code', 'message'}
     return (type(value) is list and 0 < len(value) <= 8 and
-            all(type(item) is dict and set(item) == keys and
+            all(type(item) is dict and set(item) in (keys, keys | {'branch'}) and
                 all(type(item[k]) is int and item[k] >= 0 for k in ('at_ms', 'monotonic_ms', 'monotonic_ns')) and
                 item['monotonic_ms'] == item['monotonic_ns'] // 1_000_000 and
-                item['client_command'] in LIVE_CLIENT_COMMANDS and
+                (item['client_command'] in LIVE_CLIENT_COMMANDS or
+                 ('branch' in item and item['client_command'] == 'unknown')) and
+                ('branch' not in item or item['branch'] in LIVE_RECEIVE_BRANCHES) and
                 valid_server_error({k: item[k] for k in ('type', 'code', 'message')}) for item in value))
+
+
+LIVE_RECOVERY_CAUSES = frozenset({'live-receive', 'live-closed-active', 'live-input-send'})
+
+
+def valid_live_recovery(value):
+    """The one automatic Live reconnection of a call: when, why, and whether it worked."""
+    return (type(value) is dict and set(value) == {'at_ms', 'monotonic_ms', 'monotonic_ns', 'cause', 'result'} and
+            all(type(value[k]) is int and value[k] >= 0 for k in ('at_ms', 'monotonic_ms', 'monotonic_ns')) and
+            value['monotonic_ms'] == value['monotonic_ns'] // 1_000_000 and
+            value['cause'] in LIVE_RECOVERY_CAUSES and value['result'] in ('reconnected', 'failed'))
 
 
 def valid_live_receive(value):
@@ -191,8 +208,9 @@ def validate(value):
     reasons = {'media-fault', 'channel-ended', 'time-limit', 'test-stop', 'local-end', 'local-bye',
                'mobile-channel-ended', 'reception-complete', 'no-response', 'other'}
     base = {'version', 'connection_generation', 'first_error', 'end_request', 'live_queue', 'external_queue'}
-    if (not isinstance(value, dict) or set(value) not in (base, base | {'live_errors'}) or
+    if (not isinstance(value, dict) or not base <= set(value) or set(value) - base - {'live_errors', 'live_recovery'} or
             ('live_errors' in value and not valid_live_errors(value['live_errors'])) or
+            ('live_recovery' in value and not valid_live_recovery(value['live_recovery'])) or
             value['version'] != 1 or not integer(value['connection_generation']) or value['connection_generation'] == 0 or
             not live_queue(value['live_queue']) or not external_queue(value['external_queue'])):
         raise ValueError('invalid media diagnostic')

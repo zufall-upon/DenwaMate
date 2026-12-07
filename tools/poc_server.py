@@ -356,7 +356,7 @@ class LiveMediaPeer:
     def __init__(self, fixture=None, transport_mode="memory", transport_factory=None, wait_started=True,
                  adapter_factory=None, model="gpt-live-1", voice="marin", backend_model=None, sock=None,
                  live_greeting=None, transcript_archive=None, private_proxy_enabled=False,
-                 synthetic_dialogue_observation=False):
+                 synthetic_dialogue_observation=False, reconnect_factory=None):
         if type(synthetic_dialogue_observation) is not bool:
             raise ValueError("invalid synthetic dialogue observation")
         if synthetic_dialogue_observation and wait_started:
@@ -404,6 +404,20 @@ class LiveMediaPeer:
         # Captured at startup, never switched back to primary within this AI
         # segment. Ordinary calls without an admitted factory are unchanged.
         self.reflection_selected = callable(self.ai._private_reflection_connect)
+        # One automatic reconnection of an answered call whose Live session
+        # became unusable (connection lost, session ended, repeated errors):
+        # a new session continues the same AI segment, transcript and reception.
+        self._reconnect_factory = (reconnect_factory if callable(reconnect_factory) and not self.reflection_selected
+                                   and not synthetic_dialogue_observation else None)
+        self._start_options = {'model': model, 'voice': voice, 'backend_model': backend_model,
+                               'private_proxy_enabled': private_proxy_enabled}
+        self._reconnect_lock = threading.Lock()
+        self.reconnects_left = 1 if self._reconnect_factory else 0
+        self.live_recovery = None
+        self.retired_ais = []
+        # Installed by the incoming console: the reception's current fields as
+        # text, given to the new session together with the conversation.
+        self.reconnect_context = None
         self.reflection = None
         self.packets = 0
         self.input_sent = 0
@@ -784,10 +798,24 @@ class LiveMediaPeer:
                     self.input_dropped += 1
                     self.gate("mock Live input queue latency exceeded 500ms", fault_code='input-queue-stale')
                     return
-                if not self.ai.append_audio(data):
+                current = self.ai
+                try:
+                    accepted = current.append_audio(data)
+                except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError):
+                    if self.sender_stopped.is_set() or not self._reconnect(current, 'live-input-send'):
+                        raise
+                    self._drop_input_after_reconnect()
+                    next_send = 0.0
+                    continue
+                if not accepted:
                     if self.sender_stopped.is_set():
                         self.input_cleared += 1
                         return
+                    if self.ai is not current or (current.state != 'active' and
+                                                  self._reconnect(current, 'live-input-send')):
+                        self._drop_input_after_reconnect()
+                        next_send = 0.0
+                        continue
                     self.input_dropped += 1
                     self.gate("mock Live rejected captured input", fault_code='input-rejected')
                     return
@@ -820,12 +848,18 @@ class LiveMediaPeer:
             if self.receive_stopped.is_set():
                 return
         while not self.receive_stopped.is_set():
+            failed = self.ai
             try:
-                event = self.ai.receive(0.05)
+                event = failed.receive(0.05)
             except TimeoutError:
                 continue
             except (OSError, ValueError, RuntimeError, ConnectionClosed, KeyError, TypeError) as error:
                 detail = getattr(error, '_denwamate_receive_diagnostic', None)
+                # A lost connection, an ended session or recurring errors: one
+                # new session continues the call. An unusable account stops it.
+                if (getattr(error, '_denwamate_disposition', None) != 'stop' and
+                        self._reconnect(failed, 'live-receive')):
+                    continue
                 # Preserve a known local classification, never an exception or
                 # provider message from an unrelated receive/callback failure.
                 label = (detail['branch'] if md.valid_live_receive(detail) else 'unknown')
@@ -852,6 +886,8 @@ class LiveMediaPeer:
                         return
                 self.startup_ready.set()
             if event.kind == "closed":
+                if self._reconnect(failed, 'live-closed-active'):
+                    continue
                 self.gate("mock Live closed while audio route was active", fault_code='live-closed-active')
                 return
             if event.kind == "audio" and event.audio:
@@ -863,6 +899,120 @@ class LiveMediaPeer:
                 except (OSError, ValueError) as error:
                     self.gate(f"mock peer send: {md.exception_class(error)}", fault_code='output-udp-send', fault_exception=error)
                     return
+
+    def _drop_input_after_reconnect(self):
+        # Caller audio queued while the session was replaced is stale; the new
+        # session starts from current audio rather than tripping the 500 ms check.
+        while True:
+            try:
+                self.input_queue.get_nowait()
+                self.input_cleared += 1
+            except queue.Empty:
+                break
+
+    def total_usage_seconds(self):
+        """Live usage of this call over every session; None while any is unknown."""
+        values = [ai.usage_seconds for ai in (*self.retired_ais, self.ai)]
+        return None if any(value is None for value in values) else sum(values)
+
+    def _reconnect_instructions(self, old):
+        lines = []
+        with old._transcript_lock:
+            items = list(old._frozen_transcripts if old._frozen_transcripts is not None else old.transcripts)
+        for item in items:
+            speaker = "相手" if item.kind == "caller_text" else "AI"
+            if lines and lines[-1][0] == speaker:
+                lines[-1][1].append(item.text)
+            else:
+                lines.append((speaker, [item.text]))
+        conversation = "\n".join(f"{speaker}: {''.join(parts)}" for speaker, parts in lines)[-3000:]
+        context = ""
+        if callable(self.reconnect_context):
+            try:
+                value = self.reconnect_context()
+                context = value if isinstance(value, str) else ""
+            except Exception:
+                context = ""
+        return ("通信の都合で、同じ電話の受付を新しい接続で続けています。もう一度挨拶したり名乗り直したりせず、"
+                "接続のことには触れずに、直前の話の続きから自然に応対してください。"
+                + ("\nこれまでの会話（最後が最新）:\n" + conversation if conversation else "")
+                + ("\n" + context if context else ""))
+
+    def _reconnect(self, failed, cause):
+        """Replace an unusable Live session once, during an answered call. True if self.ai works."""
+        with self._reconnect_lock:
+            if self.ai is not failed:
+                return True  # Another thread already replaced it.
+            if (not self.active or self.reconnects_left <= 0 or self._reconnect_factory is None or
+                    not self.primary_started.is_set() or self.receive_stopped.is_set()):
+                return False
+            self.reconnects_left -= 1
+            at = md.clock()
+            new = None
+            try:
+                new = self._reconnect_factory()
+                for name in ('reception_fragment', 'reception_proposal', 'reception_complete_hook',
+                             'transcript_observer', 'transcript_archive', 'reception_diagnostic_observer',
+                             'pc_fixed_reception'):
+                    if hasattr(failed, name):
+                        setattr(new, name, getattr(failed, name))
+                # The same AI segment continues: its transcript, numbering and
+                # recorded errors and observations carry over.
+                new.ai_segment_id = failed.ai_segment_id
+                with failed._transcript_lock:
+                    new.transcripts.extend(failed.transcripts)
+                    new.transcript_count = failed.transcript_count
+                    new.transcript_after_gate_count = failed.transcript_after_gate_count
+                    new.transcript_revision = failed.transcript_revision
+                new.live_errors = failed.live_errors
+                new._live_error_count = 0
+                with failed._observation_lock:
+                    new._observation_counts = dict(failed._observation_counts)
+                    new._observation_rejections = dict(failed._observation_rejections)
+                    new._observation_pending_reasons = dict(failed._observation_pending_reasons)
+                new.start(live_greeting=False, **self._start_options)
+                deadline = time.monotonic() + 10
+                while True:
+                    try:
+                        event = new.receive(max(0.01, min(0.5, deadline - time.monotonic())))
+                    except TimeoutError:
+                        if time.monotonic() >= deadline or not self.active:
+                            raise RuntimeError("replacement Live session did not start") from None
+                        continue
+                    if event.kind == "started":
+                        break
+                new.append_instructions(self._reconnect_instructions(failed), "denwamate_reconnect_context")
+            except Exception:
+                self.live_recovery = {**at, 'cause': cause, 'result': 'failed'}
+                if new is not None:
+                    try:
+                        new.transport.close()
+                    except Exception:
+                        pass
+                return False
+            with self.lock:
+                if not self.active:
+                    try:
+                        new.transport.close()
+                    except Exception:
+                        pass
+                    return False
+                self.retired_ais.append(failed)
+                self.ai = new
+                self.transport = new.transport
+                self.live_recovery = {**at, 'cause': cause, 'result': 'reconnected'}
+            failed.stop_audio(resolve_pending=False)
+            def retire():
+                # Best effort: the old session's final usage, if it still answers.
+                try:
+                    failed.close(timeout=2)
+                except Exception:
+                    try:
+                        failed.transport.close()
+                    except Exception:
+                        pass
+            threading.Thread(target=retire, daemon=True).start()
+            return True
 
     def finalize(self):
         if self.reflection is not None:
