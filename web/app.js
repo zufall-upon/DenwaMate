@@ -194,6 +194,20 @@ function phoneAudioText(audio) {
   if (ai) lines.splice(1, 0, ai);
   return lines.join("\n");
 }
+// Errors from the AI connection (OpenAI Live): the one that stopped the
+// reception, and those the call went on after. Type, code and a redacted
+// ASCII message only, as recorded in media_diagnostic.
+function liveErrorText(diagnostic) {
+  if (!diagnostic || typeof diagnostic !== "object") return "";
+  const describe = e => [e.type ? "種類 " + e.type : "", e.code ? "コード " + e.code : "", e.message ? "内容 " + e.message : ""]
+    .filter(Boolean).join("・") || "種類・コードの記録なし";
+  const lines = [], live = diagnostic.first_error?.live_receive;
+  if (live && live.branch === "server_error") lines.push("受付を止めたAI接続のエラー（" + (live.client_command || "不明") + " への応答）：" +
+    (live.server_error ? describe(live.server_error) : "分類 " + live.server_code + "（種類・内容は記録されていません）"));
+  for (const e of Array.isArray(diagnostic.live_errors) ? diagnostic.live_errors : [])
+    if (e && typeof e === "object") lines.push("通話を続けたAI接続のエラー（" + e.client_command + " への応答）：" + describe(e));
+  return lines.join("\n");
+}
 function receptionHistory() {
   const raw = localStorage.getItem(receptionHistoryKey);
   if (raw === null) return [];
@@ -352,6 +366,12 @@ function renderReceptionHistory(records, browserUnavailable = false) {
       const note = document.createElement("p");
       note.className = "history-phone-hangup"; note.textContent = hangup[1];
       entry.append(note);
+    }
+    const errorText = liveErrorText(record.media_diagnostic);
+    if (errorText) {
+      const errors = document.createElement("p");
+      errors.className = "history-live-errors small"; errors.textContent = errorText;
+      entry.append(errors);
     }
     const audioText = phoneAudioText(record.phone_audio);
     if (audioText) {
@@ -1783,7 +1803,7 @@ function phoneStatusView() {
       (endedSaved ? "受付内容は受付履歴に保存しました。" : "") +
       "「準備の画面に戻る」を押すと、もう一度待受を始められます。", detail: [endedSaved ?
       "Windowsは通話の終了を確認しています。\n確認できなかったこと：このPCでの後片付け（通話workerの終了処理）を最後まで確認できませんでした。スマホ側の通話の終了（携帯電話網）と、スマホへ音声が戻ったかは確認していません。" : "",
-      phoneAudioText(phoneLastAudio), phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
+      phoneAudioText(phoneLastAudio), liveErrorText(setupResult?.media_diagnostic), phoneLastOutcome ? "通話音声の処理終了：" + phoneLastOutcome.media_step + " / " + phoneLastOutcome.media_status +
       (phoneLastOutcome.media_error ? "（エラー " + phoneLastOutcome.media_error + "）" : "") +
       "\n経過 " + (phoneLastOutcome.elapsed_ms / 1000).toFixed(1) + "秒・受信ブロック " + phoneLastOutcome.reads +
       "・送信ブロック " + phoneLastOutcome.writes + "・受信サンプル " + phoneLastOutcome.samples : "", phoneSessionError ? "受付処理（PC側）のエラー：" + phoneSessionError.type + " " + (phoneSessionError.message || "") + (phoneSessionError.where ? "（" + phoneSessionError.where + "）" : "") +

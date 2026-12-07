@@ -58,8 +58,8 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
     phoneLastOutcome: {media_step: "stream", media_status: "authorization-stopped", media_error: 1223, elapsed_ms: 88828,
       reads: 2588, writes: 2406, samples: 1242240, seen: 3},
     $: id => elements[id]});
-  vm.runInContext(part("phoneHangupText") + part("phoneAudioText") + part("phoneMediaText") + part("phoneTraceLabel") +
-    part("phoneStatusView"), context);
+  vm.runInContext(part("phoneHangupText") + part("phoneAudioText") + part("liveErrorText") + part("phoneMediaText") +
+    part("phoneTraceLabel") + part("phoneStatusView"), context);
   const shown = vm.runInContext("phoneStatusView()", context);
   assert.equal(shown.title, "通話は終了しました");
   assert.equal(shown.warning, false);
@@ -91,6 +91,22 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   const closed = vm.runInContext("phoneStatusView()", context);
   assert.equal(closed.title, "受付処理が終了しました");
   assert.match(closed.detail, /相手の声の受け取り（このPC内・20msフレーム）/);
+  // The AI connection's errors: the one that stopped the reception (v0.2.15
+  // records only its class) and those the call went on after.
+  const live_receive = {branch: "server_error", server_code: "other", client_command: "response.create", state: "active",
+    delegation_mode: "responses", audio_enabled: true, audio_gated: false, pending_count: 0, client_reference: "matched"};
+  context.setupResult = {...context.setupResult, media_diagnostic: {first_error: {live_receive}}};
+  assert.match(vm.runInContext("phoneStatusView()", context).detail,
+    /受付を止めたAI接続のエラー（response\.create への応答）：分類 other（種類・内容は記録されていません）/);
+  context.setupResult = {...context.setupResult, media_diagnostic: {first_error: {live_receive: {...live_receive,
+    server_error: {type: "invalid_request_error", code: "insufficient_quota", message: null}}}}};
+  assert.match(vm.runInContext("phoneStatusView()", context).detail,
+    /受付を止めたAI接続のエラー（response\.create への応答）：種類 invalid_request_error・コード insufficient_quota\n/);
+  context.setupResult = {...context.setupResult, media_diagnostic: {first_error: null, live_errors: [{client_command: "response.create",
+    type: "invalid_request_error", code: "conversation_already_has_active_response",
+    message: "Conversation already has an active response"}]}};
+  assert.match(vm.runInContext("phoneStatusView()", context).detail,
+    /通話を続けたAI接続のエラー（response\.create への応答）：種類 invalid_request_error・コード conversation_already_has_active_response・内容 Conversation already has an active response/);
   console.log("PASS: an ended, saved call is not reported as an unknown end; caller-audio counts are shown.");
 }
 

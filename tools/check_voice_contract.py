@@ -881,7 +881,14 @@ class LiveContractTests(unittest.TestCase):
                     'client_command': 'unknown' if branch == 'server_error' else 'not_applicable', 'state': state,
                     'delegation_mode': 'responses', 'audio_enabled': state == 'active',
                     'audio_gated': False, 'pending_count': 0}
-                if branch == 'server_error': expected['client_reference'] = 'missing'
+                if branch == 'server_error':
+                    expected['client_reference'] = 'missing'
+                    # The error's own type/code when token-shaped; the provider's
+                    # message only as redacted ASCII (here an ID-like token).
+                    redacted = '[id]' if name in ('known-server', 'unknown-server', 'missing-code') else None
+                    code_kept = {'known-server': 'responses_validation_failed', 'legacy-label-not-a-code': 'unknown',
+                                 'documented-continuation': 'function_call_outputs_required'}.get(name)
+                    expected['server_error'] = {'type': None, 'code': code_kept, 'message': redacted}
                 self.assertEqual(detail, expected)
                 fault = md.fault('live-peer', 'live-receive', error)
                 self.assertEqual(fault['error_class'], 'RuntimeError')
@@ -910,6 +917,137 @@ class LiveContractTests(unittest.TestCase):
             self.assertNotIn(private, json.dumps(peer.first_route_fault))
         finally:
             peer.close()
+
+    def test_live_error_message_keeps_only_redacted_ascii(self):
+        from voice_ai import safe_server_error
+        self.assertEqual(safe_server_error({'type': 'invalid_request_error', 'code': 'conversation_already_has_active_response',
+                                            'message': 'Conversation already has an active response'}),
+                         {'type': 'invalid_request_error', 'code': 'conversation_already_has_active_response',
+                          'message': 'Conversation already has an active response'})
+        # Quoted values, provider IDs and numbers are replaced; non-ASCII text
+        # (caller speech, names) is never kept, nor are non-token codes.
+        self.assertEqual(safe_server_error({'code': 'x', 'message': "Item 'item_9tA2bF3h7K9m2P5q' for call_abc123def not found, value \"田中\""})['message'],
+                         'Item [value] for [id] not found, value [value]')
+        self.assertIsNone(safe_server_error({'message': '田中さんの番号 090-1234-5678'})['message'])
+        self.assertEqual(safe_server_error({'type': 'Bad Type', 'code': 'x' * 65, 'message': 'a' * 1001}),
+                         {'type': None, 'code': None, 'message': None})
+        self.assertEqual(len(safe_server_error({'message': 'word ' * 100})['message']), 200)
+        self.assertEqual(safe_server_error('not a dict'), {'type': None, 'code': None, 'message': None})
+
+    def test_rejected_continuation_while_backend_responds_keeps_the_call(self):
+        """12/07 14:55: a continuation's rejection ended an answered call (media-fault)."""
+        import time
+        import media_diagnostics as md
+        from poc_server import LiveMediaPeer
+        started = {'type': 'session.started', 'session': {'id': 'fixture'}}
+        args = json.dumps({'field': 'callback', 'operation': 'set', 'value': '折り返し希望', 'revision': 0,
+                           'evidence': '折り返し連絡ください'})
+
+        class Backend(MemoryTransport):
+            """A Live peer whose backend is still responding to the last continuation."""
+            def send(self, message):
+                super().send(message)
+                event = json.loads(message)
+                if event['type'] == 'response.create':
+                    self.events.append({'type': 'error', 'event_id': 'event_rejected', 'error': {
+                        'type': 'invalid_request_error', 'code': 'conversation_already_has_active_response',
+                        'message': 'Conversation already has an active response', 'client_event_id': event['event_id']}})
+                    self.events.append({'type': 'session.output_transcript.delta', 'delta': 'はい。', 'start_ms': 77000,
+                                        'end_ms': 77200})
+
+        events = [started, {'type': 'session.delegation.created', 'delegation': {'id': 'd', 'target': 'responses'}},
+                  {'type': 'response.event', 'delegation_id': 'd',
+                   'event': {'type': 'response.created', 'response': {'id': 'r'}}},
+                  {'type': 'response.event', 'delegation_id': 'd',
+                   'event': {'type': 'response.output_item.done', 'item': {
+                       'type': 'function_call', 'call_id': 'callback', 'name': 'record_reception_update',
+                       'arguments': args}}},
+                  {'type': 'response.event', 'delegation_id': 'd',
+                   'event': {'type': 'response.completed', 'response': {'id': 'r'}}}]
+        t = Backend(events)
+        peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='fixture')
+        try:
+            peer.ai.reception_proposal = lambda *_: {'status': 'applied'}
+            deadline = time.monotonic() + 3
+            while not getattr(peer.ai, 'live_errors', None) and peer.active and time.monotonic() < deadline:
+                time.sleep(.01)
+            while (peer.active and not any(p['text'] == 'はい。' for p in peer.ai.transcript_snapshot()) and
+                   time.monotonic() < deadline):
+                time.sleep(.01)
+            # The reception keeps the call and the AI, and records what Live said.
+            self.assertTrue(peer.active, peer.route_error)
+            self.assertIsNone(peer.first_route_fault)
+            self.assertTrue(peer.ai.audio_enabled)
+            self.assertEqual([{k: e[k] for k in ('client_command', 'type', 'code', 'message')} for e in peer.ai.live_errors],
+                             [{'client_command': 'response.create', 'type': 'invalid_request_error',
+                               'code': 'conversation_already_has_active_response',
+                               'message': 'Conversation already has an active response'}])
+            self.assertTrue(md.valid_live_errors(peer.ai.live_errors))
+            self.assertTrue(any(p['text'] == 'はい。' for p in peer.ai.transcript_snapshot()))
+            self.assertEqual(sum(e['type'] == 'response.create' for e in t.sent), 1)
+        finally:
+            peer.close()
+
+        # An account-level rejection of the same continuation still stops the
+        # reception (the call itself is never hung up by an AI error).
+        class Fatal(Backend):
+            def send(self, message):
+                MemoryTransport.send(self, message)
+                event = json.loads(message)
+                if event['type'] == 'response.create':
+                    self.events.append({'type': 'error', 'error': {'type': 'invalid_request_error',
+                        'code': 'insufficient_quota', 'message': 'You exceeded your current quota.',
+                        'client_event_id': event['event_id']}})
+        t = Fatal(events)
+        peer = LiveMediaPeer(transport_factory=lambda: t, backend_model='fixture')
+        try:
+            peer.ai.reception_proposal = lambda *_: {'status': 'applied'}
+            deadline = time.monotonic() + 3
+            while peer.active and time.monotonic() < deadline:
+                time.sleep(.01)
+            self.assertFalse(peer.active)
+            fault = peer.first_route_fault['live_receive']
+            self.assertEqual((fault['branch'], fault['server_code'], fault['client_command']),
+                             ('server_error', 'other', 'response.create'))
+            self.assertEqual(fault['server_error'], {'type': 'invalid_request_error', 'code': 'insufficient_quota',
+                                                     'message': 'You exceeded your current quota.'})
+        finally:
+            peer.close()
+
+    def test_second_continuation_waits_for_the_backend_to_start(self):
+        t = MemoryTransport([{'type': 'session.started', 'session': {'id': 'fixture'}}])
+        ai = OpenAILiveAdapter(t); ai.start(backend_model='fixture'); ai.receive()
+        ai.reception_proposal = lambda *_: {'status': 'applied'}
+        def put(event): t.events.append(event); ai.receive()
+        def response(d, event): put({'type': 'response.event', 'delegation_id': d, 'event': event})
+        args = json.dumps({'field': 'name', 'operation': 'set', 'value': 'A', 'revision': 0, 'evidence': 'A'})
+        for d in ('a', 'b'):
+            put({'type': 'session.delegation.created', 'delegation': {'id': d, 'target': 'responses'}})
+            response(d, {'type': 'response.created', 'response': {'id': 'r' + d}})
+            response(d, {'type': 'response.output_item.done', 'item': {'type': 'function_call', 'call_id': 'c' + d,
+                         'name': 'propose_reception_update', 'arguments': args}})
+            response(d, {'type': 'response.completed', 'response': {'id': 'r' + d}})
+        creates = lambda: sum(e['type'] == 'response.create' for e in t.sent)
+        self.assertEqual(creates(), 1)
+        put({'type': 'session.output_audio.delta', 'delta': base64.b64encode(b'\xff').decode()})
+        self.assertEqual(creates(), 1)  # a's continuation has not started a backend response yet
+        # A rejected continuation settles it as well.
+        put({'type': 'error', 'error': {'code': 'conversation_already_has_active_response',
+                                        'client_event_id': next(e for e in t.sent if e['type'] == 'response.create')['event_id']}})
+        put({'type': 'session.output_audio.delta', 'delta': base64.b64encode(b'\xff').decode()})
+        self.assertEqual(creates(), 2)
+        self.assertEqual(len(ai.live_errors), 1)
+        # Without a backend start, the next continuation waits only a bounded time.
+        for d in ('c', 'e'):
+            put({'type': 'session.delegation.created', 'delegation': {'id': d, 'target': 'responses'}})
+            response(d, {'type': 'response.created', 'response': {'id': 'r' + d}})
+            response(d, {'type': 'response.output_item.done', 'item': {'type': 'function_call', 'call_id': 'c' + d,
+                         'name': 'propose_reception_update', 'arguments': args}})
+            response(d, {'type': 'response.completed', 'response': {'id': 'r' + d}})
+        self.assertEqual(creates(), 2)  # b's continuation is outstanding
+        ai._continuation_outstanding = (ai._continuation_outstanding[0], time.monotonic() - 1)
+        put({'type': 'session.output_audio.delta', 'delta': base64.b64encode(b'\xff').decode()})
+        self.assertEqual(creates(), 3)
 
     def test_live_error_client_event_correlation_is_bounded_and_connection_local(self):
         import media_diagnostics as md
@@ -1037,14 +1175,22 @@ class LiveContractTests(unittest.TestCase):
                      'call_id': delegation + '-call', 'name': 'propose_reception_update', 'arguments': args}})
             response(delegation, {'type': 'response.completed', 'response': {'id': delegation + '-response'}})
         commands = [event for event in t.sent if event['type'] in ('response.item.create', 'response.create')]
+        # b's continuation waits until the backend starts responding to a's.
+        self.assertEqual([event['type'] for event in commands],
+                         ['response.item.create', 'response.create', 'response.item.create'])
+        response('a', {'type': 'response.created', 'response': {'id': 'a-continued'}})
+        emit({'type': 'session.output_audio.delta', 'delta': base64.b64encode(b'\xff').decode()})
+        commands = [event for event in t.sent if event['type'] in ('response.item.create', 'response.create')]
         self.assertEqual([event['type'] for event in commands],
                          ['response.item.create', 'response.create', 'response.item.create', 'response.create'])
         ids = [event['event_id'] for event in commands if event['type'] == 'response.create']
         self.assertEqual(len(ids), 2)
 
         def fault(event_id, **outer):
+            # A fatal rejection; a recoverable one is checked separately.
             t.events.append({'type': 'error', 'event_id': private,
-                'error': {'code': private, 'message': private, 'client_event_id': event_id}, **outer})
+                'error': {'type': 'authentication_error', 'code': private, 'message': private,
+                          'client_event_id': event_id}, **outer})
             with self.assertRaises(RuntimeError) as caught: ai.receive()
             self.assertNotIn(private, str(caught.exception))
             result = md.fault('live-peer', 'live-receive', caught.exception)
@@ -1058,8 +1204,8 @@ class LiveContractTests(unittest.TestCase):
         self.assertEqual(first['continuation_context'], {'trigger': 'response_completed', 'calls': 'one',
             'local_results': 'all_sent', 'result_classes': 'rejected', 'other_observed_responses': 'one',
             'pending_outputs': 'none', 'prior_continuations': 'none'})
-        self.assertEqual(second['continuation_context'], {'trigger': 'response_completed', 'calls': 'one',
-            'local_results': 'all_sent', 'result_classes': 'applied', 'other_observed_responses': 'none',
+        self.assertEqual(second['continuation_context'], {'trigger': 'pending_retry', 'calls': 'one',
+            'local_results': 'all_sent', 'result_classes': 'applied', 'other_observed_responses': 'one',
             'pending_outputs': 'none', 'prior_continuations': 'one'})
         self.assertNotIn('continuation_context', fault('not-sent'))
         self.assertNotIn('continuation_context', fault(ids[0], client_event_id=private))
@@ -1565,14 +1711,20 @@ class LiveContractTests(unittest.TestCase):
         self.assertFalse(any(event["type"] == "response.create" for event in t.sent))
         ready[0] = True
         put({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\xff").decode()})
+        # One continuation at a time: b's follows once a's backend response starts.
+        self.assertEqual([event["type"] for event in t.sent].count("response.create"), 1)
+        response("a", {"type": "response.created", "response": {"id": "ra-continued"}})
+        put({"type": "session.output_audio.delta", "delta": base64.b64encode(b"\xff").decode()})
         types = [event["type"] for event in t.sent]
         self.assertEqual(types.count("response.item.create"), 2)
         self.assertEqual(types.count("response.create"), 2)
         self.assertLess(max(i for i, kind in enumerate(types) if kind == "response.item.create"),
                         min(i for i, kind in enumerate(types) if kind == "response.create"))
         continuations = [event for event in t.sent if event['type'] == 'response.create']
-        for index, other in enumerate(('one', 'none')):
-            t.events.append({'type': 'error', 'error': {'client_event_id': continuations[index]['event_id']}})
+        for index, other in enumerate(('one', 'one')):
+            # A fatal rejection (the session's account): the reception stops.
+            t.events.append({'type': 'error', 'error': {'type': 'authentication_error',
+                                                        'client_event_id': continuations[index]['event_id']}})
             with self.assertRaises(RuntimeError) as caught: ai.receive()
             context = caught.exception._denwamate_receive_diagnostic['continuation_context']
             self.assertEqual((context['trigger'], context['local_results'], context['result_classes'],
@@ -1666,7 +1818,9 @@ class LiveContractTests(unittest.TestCase):
         self.assertEqual(json.loads(outputs[2]["item"]["output"])["reason"], "unknown function")
         response("d1", {"type": "response.completed", "response": {"id": "rd1", "output": [], "usage": {"input_tokens": 7}}})
         response("d2", {"type": "response.completed", "response": {"id": "rd2", "output": []}})
-        self.assertEqual([e["type"] for e in t.sent].count("response.create"), 2)
+        # One continuation at a time: d2's waits until the backend starts
+        # responding to d1's (an accepted response.create is not repeated).
+        self.assertEqual([e["type"] for e in t.sent].count("response.create"), 1)
         self.assertEqual(ai.backend_usage[0]["usage"], {"input_tokens": 7})
         # A completed empty response never manufactures a call or continuation.
         response("d1", {"type": "response.created", "response": {"id": "empty"}})

@@ -389,7 +389,8 @@ _RECEIVE_BRANCH_MARKER = object()
 
 
 def live_receive_error(branch, message, server_code='not_applicable', client_command='not_applicable',
-                       *, client_reference=None, response_reference=None, continuation_context=None):
+                       *, client_reference=None, response_reference=None, continuation_context=None,
+                       server_error=None):
     error = RuntimeError(message)
     error._denwamate_branch_marker = _RECEIVE_BRANCH_MARKER
     error._denwamate_branch = branch
@@ -398,7 +399,46 @@ def live_receive_error(branch, message, server_code='not_applicable', client_com
     error._denwamate_client_reference = client_reference
     error._denwamate_response_reference = response_reference
     error._denwamate_continuation_context = continuation_context
+    error._denwamate_server_error = server_error
     return error
+
+
+# A Live error event's own type and code, and its message only as ASCII text
+# with quoted values, provider IDs and anything with digits replaced. Messages
+# with other non-ASCII text (caller speech, names) are not kept at all.
+_ERROR_TOKEN = re.compile(r'[a-z][a-z0-9_.]{0,63}')
+_MESSAGE_ID = re.compile(r"\b(?:[A-Za-z]+[_-])+[A-Za-z0-9]{6,}\b|\b[A-Za-z0-9]{20,}\b|\b\w*\d\w*\b")
+_MESSAGE_QUOTED = re.compile(r"'[^']*'|\"[^\"]*\"|`[^`]*`")
+LIVE_ERROR_MESSAGE_LIMIT = 200
+
+
+def safe_server_error(detail):
+    def token(value):
+        return value if type(value) is str and _ERROR_TOKEN.fullmatch(value) else None
+    message = detail.get('message') if isinstance(detail, dict) else None
+    message = message if type(message) is str and 0 < len(message) <= 1000 else None
+    if message is not None:
+        message = _MESSAGE_QUOTED.sub('[value]', message)
+    if (type(message) is not str or not message or not message.isascii() or
+            any(not (ch.isprintable() or ch == ' ') for ch in message)):
+        message = None
+    else:
+        message = _MESSAGE_ID.sub('[id]', message)
+        message = ' '.join(message.split())[:LIVE_ERROR_MESSAGE_LIMIT] or None
+    return {'type': token(detail.get('type')) if isinstance(detail, dict) else None,
+            'code': token(detail.get('code')) if isinstance(detail, dict) else None,
+            'message': message}
+
+
+# Errors that leave this Live session or account unusable. Any other rejection
+# of a backend continuation (response.create) leaves the conversation itself
+# running: the reception stops only the delegated work it asked to continue.
+LIVE_FATAL_ERROR_TYPES = frozenset({'authentication_error', 'permission_error'})
+LIVE_FATAL_ERROR_CODES = frozenset({'insufficient_quota', 'session_expired', 'session_closed', 'session_not_found',
+                                    'invalid_api_key'})
+LIVE_RECOVERED_ERRORS_LIMIT = 8
+# A sent continuation is outstanding until the backend starts its response.
+CONTINUATION_SETTLE_SECONDS = 10.0
 
 
 def reception_instructions(pc_fixed, live_greeting):
@@ -929,6 +969,12 @@ class OpenAILiveAdapter:
         self.managed_response_stop = None
         self._managed_response_stop = None
         self._processed_managed_created = {}
+        # Live errors the call survived (rejected backend continuations), with
+        # their safe type/code/message, for the media diagnostic.
+        self.live_errors = []
+        # (delegation ID, monotonic deadline) of a sent backend continuation that
+        # has not yet started a response; no other response.create meanwhile.
+        self._continuation_outstanding = None
 
     def _observe(self, name, *, rejection=False):
         # Only locally selected keys are accepted; never retain a wire value.
@@ -1307,6 +1353,8 @@ class OpenAILiveAdapter:
                 detail['response_reference'] = error._denwamate_response_reference
             if marked and error._denwamate_continuation_context is not None:
                 detail['continuation_context'] = copy.deepcopy(error._denwamate_continuation_context)
+            if marked and branch == 'server_error' and getattr(error, '_denwamate_server_error', None) is not None:
+                detail['server_error'] = dict(error._denwamate_server_error)
             if md.valid_live_receive(detail):
                 try:
                     error._denwamate_receive_diagnostic = detail
@@ -1359,8 +1407,22 @@ class OpenAILiveAdapter:
                     md.LIVE_KNOWN_SERVER_CODES else 'other')
             command, reference, context = self._sent_commands.correlate_detail(
                 detail.get('client_event_id'), event.get('client_event_id'))
+            info = safe_server_error(detail)
+            if (self.state == "active" and command == 'response.create' and reference == 'matched' and
+                    context is not None and info['type'] not in LIVE_FATAL_ERROR_TYPES and
+                    info['code'] not in LIVE_FATAL_ERROR_CODES):
+                # A rejected backend continuation (12/07 14:55 call: one sent
+                # after a completed response, rejected with an unrecorded code)
+                # ends only that delegated work; the caller and GPT-Live go on.
+                with self._pending_lock:
+                    self._continuation_outstanding = None
+                if len(self.live_errors) < LIVE_RECOVERED_ERRORS_LIMIT:
+                    self.live_errors.append({**md.clock(), 'client_command': command, **info})
+                self.delegation_diagnostics.append("continuation rejected and skipped (" + code + ")")
+                return VoiceEvent("control")
             raise live_receive_error('server_error', 'Live rejected command: ' + code, code, command,
-                                     client_reference=reference, continuation_context=context)
+                                     client_reference=reference, continuation_context=context,
+                                     server_error=info)
         if kind == "session.started":
             if self.state != "starting":
                 raise live_receive_error('unexpected_session_started', 'unexpected session.started')
@@ -1565,6 +1627,9 @@ class OpenAILiveAdapter:
                                                            "reason": "ambiguous delegation"}, pending["args"])
             else:
                 state.update(response=response_id, calls=0, completed=False, receipts=0, receipt_classes=set())
+                # The backend started responding to this delegation's continuation.
+                if self._continuation_outstanding is not None and self._continuation_outstanding[0] == delegation_id:
+                    self._continuation_outstanding = None
             return
         if kind == "response.output_item.done":
             item = nested.get("item")
@@ -1719,6 +1784,14 @@ class OpenAILiveAdapter:
         # overtake an unresolved output from any concurrent delegation.
         if state["calls"] and self._pending_reception and not after_gate and not self._audio_gated:
             return
+        # Nor may a second one be sent while an earlier continuation has not
+        # yet started its backend response: an accepted response.create waits
+        # for the backend, and is not to be sent again. It is sent on a later
+        # pass, once a response starts or after CONTINUATION_SETTLE_SECONDS.
+        if state["calls"] and not after_gate and not self._audio_gated and not state["quarantined"]:
+            outstanding = self._continuation_outstanding
+            if outstanding is not None and time.monotonic() < outstanding[1]:
+                return
         if state["calls"] and not after_gate and not self._audio_gated and not state["quarantined"]:
             # Backend continuation only, not speech cancellation or playback completion.
             try:
@@ -1737,6 +1810,8 @@ class OpenAILiveAdapter:
             except Exception:
                 self._observe("continuation_send_failed")
                 raise
+            owner = next((key for key, value in self.delegations.items() if value is state), None)
+            self._continuation_outstanding = (owner, time.monotonic() + CONTINUATION_SETTLE_SECONDS)
             self._observe("continuation_sent")
         state.update(response=None, calls=0, completed=False, receipts=0, receipt_classes=set())
 

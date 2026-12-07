@@ -1962,6 +1962,10 @@ class IncomingConsole(app.Console):
             self.media_diagnostic = {'version': 1, 'connection_generation': self.transcript_generation,
                                      'first_error': first, 'end_request': copy.deepcopy(self.finish_request),
                                      'live_queue': live, 'external_queue': external}
+            # Live errors the call went on after (a rejected backend continuation).
+            survived = copy.deepcopy(getattr(getattr(call['ai'], 'ai', None), 'live_errors', None))
+            if isinstance(survived, list) and md.valid_live_errors(survived):
+                self.media_diagnostic['live_errors'] = survived
 
     def before_finish(self, call):
         if self.finish_request is None:

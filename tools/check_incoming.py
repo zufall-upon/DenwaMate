@@ -3272,6 +3272,85 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 manager.close()
             caller.close()
 
+    def test_rejected_backend_continuation_keeps_the_answered_call(self):
+        """12/07 14:55: Live rejected a backend continuation and the answered call ended as media-fault."""
+        from reception_history import ReceptionHistory
+
+        caller, manager, exercised, stopped = AudioCaller(), None, False, threading.Event()
+        commands, seen = [], {}
+
+        def observe(_stage, console):
+            nonlocal manager, exercised
+            if console.ready.is_set() and manager is None:
+                manager = AMI(console.manager_port, "local-fixture", console.fixture_secret)
+                manager.action("Originate", Channel="Local/s@denwamate-local-in/n", Application="AudioSocket",
+                               Data=f"{caller.uuid},127.0.0.1:{caller.port}", Async="true", Codecs="slin")
+            if not console.call or exercised or console.call["ai"].input_sent <= 3:
+                return
+            exercised = True
+            peer = console.call["ai"]
+            engine, original = peer.server.engine, peer.server.engine.send
+
+            def capture(message):
+                commands.append(json.loads(message))
+                original(message)
+
+            engine.send = capture
+            def response(event):
+                engine.emit({"type": "response.event", "delegation_id": "rejected-fixture", "event": event})
+
+            engine.emit({"type": "session.delegation.created",
+                         "delegation": {"id": "rejected-fixture", "target": "responses"}})
+            response({"type": "response.created", "response": {"id": "rejected-first"}})
+            caller_text = "\u6728\u6751\u3067\u3059\u3002"
+            engine.emit({"type": "session.input_transcript.delta", "delta": caller_text, "start_ms": 1, "end_ms": 2})
+            lab.wait_for(lambda: any(p["text"] == caller_text for p in peer.ai.transcript_snapshot()),
+                         4, "synthetic caller text not retained")
+            args = {"field": "name", "operation": "set", "value": "\u6728\u6751", "revision": 0,
+                    "evidence": caller_text, "question": "", "context_version": None}
+            response({"type": "response.output_item.done", "item": {"type": "function_call",
+                      "call_id": "rejected-call", "name": "record_reception_update",
+                      "arguments": json.dumps(args, ensure_ascii=False)}})
+            response({"type": "response.completed", "response": {"id": "rejected-first", "output": []}})
+            lab.wait_for(lambda: any(c.get("type") == "response.create" for c in commands),
+                         4, "local continuation not sent")
+            continuation = next(c for c in commands if c.get("type") == "response.create")
+            # Live answers the continuation with an error, as on the real call.
+            engine.emit({"type": "error", "event_id": "rejected-event", "error": {
+                "type": "invalid_request_error", "code": "conversation_already_has_active_response",
+                "message": "Conversation already has an active response",
+                "client_event_id": continuation["event_id"]}})
+            lab.wait_for(lambda: getattr(peer.ai, "live_errors", None) or not peer.active, 4,
+                         "rejected continuation neither recorded nor gated")
+            seen["active"] = peer.active
+            engine.emit({"type": "session.output_transcript.delta", "delta": "\u306f\u3044\u3002",
+                         "start_ms": 3, "end_ms": 4})
+            lab.wait_for(lambda: not peer.active or any(p["text"] == "\u306f\u3044\u3002"
+                                                        for p in peer.ai.transcript_snapshot()),
+                         4, "AI text after the rejection not retained")
+            seen["still_active"] = peer.active
+            stopped.set()
+
+        try:
+            code, result = self.execute(["--accept", "--wait-seconds", "5", "--max-elapsed", "15"],
+                                        observe, stopped)
+            self.assertTrue(exercised)
+            self.assertEqual(seen, {"active": True, "still_active": True}, result)
+            self.assertEqual(code, 0, result)
+            records = ReceptionHistory(self.history_directory).read()
+            self.assertEqual(len(records), 1)
+            self.assertNotEqual(records[0]["end_reason"], "media-fault")
+            diagnostic = records[0]["media_diagnostic"]
+            self.assertIsNone(diagnostic["first_error"])
+            self.assertEqual([(e["client_command"], e["type"], e["code"], e["message"])
+                              for e in diagnostic["live_errors"]],
+                             [("response.create", "invalid_request_error", "conversation_already_has_active_response",
+                               "Conversation already has an active response")])
+        finally:
+            if manager:
+                manager.close()
+            caller.close()
+
     def test_reception_candidate_history_compatibility(self):
         """Old records remain readable; candidate metadata follows the Rust revision."""
         import copy
@@ -10133,7 +10212,9 @@ class IncomingAcceptanceTests(unittest.TestCase):
                 'client_command': 'session.instructions.append',
                 'client_reference': 'matched',
                 'state': 'active', 'delegation_mode': 'responses', 'audio_enabled': True,
-                'audio_gated': False, 'pending_count': 0})
+                'audio_gated': False, 'pending_count': 0,
+                # Not a token-shaped code, and an ID-like message: neither is kept.
+                'server_error': {'type': None, 'code': None, 'message': '[id]'}})
             self.assertEqual(first['live_queue']['capacity'], 25)
             self.assertEqual(first['live_queue']['dropped'], 0)
             self.assertLessEqual(first['monotonic_ns'], diagnostic['end_request']['monotonic_ns'])
@@ -10253,8 +10334,11 @@ class IncomingAcceptanceTests(unittest.TestCase):
                              3, 'continuation was not sent')
                 self.assertEqual([item['type'] for item in commands], ['response.item.create', 'response.create'])
                 event_id = commands[-1]['event_id']
+                # A fatal rejection (the account); a recoverable one keeps the
+                # call (test_rejected_backend_continuation_keeps_the_answered_call).
                 engine.emit({'type': 'error', 'event_id': marker,
-                             'error': {'code': marker, 'message': marker, 'client_event_id': event_id}})
+                             'error': {'type': 'authentication_error', 'code': marker, 'message': marker,
+                                       'client_event_id': event_id}})
                 lab.wait_for(lambda: not peer.active, 3, 'matched continuation error did not gate')
                 self.assertFalse(peer.ai.audio_enabled)
         try:

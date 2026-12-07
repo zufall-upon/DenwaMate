@@ -1,4 +1,5 @@
 """Small, content-free observations for a single incoming call."""
+import re
 import time
 import queue
 from websockets.exceptions import ConnectionClosed
@@ -39,11 +40,37 @@ def valid_continuation_context(value):
             all(type(value[key]) is str and value[key] in choices for key, choices in allowed.items()))
 
 
+_ERROR_TOKEN = re.compile(r'[a-z][a-z0-9_.]{0,63}')
+
+
+def valid_server_error(value):
+    """A Live error event's type, code and redacted ASCII message (voice_ai.safe_server_error)."""
+    return (type(value) is dict and set(value) == {'type', 'code', 'message'} and
+            all(value[key] is None or (type(value[key]) is str and _ERROR_TOKEN.fullmatch(value[key]))
+                for key in ('type', 'code')) and
+            (value['message'] is None or (type(value['message']) is str and 0 < len(value['message']) <= 200 and
+                                          value['message'].isascii())))
+
+
+def valid_live_errors(value):
+    """Live errors the call survived: at most eight, each with its time and command."""
+    keys = {'at_ms', 'monotonic_ms', 'monotonic_ns', 'client_command', 'type', 'code', 'message'}
+    return (type(value) is list and 0 < len(value) <= 8 and
+            all(type(item) is dict and set(item) == keys and
+                all(type(item[k]) is int and item[k] >= 0 for k in ('at_ms', 'monotonic_ms', 'monotonic_ns')) and
+                item['monotonic_ms'] == item['monotonic_ns'] // 1_000_000 and
+                item['client_command'] in LIVE_CLIENT_COMMANDS and
+                valid_server_error({k: item[k] for k in ('type', 'code', 'message')}) for item in value))
+
+
 def valid_live_receive(value):
     keys = {'branch', 'server_code', 'state', 'delegation_mode',
             'audio_enabled', 'audio_gated', 'pending_count'}
     if (type(value) is not dict or not keys <= set(value) or
-            set(value) - keys - {'client_command', 'client_reference', 'response_reference', 'continuation_context'}):
+            set(value) - keys - {'client_command', 'client_reference', 'response_reference', 'continuation_context',
+                                 'server_error'}):
+        return False
+    if 'server_error' in value and (value['branch'] != 'server_error' or not valid_server_error(value['server_error'])):
         return False
     branch, server_code = value['branch'], value['server_code']
     return (type(branch) is str and branch in LIVE_RECEIVE_BRANCHES and
@@ -163,8 +190,9 @@ def validate(value):
                        'console-close', 'no-response-worker', 'reception-worker', 'incoming-runner', 'unknown'}
     reasons = {'media-fault', 'channel-ended', 'time-limit', 'test-stop', 'local-end', 'local-bye',
                'mobile-channel-ended', 'reception-complete', 'no-response', 'other'}
-    if (not isinstance(value, dict) or set(value) != {'version', 'connection_generation', 'first_error',
-                                                      'end_request', 'live_queue', 'external_queue'} or
+    base = {'version', 'connection_generation', 'first_error', 'end_request', 'live_queue', 'external_queue'}
+    if (not isinstance(value, dict) or set(value) not in (base, base | {'live_errors'}) or
+            ('live_errors' in value and not valid_live_errors(value['live_errors'])) or
             value['version'] != 1 or not integer(value['connection_generation']) or value['connection_generation'] == 0 or
             not live_queue(value['live_queue']) or not external_queue(value['external_queue'])):
         raise ValueError('invalid media diagnostic')
