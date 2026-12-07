@@ -22,10 +22,10 @@ import time
 import subprocess
 
 if __package__:
-    from .phone_peer import Clock, PhonePeer
+    from .phone_peer import Clock, PhonePeer, raw_monotonic
     from .package_status import PROXY_FAILURE_EXITS
 else:
-    from phone_peer import Clock, PhonePeer
+    from phone_peer import Clock, PhonePeer, raw_monotonic
     from package_status import PROXY_FAILURE_EXITS
 
 
@@ -262,12 +262,16 @@ def _exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_second
         hello_timeout = 30 if retention is not None else 5
         if read(1, min(deadline, now()+hello_timeout)) != b"H":
             raise ValueError("worker handshake missing")
-        sent = now()
+        # The worker's tick is compared on the raw (unslewed) clock, chosen as
+        # PhonePeer chooses it: the peer may not exist yet at this ping.
+        # Deadlines here stay on now.
+        raw = raw_monotonic if now is time.monotonic else now
+        asked, sent = now(), raw()
         send(b"P")
-        reply = read(9, min(deadline, sent+.05))
+        reply = read(9, min(deadline, asked+.05))
         if reply[:1] != b"T":
             raise ValueError("worker clock missing")
-        clock = Clock(sent, struct.unpack("<d", reply[1:])[0], now())
+        clock = Clock(sent, struct.unpack("<d", reply[1:])[0], raw())
         if retention is not None:
             send(b"J" + retention.binding.encode("ascii"))
         try:

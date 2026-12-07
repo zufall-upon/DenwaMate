@@ -41,12 +41,12 @@ AI受付には、**手持ちのOpenAIまたはGeminiのAPIキー**を使えま�
 
 ## 導入
 
-[GitHub Releases（v0.2.12）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.12)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.2.13）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.13)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.12-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.12-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.2.13-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.2.13-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 スマホの着信受付はWindows側の通話ワーカーを使います。Ubuntu版は受付画面をPC内で動かすもので、スマホの着信には対応していません。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 

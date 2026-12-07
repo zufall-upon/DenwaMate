@@ -91,6 +91,7 @@ run() {
 run "$1/check_headset_switch.py"
 run "$1/check_peer.py"
 run "$1/check_exchange.py" "$exe"
+run "$1/check_clock_slew.py" "$exe"
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3 --long
 run "$1/check_reception.py" "$exe" --selection --production --answer-wait=3 --remote-end

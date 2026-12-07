@@ -11,9 +11,24 @@ import struct
 import time
 
 
+_RAW = getattr(time, "CLOCK_MONOTONIC_RAW", None)
+
+
+def raw_monotonic():
+    """WSL seconds that NTP never slews, for comparing with the worker's tick.
+
+    The worker stamps audio with GetTickCount64, which Windows does not slew.
+    WSL's CLOCK_MONOTONIC (time.monotonic) is slewed by chrony: after a WSL
+    boot it gained 4.3 s on the worker's tick, so every caller frame of the
+    12/07 v0.2.12 call looked 4.3 s old and was dropped as stale.
+    """
+    return time.clock_gettime(_RAW) if _RAW is not None else time.monotonic()
+
+
 class Clock:
     def __init__(self, sent, native_tick, received):
         # Owner ping: native tick was sampled between WSL sent and received.
+        # All three are in the raw (unslewed) WSL clock of PhonePeer.raw.
         if not all(math.isfinite(t) and t >= 0 for t in (sent, native_tick, received)):
             raise ValueError("invalid clock observation")
         if not 0 <= received - sent <= .050:
@@ -44,7 +59,7 @@ class Clock:
 
 
 class PhonePeer:
-    def __init__(self, port, binding, current, *, now=time.monotonic, capability=None):
+    def __init__(self, port, binding, current, *, now=time.monotonic, raw=None, capability=None):
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("invalid local port")
         if not isinstance(binding, dict) or set(binding) != {"call_record_id", "connection_generation"}:
@@ -53,6 +68,10 @@ class PhonePeer:
         if not isinstance(identity, str) or not identity or type(generation) is not int or generation < 0:
             raise ValueError("invalid call binding")
         self.port, self.binding, self.current, self.now = port, dict(binding), current, now
+        # now: the reception's clock, used for every stamp it sends or receives.
+        # raw: the clock compared with the worker's tick (see Clock). A test
+        # that supplies its own now uses it for both.
+        self.raw = raw if raw is not None else (raw_monotonic if now is time.monotonic else now)
         self.ws = None
         self.used = self.ready = self.stopped = False
         self.last_input = -math.inf
@@ -131,10 +150,12 @@ class PhonePeer:
         self.live()
         if not self.ready or not isinstance(pcm, bytes) or len(pcm) != 320:
             raise ValueError("unbound or malformed phone frame")
-        now = self.now()
-        stamp, reason = clock.judge(first_native_sample_tick, now)
+        now, raw = self.now(), self.raw()
+        stamp, reason = clock.judge(first_native_sample_tick, raw)
+        if stamp is not None:
+            stamp += now - raw  # The same age, expressed on the reception's clock.
         self.input_counts["received"] += 1
-        age = now - (clock.earliest + first_native_sample_tick - clock.native)
+        age = raw - (clock.earliest + first_native_sample_tick - clock.native)
         if reason not in ("early", "future") and math.isfinite(age):
             age_ms = int(age * 1000)
             if age_ms > self.input_timing["age_max_ms"]:
@@ -185,8 +206,10 @@ class PhonePeer:
             if len(message) != 328:
                 raise ValueError("invalid phone output")
             stamp, = struct.unpack("!d", message[:8])
-            if 0 <= self.now() - stamp <= .2:
-                expiry = clock.native + stamp + .2 - clock.latest
+            now = self.now()
+            if 0 <= now - stamp <= .2:
+                # From the reception's clock to the raw clock, then the worker's tick.
+                expiry = clock.native + stamp + (self.raw() - now) + .2 - clock.latest
                 if not enqueue(expiry, message[8:]):
                     raise ValueError("phone output unavailable")
             return

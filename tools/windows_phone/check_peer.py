@@ -135,6 +135,24 @@ class PhonePeerTest(unittest.TestCase):
         self.assertEqual(self.peer.input_counts, {"received": 5, "sent": 1, "stale": 1, "future": 1,
                                                   "early": 1, "repeat": 1})
 
+    def test_slewed_reception_clock_does_not_age_caller_frames(self):
+        # 12/07 v0.2.12 real call: after the clock ping, chrony moved WSL's
+        # time.monotonic 4.3 s ahead of the worker's (unslewed) tick. Frames are
+        # judged on the raw clock, then stamped on the reception's clock.
+        raw = [41.]
+        peer = PhonePeer(1234, {"call_record_id": "synthetic", "connection_generation": 2}, lambda: True,
+                         now=lambda: raw[0] + 4.321, raw=lambda: raw[0])
+        peer.attach(connect=lambda *a, **k: self.ws)
+        peer.output_opened()
+        self.assertTrue(peer.capture(self.clock, 700.95, bytes(320)))
+        self.assertAlmostEqual(struct.unpack("!d", self.ws.send.call_args.args[0][:8])[0], 40.95 + 4.321)
+        self.assertIn(peer.input_timing["age_max_ms"], (49, 50))
+        self.assertFalse(peer.capture(self.clock, 700.75, bytes(320)))  # Really 250 ms old.
+        enqueue = Mock(return_value=True)
+        self.ws.recv.return_value = struct.pack("!d", 40.95 + 4.321) + bytes(320)
+        peer.receive(self.clock, enqueue, Mock())
+        self.assertAlmostEqual(enqueue.call_args.args[0], 701.14)  # On the worker's tick.
+
     def test_busy_interpreter_does_not_age_caller_frames(self):
         # 12/07 real call: the reader shares the reception's interpreter. Its busy
         # threads delayed every pipe read and WebSocket send, the reader fell
