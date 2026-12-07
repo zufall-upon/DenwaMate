@@ -35,6 +35,62 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   console.log("PASS: a failed phone reception says the call is still connected.");
 }
 
+// 12/07 real call: the call ended and was saved, but this PC could not confirm
+// every cleanup step. That is an ordinary end for the person; the facts that
+// could not be confirmed stay in the details, with where the caller's audio went.
+{
+  const part = name => {
+    const start = script.indexOf(`\nfunction ${name}(`), end = script.indexOf("\n}\n", start);
+    assert(start >= 0 && end > start, name);
+    return script.slice(start, end + 3);
+  };
+  const audio = {version: 1,
+    worker: {stream_ms: 84330, samples: 1242240, reads: 2588, read_gap_max_ms: 70, read_late: 2, frames_sent: 3882,
+      frames_refused: 0, frame_age_max_ms: 62, output_played: 4100, output_expired: 0},
+    wsl: {received: 3882, sent: 2298, stale: 1581, future: 0, early: 0, repeat: 3, age_max_ms: 420, aged_100ms: 2000,
+      loop_gap_max_ms: 300}};
+  const elements = {"api-status": {textContent: "fixture-api-status"}};
+  const context = vm.createContext({Object, Math, Number, setupPhase: "finished", setupToken: "t", setupFailure: false,
+    setupResult: {reason: "cleanup-unconfirmed", finalization: "unconfirmed", channel_end_confirmed: true,
+      owned_pbx_stopped: true, history_saved: true, phone_call_ended: true},
+    phoneNormal: () => true, phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null,
+    phoneLastSkip: null, phoneHangup: null, phoneSessionError: null, phoneLastMedia: null, phoneLastAudio: audio,
+    phoneLastOutcome: {media_step: "stream", media_status: "authorization-stopped", media_error: 1223, elapsed_ms: 88828,
+      reads: 2588, writes: 2406, samples: 1242240, seen: 3},
+    $: id => elements[id]});
+  vm.runInContext(part("phoneHangupText") + part("phoneAudioText") + part("phoneMediaText") + part("phoneTraceLabel") +
+    part("phoneStatusView"), context);
+  const shown = vm.runInContext("phoneStatusView()", context);
+  assert.equal(shown.title, "通話は終了しました");
+  assert.equal(shown.warning, false);
+  assert.match(shown.next, /受付内容は受付履歴に保存しました。/);
+  assert.match(shown.detail, /確認できなかったこと：このPCでの後片付け/);
+  assert.match(shown.detail, /スマホ側の通話の終了（携帯電話網）/);
+  assert.match(shown.detail, /Windowsは通話の終了を確認しています。/);
+  assert.match(shown.detail, /抜けた割合の目安：Bluetooth→通話worker 8%・通話worker 0%・通話worker→WSL 0%・WSL→受付 41%/);
+  assert.match(shown.detail, /WSLで受信：3882・受付へ転送 2298・遅れて破棄 1581・時刻不整合 0・重複 3/);
+  assert.match(shown.detail, /WSLの読み取りの空き 最大300ms/);
+  // Without a saved history record or a confirmed channel end, the end stays unknown.
+  context.setupResult = {...context.setupResult, history_saved: false};
+  let unknown = vm.runInContext("phoneStatusView()", context);
+  assert.equal(unknown.title, "終了状態を確認できません");
+  assert.equal(unknown.warning, true);
+  context.setupResult = {...context.setupResult, history_saved: true, channel_end_confirmed: false};
+  unknown = vm.runInContext("phoneStatusView()", context);
+  assert.equal(unknown.title, "終了状態を確認できません");
+  // A stop by the person can leave the phone call connected: Windows did not see it end.
+  context.setupResult = {...context.setupResult, channel_end_confirmed: true, phone_call_ended: false};
+  unknown = vm.runInContext("phoneStatusView()", context);
+  assert.equal(unknown.title, "終了状態を確認できません");
+  assert.equal(unknown.warning, true);
+  // An ordinary confirmed end keeps its title and shows the audio counts too.
+  context.setupResult = {reason: "channel-ended", finalization: "closed", channel_end_confirmed: true, history_saved: true};
+  const closed = vm.runInContext("phoneStatusView()", context);
+  assert.equal(closed.title, "受付処理が終了しました");
+  assert.match(closed.detail, /相手の声の受け取り（このPC内・20msフレーム）/);
+  console.log("PASS: an ended, saved call is not reported as an unknown end; caller-audio counts are shown.");
+}
+
 class Element {
   constructor(tag, attributes = "") {
     this.tagName = tag.toUpperCase();
@@ -1785,6 +1841,16 @@ const historyCoverageCheck = (async () => {
   record.fields.name.revision = 7; record.confirmations.name.revision = 7; record.fields.name.state = "pending";
   vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
   assert.doesNotMatch(evidenceText(), /確認対象の値|架空の桜/);
+  // The history keeps where the caller's audio went for that call.
+  record.phone_audio = {version:1,worker:null,wsl:{received:3882,sent:2298,stale:1581,future:0,early:0,repeat:3,
+    age_max_ms:420,aged_100ms:2000,loop_gap_max_ms:300}};
+  vm.runInNewContext("historyRenderKey=''; renderReceptionHistory([])", page);
+  const audioEntry = list.children[0].children[0].children.find(el => el.className === "history-phone-audio");
+  assert(audioEntry, "history phone audio details");
+  assert.equal(audioEntry.children[0].textContent, "相手の声の受け取り（PC内の記録）");
+  assert.match(audioEntry.children[1].textContent, /抜けた割合の目安：WSL→受付 41%/);
+  assert.match(audioEntry.children[1].textContent, /WSLで受信：3882・受付へ転送 2298・遅れて破棄 1581/);
+  delete record.phone_audio;
   console.log("PASS: coverage, history failure recovery and same-field confirmed-revision evidence.");
 })();
 

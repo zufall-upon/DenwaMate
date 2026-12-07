@@ -1,6 +1,7 @@
 import json
 import os
 import struct
+import sys
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -13,28 +14,50 @@ from worker_link import OwnedWorker, StandbyStartFailed, decode_media_outcome, e
 
 
 def outcome_packet():
-    return (struct.pack("<BBBBIIIII", 3, 3, 3, 0, 0, 1000, 4000, 480000, 35500)
+    return (struct.pack("<BBBBIIIII", 4, 3, 3, 0, 0, 1000, 4000, 480000, 35500)
             + b"stream".ljust(24, b"\0") + b"authorization-stopped".ljust(24, b"\0")
-            + struct.pack("<IIIIIIIII", 5000, 25000, 200, 100, 300, 960000, 30000, 2, 12))
+            + struct.pack("<IIIIIIIII", 5000, 25000, 200, 100, 300, 960000, 30000, 2, 12)
+            + struct.pack("<7I", 65, 3, 1500, 0, 48, 1400, 7))
 
 
 class PhonePeerTest(unittest.TestCase):
-    def test_media_outcome_v3(self):
-        packet = (struct.pack("<BBBBIIIII", 3, 3, 3, 0, 0, 1000, 4000, 480000, 35500)
-                  + b"stream".ljust(24, b"\0") + b"authorization-stopped".ljust(24, b"\0")
-                  + struct.pack("<IIIIIIIII", 5000, 25000, 200, 100, 300, 960000, 30000, 2, 12))
+    def test_media_outcome_v4(self):
+        packet = outcome_packet()
         result = decode_media_outcome(packet)
-        self.assertEqual(result["version"], 3)
+        self.assertEqual(result["version"], 4)
         self.assertEqual(result["elapsed_ms"], 35500)
         self.assertEqual(result["stream_ms"], 30000)
         self.assertEqual(result["write_completed_bytes"], 960000)
         self.assertEqual(result["write_empty_refills"], 2)
         self.assertEqual(result["write_poll_gap_max_ms"], 12)
+        # Where caller audio can be lost on this PC, and AI frames dropped here.
+        self.assertEqual((result["read_gap_max_ms"], result["read_late"], result["frames_sent"],
+                          result["frames_refused"], result["frame_age_max_ms"],
+                          result["output_played"], result["output_expired"]), (65, 3, 1500, 0, 48, 1400, 7))
         # No silent acceptance of an old, truncated or extended packet.
-        for bad in (packet[:92], packet[:-1], packet + b"\0", b"\2" + packet[1:]):
+        for bad in (packet[:108], packet[:-1], packet + b"\0", b"\3" + packet[1:]):
             with self.subTest(length=len(bad), version=bad[0]):
                 with self.assertRaises(ValueError):
                     decode_media_outcome(bad)
+
+    def test_phone_audio_history_record(self):
+        # Counts kept with the call's history record: numbers only, both parts checked.
+        from reception_history import ReceptionHistory
+        summary = ReceptionHistory.phone_audio_summary(
+            decode_media_outcome(outcome_packet()),
+            {"received": 3, "sent": 2, "stale": 1, "future": 0, "early": 0, "repeat": 0},
+            {"age_max_ms": 250, "aged_100ms": 2, "loop_gap_max_ms": 300})
+        ReceptionHistory._validate_phone_audio(summary)
+        self.assertEqual((summary["worker"]["frames_sent"], summary["worker"]["samples"]), (1500, 480000))
+        self.assertEqual((summary["wsl"]["stale"], summary["wsl"]["loop_gap_max_ms"]), (1, 300))
+        for bad in ({**summary, "extra": 1}, {**summary, "worker": None, "wsl": None},
+                    {**summary, "worker": {**summary["worker"], "frames_sent": -1}},
+                    {**summary, "wsl": {**summary["wsl"], "stale": True}},
+                    {**summary, "wsl": {**summary["wsl"], "audio": 1}}):
+            with self.assertRaises(ValueError):
+                ReceptionHistory._validate_phone_audio(bad)
+        # An older worker outcome or missing reader counts are simply not kept.
+        self.assertIsNone(ReceptionHistory.phone_audio_summary({"version": 3}, None, None))
 
     def setUp(self):
         self.bound = True
@@ -112,6 +135,81 @@ class PhonePeerTest(unittest.TestCase):
         self.assertEqual(self.peer.input_counts, {"received": 5, "sent": 1, "stale": 1, "future": 1,
                                                   "early": 1, "repeat": 1})
 
+    def test_busy_interpreter_does_not_age_caller_frames(self):
+        # 12/07 real call: the reader shares the reception's interpreter. Its busy
+        # threads delayed every pipe read and WebSocket send, the reader fell
+        # behind and 1,581 of 3,882 caller frames were dropped as stale (>200 ms).
+        from websockets.sync.server import serve
+        seconds, hogs = 4, 3
+        forwarded = []
+        def handler(ws):
+            ws.recv()
+            ws.send(json.dumps({"type": "ready", "rate": 8000, "frame_samples": 160}))
+            while True:
+                try:
+                    message = ws.recv(timeout=.005)
+                except TimeoutError:
+                    continue
+                except Exception:
+                    return
+                if isinstance(message, bytes):
+                    forwarded.append(len(message))
+        server = serve(handler, "127.0.0.1", 0)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        peer = PhonePeer(server.socket.getsockname()[1], {"call_record_id": "synthetic", "connection_generation": 1},
+                         lambda: True)
+        finished = threading.Event()
+        class Owner:
+            def __getattr__(owner, name):
+                return getattr(peer, name)
+            @property
+            def stopped(owner):
+                return finished.is_set() or peer.stopped
+        rd, native_out = os.pipe()
+        native_in, wr = os.pipe()
+        def native():
+            os.write(native_out, b"H")
+            os.read(native_in, 1)
+            os.write(native_out, b"T" + struct.pack("<d", time.monotonic()) + b"I")
+            os.read(native_in, 1)
+            os.write(native_out, b"R")
+            due = time.monotonic()
+            for _ in range(int(seconds / .02)):
+                due += .02
+                time.sleep(max(0, due - time.monotonic()))
+                # A completed 30 ms capture block: its first sample is ~30 ms old.
+                os.write(native_out, b"A" + struct.pack("<d", time.monotonic() - .03) + bytes(320))
+            finished.set()
+        stop = threading.Event()
+        def busy():
+            value = 0
+            while not stop.is_set():
+                for i in range(1000):
+                    value += i * i
+        default = sys.getswitchinterval()
+        sys.setswitchinterval(.005)  # CPython's default, as in the reception process.
+        threads = [threading.Thread(target=busy, daemon=True) for _ in range(hogs)]
+        try:
+            for thread in threads:
+                thread.start()
+            threading.Thread(target=native, daemon=True).start()
+            with os.fdopen(rd, "rb", buffering=0) as reader, os.fdopen(wr, "wb", buffering=0) as writer:
+                self.assertEqual(exchange(Owner(), reader, writer, time.monotonic() + seconds + 10), "stopped")
+            self.assertEqual(sys.getswitchinterval(), .005)  # Restored after the call.
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join()
+            sys.setswitchinterval(default)
+            server.shutdown()
+            os.close(native_out)
+            os.close(native_in)
+        counts = peer.input_counts
+        self.assertGreaterEqual(counts["received"], int(seconds / .02) * 9 // 10, counts)
+        self.assertLessEqual(counts["stale"], counts["received"] // 20, (counts, peer.input_timing))
+        self.assertEqual(counts["sent"] + counts["stale"] + counts["future"] + counts["early"] + counts["repeat"],
+                         counts["received"])
+
     def test_backlog_is_drained_before_the_return_direction(self):
         rd, native_out = os.pipe()
         native_in, wr = os.pipe()
@@ -148,7 +246,7 @@ class PhonePeerTest(unittest.TestCase):
         buffer = bytearray(frame + b"K" + bytes(33) + b"O" + packet + frame[:10])
         outcome, parsable = late_outcome(buffer)
         self.assertTrue(parsable)
-        self.assertEqual(outcome["version"], 3)
+        self.assertEqual(outcome["version"], 4)
         self.assertEqual(bytes(buffer), frame[:10])
         self.assertEqual(late_outcome(bytearray(b"?" + frame)), (None, False))
         child = Mock()
@@ -158,8 +256,8 @@ class PhonePeerTest(unittest.TestCase):
         scan = owner._late(bytearray(frame[:100]), frame[100:] + b"O" + packet[:50])
         self.assertIsNone(child.phone_retention.pending_outcome)
         self.assertIsNone(owner._late(scan, packet[50:] + b"?"))
-        self.assertEqual(child.phone_retention.pending_outcome["version"], 3)
-        self.assertEqual(owner.late_outcome["version"], 3)
+        self.assertEqual(child.phone_retention.pending_outcome["version"], 4)
+        self.assertEqual(owner.late_outcome["version"], 4)
 
     def test_owned_worker_failure_requests_stop_and_preserves_decisions(self):
         for packets, commands, attached, waiting, error, result in (
@@ -216,7 +314,7 @@ class PhonePeerTest(unittest.TestCase):
         rd, native_out = os.pipe()
         native_in, wr = os.pipe()
         peer = Mock(stopped=False)
-        end_frame = struct.pack("<BBBBIIIII", 3, 3, 0, 0, 0, 0, 0, 0, 0) + bytes(84)
+        end_frame = struct.pack("<BBBBIIIII", 4, 3, 0, 0, 0, 0, 0, 0, 0) + bytes(112)
         peer.finish_packet.return_value = b""
         def receive(clock, enqueue, closing, timeout):
             if peer.remote_ended.called:

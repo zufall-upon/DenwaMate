@@ -84,6 +84,8 @@ class TrialSetup:
         self.rearmed_binding = None
         self.phone_last_skip = None
         self.phone_last_session = None
+        # Caller audio counts of the last answered call (no audio or identifiers).
+        self.phone_last_audio = None
         self.phone_hangup = None  # What became of the call after a failed phone reception.
         self.phone_left_call = None  # The same for the tray, while the call may be connected.
         self.phone_proxy_selected = False  # Display only; never authorizes a private request.
@@ -427,6 +429,7 @@ class TrialSetup:
                                                           "retention", None), "outcome", None),
                     "phone_last_media": getattr(getattr(getattr(self.phone_last_session, "owner", None),
                                                         "retention", None), "media", None),
+                    "phone_last_audio": copy.deepcopy(self.phone_last_audio),
                      **({"run_nonce": self.browser_user_active_nonce}
                        if owner is not None and owner == self.browser_user_active_owner and
                         self.browser_user_active_nonce is not None else {}),
@@ -1320,11 +1323,19 @@ class TrialSetup:
                                     for row in self.history_store.read()) == 1
                     except (OSError, KeyError, ValueError, TypeError):
                         pass
+                # The screen tells an ended, saved call apart from an unknown end.
+                visible["history_saved"] = saved
                 released = session.finalize(end_saved=(saved and not call_stop.is_set() and
                     visible.get("reason")=="reception-complete" and visible.get("finalization")=="closed" and
                     visible.get("channel_end_confirmed") is True and visible.get("owned_pbx_stopped") is True))
                 self._record_phone_hangup(session, visible, connector,
                                           result is not None and result.get("cleanup_running") is True)
+                self._record_phone_audio(session, result is not None and result.get("cleanup_running") is True)
+                # Windows itself saw this answered call end (not a stop by the person
+                # with the phone call still connected). Display only; never a hang-up.
+                ended_outcome = (getattr(getattr(getattr(session, "owner", None), "retention", None), "outcome", None) or
+                                 getattr(session.peer, "media_outcome", None))
+                visible["phone_call_ended"] = isinstance(ended_outcome, dict) and ended_outcome.get("seen") == 3
                 if released and (session.owner.outcome == "not-admitted" or
                                  (session.owner.phone_ended and saved and visible.get("finalization") == "closed")):
                     confirmed_phone = session.owner.phone_ended and saved
@@ -1385,6 +1396,28 @@ class TrialSetup:
             self.phone_active_owner = None
             self.phone_active_nonce = None
             self.phase = "finished"
+
+    def _record_phone_audio(self, session, runner_active):
+        """Keep where the caller's audio went for the screen and the call's history record."""
+        from reception_history import ReceptionHistory
+        peer = session.peer
+        if peer is None or not session.binding:
+            return
+        outcome = (getattr(getattr(getattr(session, "owner", None), "retention", None), "outcome", None) or
+                   getattr(peer, "media_outcome", None))
+        summary = ReceptionHistory.phone_audio_summary(outcome, getattr(peer, "input_counts", None),
+                                                       getattr(peer, "input_timing", None))
+        if summary is None:
+            return
+        recorded = False
+        # A runner that may still be writing owns its record; do not race it.
+        if not runner_active and self.history_store is not None:
+            try:
+                recorded = self.history_store.note_phone_audio(session.binding["call_record_id"], summary)
+            except (OSError, ValueError, TypeError, UnicodeError):
+                pass
+        with self.lock:
+            self.phone_last_audio = {**summary, "recorded": recorded, "at": time.strftime("%H:%M:%S")}
 
     def _record_phone_hangup(self, session, visible, connector, runner_active):
         """Show and keep what became of the call of a failed phone reception."""

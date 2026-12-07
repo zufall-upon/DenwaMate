@@ -141,7 +141,7 @@ public static class NormalRelay {
                 else if (!fromWsl && !recovery && tag=='Z') extra=29;
                 else if (!fromWsl && !recovery && tag=='Y') extra=3;
                 else if (!fromWsl && !recovery && tag=='M') extra=61;
-                else if (!fromWsl && !recovery && tag=='O') extra=108;
+                else if (!fromWsl && !recovery && tag=='O') extra=136;
                 else if ((fromWsl?"PVGSUN":"HVINWQBXR").IndexOf((char)tag)>=0) extra=0;
                 else return false;
                 // After S exactly one decision (E, U or N) may follow, and nothing else.

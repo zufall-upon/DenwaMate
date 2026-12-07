@@ -87,6 +87,10 @@ public:
     // Cleanup must not acquire new observation authority after owner stop.
     bool unadmitted_end_pending=false;
     OutputEffects output_effects{};
+    // Phone audio accounting for the media outcome: counts only, no audio.
+    // sent/refused: 20 ms caller frames written to WSL or not; age: the oldest
+    // frame (first sample to write); played/expired: AI frames from WSL.
+    uint64_t frames_sent=0,frames_refused=0,frame_age_max_ms=0,output_played=0,output_expired=0;
     bool handshake(){
         DWORD nonblocking=PIPE_NOWAIT;
         if(GetFileType(in_)!=FILE_TYPE_PIPE || GetFileType(out_)!=FILE_TYPE_PIPE ||
@@ -213,7 +217,7 @@ public:
     // After R only: why the native media session ended. Fixed literals and counts.
     void media_outcome(hf_incoming::media::Result const& r,uint64_t elapsed_ms) noexcept{
         if(!ready_ || !output_effects.normal_duration)return;
-        std::array<unsigned char,109> p{'O',3,
+        std::array<unsigned char,137> p{'O',4,
             static_cast<unsigned char>(media_seen.value_or(0)),static_cast<unsigned char>(media_audio.value_or(0)),0};
         auto put=[&](size_t at,uint64_t v){
             auto x=static_cast<uint32_t>((std::min)(v,uint64_t{0xffffffffu}));
@@ -230,14 +234,22 @@ public:
         // Empty refills / polling gaps do not assert a hardware underrun.
         put(93,r.write_completed_bytes);put(97,r.stream_ms);
         put(101,r.write_empty_refills);put(105,r.write_poll_gap_max_us/1000);
+        // v4: where caller audio could be lost on this PC, and AI frames dropped here.
+        put(109,r.read_gap_max_us/1000);put(113,r.read_late);
+        put(117,frames_sent);put(121,frames_refused);put(125,frame_age_max_ms);
+        put(129,output_played);put(133,output_expired);
         DWORD wrote=0;
         if(!owner_live())return;
         (void)WriteFile(out_,p.data(),static_cast<DWORD>(p.size()),&wrote,nullptr);
     }
     bool capture(double first,CallInput::Frame const& f){
-        if(!ready_||stopped_||!std::isfinite(first)||first>tick()||tick()-first>.2)return false;
+        const double now=tick();
+        if(!ready_||stopped_||!std::isfinite(first)||first>now||now-first>.2){++frames_refused;return false;}
+        frame_age_max_ms=(std::max)(frame_age_max_ms,static_cast<uint64_t>((now-first)*1000));
         std::array<unsigned char,329> p{'A'};
-        memcpy(p.data()+1,&first,8);memcpy(p.data()+9,f.data(),320);return write(p.data(),329);
+        memcpy(p.data()+1,&first,8);memcpy(p.data()+9,f.data(),320);
+        if(!write(p.data(),329)){++frames_refused;return false;}
+        ++frames_sent;return true;
     }
     template<class Closing> Reply pull(CallInput::Frame& f,Closing closing){
         if(!ready_||stopped_)return Reply::stopped;
@@ -257,7 +269,8 @@ public:
             stopped_=true;return Reply::stopped;
         }
         double t=tick();
-        if(expiry<t || expiry>t+.201){f.fill(0);return Reply::empty;}
+        if(expiry<t || expiry>t+.201){f.fill(0);++output_expired;return Reply::empty;}
+        ++output_played;
         return Reply::available;
     }
     bool closing_result(char state,std::string const& token){

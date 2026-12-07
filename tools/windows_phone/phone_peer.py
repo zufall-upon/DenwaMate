@@ -63,6 +63,21 @@ class PhonePeer:
         # Local counts only (no audio or identifiers): phone frames from the
         # worker, and why any were not forwarded to the reception.
         self.input_counts = {"received": 0, "sent": 0, "stale": 0, "future": 0, "early": 0, "repeat": 0}
+        # Where a frame was delayed (milliseconds, no audio or identifiers): its
+        # largest age when judged here, how many were 100 ms or older, and the
+        # longest pause of this reader between two passes over the worker pipe.
+        self.input_timing = {"age_max_ms": 0, "aged_100ms": 0, "loop_gap_max_ms": 0}
+        self.media_outcome = None
+
+    def note_media_outcome(self, outcome):
+        # The worker's own media counts, kept even without a phone record.
+        self.media_outcome = outcome if isinstance(outcome, dict) else None
+
+    def note_loop_gap(self, seconds):
+        if math.isfinite(seconds) and seconds > 0:
+            gap = int(seconds * 1000)
+            if gap > self.input_timing["loop_gap_max_ms"]:
+                self.input_timing["loop_gap_max_ms"] = gap
 
     def live(self):
         try:
@@ -116,8 +131,16 @@ class PhonePeer:
         self.live()
         if not self.ready or not isinstance(pcm, bytes) or len(pcm) != 320:
             raise ValueError("unbound or malformed phone frame")
-        stamp, reason = clock.judge(first_native_sample_tick, self.now())
+        now = self.now()
+        stamp, reason = clock.judge(first_native_sample_tick, now)
         self.input_counts["received"] += 1
+        age = now - (clock.earliest + first_native_sample_tick - clock.native)
+        if reason not in ("early", "future") and math.isfinite(age):
+            age_ms = int(age * 1000)
+            if age_ms > self.input_timing["age_max_ms"]:
+                self.input_timing["age_max_ms"] = age_ms
+            if age_ms >= 100:
+                self.input_timing["aged_100ms"] += 1
         if reason is None and stamp <= self.last_input:
             reason = "repeat"
         if reason is not None:

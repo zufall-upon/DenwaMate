@@ -60,6 +60,9 @@ struct Result {
     // Local I/O accounting only, not remote audibility or hardware timestamps.
     uint64_t write_completed_bytes = 0, stream_ms = 0;
     uint64_t write_empty_refills = 0, write_poll_gap_max_us = 0;
+    // Capture completion spacing as handled by this loop (QPC). A late read
+    // means the next completed block arrived at least ReadLateUs after the last.
+    uint64_t read_gap_max_us = 0, read_late = 0;
 };
 
 namespace detail {
@@ -85,6 +88,7 @@ inline constexpr size_t WriteDepth = 4;
 inline constexpr DWORD CaptureBytes = 960, RenderBytes = 960;
 inline constexpr ULONGLONG MediaMs = 30000, ControlMs = 2000, CleanupMs = 4000;
 inline constexpr ULONGLONG ReadStallMs = 2000; // Trial continuity limit, not a service timing assumption.
+inline constexpr uint64_t ReadLateUs = 60000; // Two 30 ms capture periods: diagnostic count only.
 inline constexpr uint64_t MaxPcmBytes = 16000ULL * 2 * 30;
 inline constexpr GUID NullGuid {};
 
@@ -530,7 +534,7 @@ struct Session {
     NativeIo native;
     std::optional<ULONGLONG> deadline;
     ULONGLONG last_read = 0, write_started = 0;
-    uint64_t stream_started_us = 0, last_write_poll_us = 0;
+    uint64_t stream_started_us = 0, last_write_poll_us = 0, last_read_us = 0;
     bool stopping = false, unknown_handle = false, streaming = false;
     explicit Session(std::wstring const& t, Hooks const& h) : hooks(h), target(t) {}
     bool Fail(char const* status, DWORD error, bool continuityLost = true)
@@ -942,6 +946,13 @@ struct Session {
             if (cur.io.error) return Fail("read-completion-unknown", cur.io.error);
             if (!ReadValid(cur, cur.io.bytes)) return Fail("read-header-unknown", ERROR_INVALID_DATA);
             ++r.read_completed;
+            auto read_us = Micros();
+            if (last_read_us) {
+                auto gap = read_us - last_read_us;
+                r.read_gap_max_us = (std::max)(r.read_gap_max_us, gap);
+                if (gap >= ReadLateUs) ++r.read_late;
+            }
+            last_read_us = read_us;
             uint64_t samples = cur.header.DataUsed / 2;
             if (hooks.stream_ms && samples > hooks.stream_ms*16ULL - r.received_samples)
                 return Fail("read-budget-ended", ERROR_TIMEOUT);

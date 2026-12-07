@@ -160,6 +160,9 @@ def ai_error(exe, name):
                         if expected is None:
                             assert snapshot["phone_hangup"] is None
                             assert all("phone_hangup" not in r for r in rows)
+                            # The person's stop leaves the phone call up: the screen
+                            # must not call it ended (12/07 display fix).
+                            assert snapshot["result"].get("phone_call_ended") is False, snapshot["result"]
                         else:
                             assert snapshot["phone_hangup"]["result"]==expected, "hang-up result"
                             assert snapshot["phone_hangup"]["recorded"] is True, "hang-up not recorded"
@@ -396,6 +399,12 @@ exit $code
                                     raise
                                 rows=server.setup.history_store.read()
                                 caller=console.local_caller
+                                # Where the caller's audio went is kept with the call:
+                                # the worker's own counts and the WSL reader's.
+                                audio=rows[-1].get("phone_audio")
+                                assert audio and audio["worker"] and audio["wsl"], audio
+                                assert audio["wsl"]["received"]>0 and audio["wsl"]["sent"]>0, audio
+                                assert audio["worker"]["frames_sent"]>=audio["wsl"]["received"], audio
                                 print("REMOTE",json.dumps({"history":len(rows),"end_reason":rows[-1].get("end_reason"),
                                       "end_status":rows[-1].get("end_status"),"launches":len(launches),
                                       "external_failed":caller.external_failed,"fault":caller.first_external_fault is not None,
@@ -498,6 +507,13 @@ exit $code
                             assert len(server.setup.history_store.read())==1 and attempts==[True]
                             # A stop or a far-side hang-up is no reception failure.
                             assert server.setup.snapshot()["phone_hangup"] is None
+                            if not missing_end:
+                                # The screen and the history show the caller-audio counts.
+                                assert result.get("history_saved") is True, result
+                                audio=server.setup.snapshot()["phone_last_audio"]
+                                assert audio and audio["recorded"] is True and audio["wsl"]["sent"]>0, audio
+                                assert server.setup.history_store.read()[0].get("phone_audio")=={
+                                    k:audio[k] for k in ("version","worker","wsl")}, audio
                         if auto:
                             def saved_first():
                                 return [row for row in server.setup.history_store.read()

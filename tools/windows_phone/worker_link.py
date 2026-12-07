@@ -17,6 +17,7 @@ import os
 import re
 import select
 import struct
+import sys
 import time
 import subprocess
 
@@ -43,7 +44,7 @@ CLEANUP_WAIT_SECONDS = 50
 READ_CHUNK = 65536
 DRAIN_MESSAGES = 64
 # Whole messages the worker can still send after it answered the call.
-_LATE_SIZES = {b"A": 328, b"K": 33, b"O": 108, b"M": 61, b"R": 0, b"X": 0, b"U": 1}
+_LATE_SIZES = {b"A": 328, b"K": 33, b"O": 136, b"M": 61, b"R": 0, b"X": 0, b"U": 1}
 # What the worker saw of the answered call after a failed reception (native
 # HangUp). A failed reception never ends the call: the pinned worker reports
 # 2, 5 or 6. 1, 3 and 4 name older outcomes and are only displayed.
@@ -94,20 +95,27 @@ def decode_media_detail(packet):
 
 def decode_media_outcome(packet):
     """Post-readiness native media end: numbers and fixed code literals only."""
-    if len(packet) != 108:
+    if len(packet) != 136:
         raise ValueError("invalid native media outcome length")
     version, seen, audio, reserved, error, reads, writes, samples, elapsed = struct.unpack("<BBBBIIIII", packet[:24])
     step, status = packet[24:48].rstrip(b"\0"), packet[48:72].rstrip(b"\0")
     loops, wait_ms, auth_ms, receive_ms, render_ms = struct.unpack("<IIIII", packet[72:92])
     completed_bytes, stream_ms, empty_refills, poll_gap_ms = struct.unpack("<IIII", packet[92:108])
-    if (version != 3 or reserved or seen > 5 or audio > 3 or
+    # v4: capture block spacing, caller frames written to WSL or not, the oldest
+    # frame age at write, and AI frames played or dropped as expired by the worker.
+    read_gap_ms, read_late, frames_sent, frames_refused, frame_age_ms, played, expired = struct.unpack(
+        "<7I", packet[108:136])
+    if (version != 4 or reserved or seen > 5 or audio > 3 or
             any(re.fullmatch(rb"[A-Za-z0-9_-]*", s) is None for s in (step, status))):
         raise ValueError("invalid native media outcome")
-    return {"version": 3, "media_step": step.decode(), "media_status": status.decode(), "media_error": error,
+    return {"version": 4, "media_step": step.decode(), "media_status": status.decode(), "media_error": error,
             "reads": reads, "writes": writes, "samples": samples, "elapsed_ms": elapsed,
             "loops": loops, "wait_ms": wait_ms, "auth_ms": auth_ms, "receive_ms": receive_ms, "render_ms": render_ms,
             "write_completed_bytes": completed_bytes, "stream_ms": stream_ms,
             "write_empty_refills": empty_refills, "write_poll_gap_max_ms": poll_gap_ms,
+            "read_gap_max_ms": read_gap_ms, "read_late": read_late, "frames_sent": frames_sent,
+            "frames_refused": frames_refused, "frame_age_max_ms": frame_age_ms,
+            "output_played": played, "output_expired": expired,
             **({"seen": seen} if seen else {}), **({"audio": audio} if audio else {})}
 
 
@@ -134,8 +142,31 @@ def late_outcome(buffer, hangup=None):
     return outcome, True
 
 
-def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds=None, retention=None,
-             on_start_failed=None, tail=None):
+# The reader shares one interpreter with the reception (Live AI, the reception
+# backend, the screen). With CPython's default 5 ms switch interval a few busy
+# threads delay every pipe read and WebSocket send by milliseconds; the reader
+# then handled fewer than the 50 caller frames a second, they aged past the
+# 200 ms freshness bound and were dropped (12/07 real call: 1,581 of 3,882).
+# A shorter interval while a worker is owned keeps this reader on time.
+READER_SWITCH_INTERVAL = 0.0005
+
+
+def exchange(peer, reader, writer, deadline, now=time.monotonic, **options):
+    """Owned worker exchange with a responsive interpreter; restores the interval after."""
+    previous = sys.getswitchinterval()
+    lowered = previous > READER_SWITCH_INTERVAL
+    if lowered:
+        sys.setswitchinterval(READER_SWITCH_INTERVAL)
+    try:
+        return _exchange(peer, reader, writer, deadline, now, **options)
+    finally:
+        # Only undo our own change; another owner may have set its own value.
+        if lowered and sys.getswitchinterval() == READER_SWITCH_INTERVAL:
+            sys.setswitchinterval(previous)
+
+
+def _exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds=None, retention=None,
+              on_start_failed=None, tail=None):
     """Does not own the process. Caller must reap it before admitting another.
 
     tail, when a list, receives the unread bytes at a message boundary (or
@@ -317,7 +348,15 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
         if ready != b"R":
             raise ValueError("worker output unavailable")
         peer.output_opened()
+        # Longest pause between passes: a reader held off here (not the pipe)
+        # is what ages queued caller frames past the freshness bound.
+        note_gap = getattr(peer, "note_loop_gap", None)
+        last_pass = None
         while not peer.stopped:
+            started = now()
+            if last_pass is not None and callable(note_gap):
+                note_gap(started - last_pass)
+            last_pass = started
             check()
             if remote_end_at is not None and now() - remote_end_at > 20:
                 raise RuntimeError("reception did not finish after caller hang-up")
@@ -339,9 +378,12 @@ def exchange(peer, reader, writer, deadline, now=time.monotonic, *, call_seconds
                     # Native media ended after output readiness. The worker now
                     # waits for S. A positively ended call is the caller hanging
                     # up: let the reception finish normally instead of a fault.
-                    outcome = decode_media_outcome(body(108, min(deadline, now()+2)))
+                    outcome = decode_media_outcome(body(136, min(deadline, now()+2)))
                     if retention is not None:
                         retention.pending_outcome = outcome
+                    keep = getattr(peer, "note_media_outcome", None)
+                    if callable(keep):
+                        keep(outcome)
                     if outcome.get("seen") != 3 or remote_end_at is not None:
                         raise RuntimeError("phone media ended")
                     remote_end_at = now()

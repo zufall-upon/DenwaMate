@@ -330,6 +330,44 @@ class ReceptionHistory:
     PHONE_HANGUP_RESULTS = {'left-connected', 'state-unknown', 'already-ended',
                             'ended', 'taken-over', 'other-call', 'failed', 'unconfirmed'}
     PHONE_FAILURE_REASON = 'phone-reception-failed'
+    # Where the caller's audio went on this PC (counts and milliseconds only):
+    # the Windows phone worker, and the WSL reader that forwards it to reception.
+    PHONE_AUDIO_WORKER = ('stream_ms', 'samples', 'reads', 'read_gap_max_ms', 'read_late', 'frames_sent',
+                          'frames_refused', 'frame_age_max_ms', 'output_played', 'output_expired')
+    PHONE_AUDIO_WSL = ('received', 'sent', 'stale', 'future', 'early', 'repeat',
+                       'age_max_ms', 'aged_100ms', 'loop_gap_max_ms')
+
+    @staticmethod
+    def phone_audio_summary(outcome, counts, timing):
+        """Durable phone audio counts from the worker outcome and the WSL reader, or None."""
+        def pick(source, names):
+            if not isinstance(source, dict):
+                return None
+            values = {name: source.get(name) for name in names}
+            if any(type(v) is not int or not 0 <= v <= 0xffffffff for v in values.values()):
+                return None
+            return values
+        worker = pick(outcome, ReceptionHistory.PHONE_AUDIO_WORKER) if (
+            isinstance(outcome, dict) and outcome.get('version') == 4) else None
+        wsl = pick({**(counts if isinstance(counts, dict) else {}), **(timing if isinstance(timing, dict) else {})},
+                   ReceptionHistory.PHONE_AUDIO_WSL) if isinstance(counts, dict) and isinstance(timing, dict) else None
+        if worker is None and wsl is None:
+            return None
+        return {'version': 1, 'worker': worker, 'wsl': wsl}
+
+    @staticmethod
+    def _validate_phone_audio(value):
+        if not isinstance(value, dict) or set(value) != {'version', 'worker', 'wsl'} or value['version'] != 1:
+            raise ValueError('invalid phone audio record')
+        for part, names in (('worker', ReceptionHistory.PHONE_AUDIO_WORKER), ('wsl', ReceptionHistory.PHONE_AUDIO_WSL)):
+            item = value[part]
+            if item is None:
+                continue
+            if (not isinstance(item, dict) or set(item) != set(names) or
+                    any(type(v) is not int or not 0 <= v <= 0xffffffff for v in item.values())):
+                raise ValueError('invalid phone audio record')
+        if value['worker'] is None and value['wsl'] is None:
+            raise ValueError('invalid phone audio record')
 
     def __init__(self, directory=None):
         self.directory = Path(directory) if directory is not None else self.DEFAULT_DIRECTORY
@@ -366,8 +404,10 @@ class ReceptionHistory:
     def _validate(record):
         expected = {'call_record_id', 'observed_at', 'source', 'end_reason', 'end_status', 'snapshot', 'fields'}
         if not isinstance(record, dict) or not expected <= set(record) or set(record) - expected - {
-                'handling', 'confirmations', 'media_diagnostic', 'candidate_provenance', 'phone_hangup'}:
+                'handling', 'confirmations', 'media_diagnostic', 'candidate_provenance', 'phone_hangup', 'phone_audio'}:
             raise ValueError('invalid history record')
+        if 'phone_audio' in record:
+            ReceptionHistory._validate_phone_audio(record['phone_audio'])
         if 'phone_hangup' in record and (not isinstance(record['phone_hangup'], str) or
                 record['phone_hangup'] not in ReceptionHistory.PHONE_HANGUP_RESULTS):
             raise ValueError('invalid phone hang-up result')
@@ -550,6 +590,27 @@ class ReceptionHistory:
             finally:
                 os.close(directory)
 
+    def note_phone_audio(self, call_record_id, summary):
+        """Add phone audio counts to an existing call record; False when there is none."""
+        self._validate_phone_audio(summary)
+        with self._mutex:
+            directory = PrivateKeyStore(self.directory)._directory(create=True)
+            try:
+                lock = self._lock(directory)
+                try:
+                    records = self._read(directory)
+                    record = next((r for r in records if r['call_record_id'] == call_record_id), None)
+                    if record is None:
+                        return False
+                    record['phone_audio'] = summary
+                    self._validate(record)
+                    self._write(directory, records)
+                    return True
+                finally:
+                    os.close(lock)
+            finally:
+                os.close(directory)
+
     def save(self, record):
         with self._mutex:
             try:
@@ -562,9 +623,9 @@ class ReceptionHistory:
                         for index, old in enumerate(records):
                             if old['call_record_id'] == record['call_record_id']:
                                 old_value = {k: v for k, v in old.items()
-                                             if k not in {'observed_at', 'handling', 'phone_hangup'}}
+                                             if k not in {'observed_at', 'handling', 'phone_hangup', 'phone_audio'}}
                                 new_value = {k: v for k, v in record.items()
-                                             if k not in {'observed_at', 'handling', 'phone_hangup'}}
+                                             if k not in {'observed_at', 'handling', 'phone_hangup', 'phone_audio'}}
                                 if old_value != new_value:
                                     if (old['end_reason'] != self.ACTIVE_REASON or old['end_status'] != 'unconfirmed' or
                                             old['source'] != record['source'] or old['fields'] is None or record['fields'] is None):
@@ -578,7 +639,7 @@ class ReceptionHistory:
                                                 (before['state'] == 'confirmed' and after['state'] != 'confirmed')):
                                             raise ValueError('conflicting reception revision')
                                     updated = dict(record)
-                                    for kept in ('handling', 'phone_hangup'):
+                                    for kept in ('handling', 'phone_hangup', 'phone_audio'):
                                         if kept in old: updated[kept] = old[kept]
                                     records[index] = updated
                                     self._write(directory, records)
