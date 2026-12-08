@@ -3,7 +3,9 @@
 # installers and uninstallers; Get-AppxPackage is replaced by a function over a
 # file. Nothing is downloaded, installed, registered or removed on this PC.
 # Runs in Windows PowerShell 5.1. -Launcher checks another copy of the launcher.
-param([string]$Launcher = (Join-Path $PSScriptRoot 'DenwaMate.cmd'))
+# -UnattendedCase (internal): run one update in this process the way
+# DenwaMate.exe does, with a standard input that stays open and is never answered.
+param([string]$Launcher = (Join-Path $PSScriptRoot 'DenwaMate.cmd'), [string]$UnattendedCase)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $text = [IO.File]::ReadAllText([IO.Path]::GetFullPath($Launcher), [Text.Encoding]::UTF8).Replace("`r`n", "`n")
@@ -68,6 +70,21 @@ foreach ($name in 'install.json', 'DenwaMate.cmd', 'Uninstall.ps1', 'windows-pho
 exit 0
 '@
 
+# A release whose installer asks a question unless told not to (v0.3.0 asked
+# about the fixed-line network); during an update nobody can answer it.
+$askingInstaller = @'
+param([string]$InstallRoot, [string]$Distro, [int]$Port, [switch]$NoShortcuts, [switch]$DisableHeadsetSwitch,
+    [switch]$RegisterPhoneWorker, [string]$PhoneWorkerRemovedFrom, [switch]$NoFixedLineNetwork)
+if (Test-Path -LiteralPath $InstallRoot) { Write-Host 'synthetic: the installation folder already exists'; exit 1 }
+$null = New-Item -ItemType Directory -Path (Join-Path $InstallRoot 'windows-phone')
+foreach ($name in 'install.json', 'DenwaMate.cmd', 'Uninstall.ps1', 'windows-phone\AppxManifest.xml') {
+    [IO.File]::WriteAllText((Join-Path $InstallRoot $name), 'new')
+}
+if (!$NoFixedLineNetwork) { $answer = Read-Host 'synthetic: set the fixed-line network now? [y/N]' }
+exit 0
+'@
+if ($UnattendedCase) { $installer = $askingInstaller }
+
 function New-Case {
     $script:case++
     $Fake.base = Join-Path $work "case$($script:case)"
@@ -126,7 +143,63 @@ function Check([string]$title, [scriptblock]$body) {
 
 $script:case = 0
 $script:failed = @()
+if ($UnattendedCase) {
+    $work = $UnattendedCase
+    . New-Case
+    New-Installed $newUninstall
+    $null = Invoke-Update
+    Assert-NewInstalled
+    [IO.File]::WriteAllText((Join-Path $work 'done.txt'), 'installed')
+    exit 0
+}
 try {
+    Check 'an installer question never leaves the update waiting (open, unanswered input as in DenwaMate.exe)' {
+        $dir = Join-Path $Fake.base 'unattended'
+        $null = New-Item -ItemType Directory -Path $dir
+        $info = New-Object Diagnostics.ProcessStartInfo((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'),
+            ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Launcher "{1}" -UnattendedCase "{2}"' -f $PSCommandPath, [IO.Path]::GetFullPath($Launcher), $dir))
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+        $info.EnvironmentVariables['DENWAMATE_GUI'] = '1'
+        $child = [Diagnostics.Process]::Start($info)
+        $out = $child.StandardOutput.ReadToEndAsync(); $err = $child.StandardError.ReadToEndAsync()
+        try {
+            $ended = $child.WaitForExit(90000)
+            if (!$ended) { & taskkill.exe /PID $child.Id /T /F 2>&1 | Out-Null; $null = $child.WaitForExit(10000) }
+            Assert $ended 'the update was still waiting for an answer after 90 seconds'
+            Assert ($child.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $dir 'done.txt'))) "the update did not finish: exit $($child.ExitCode) $($err.Result)"
+        } finally { $child.StandardInput.Close() }
+    }
+    Check 'an update stopped after the new version was installed is recorded at the next start, then updated normally' {
+        New-Installed $newUninstall
+        [IO.File]::WriteAllText((Join-Path $AppDir 'install.json'), '{"commit":"c0ffee"}')
+        [IO.File]::WriteAllText($StatePath, '{"tag":"v1.0.0"}')
+        Write-Text (Join-Path $BundleDir 'DenwaMate-v1.0.0-windows\manifest.json') '{"commit":"old"}'
+        Write-Text (Join-Path $BundleDir 'DenwaMate-v1.0.0-windows\Install.ps1') $installer
+        $stopped = Join-Path $NewBundleDir 'DenwaMate-v9.9.8-windows'
+        Write-Text (Join-Path $stopped 'manifest.json') '{"commit":"c0ffee"}'
+        Write-Text (Join-Path $stopped 'Install.ps1') $installer
+        Assert (Complete-InterruptedUpdate) 'the installed new version was not recognized'
+        $state = [IO.File]::ReadAllText($StatePath) | ConvertFrom-Json
+        Assert ($state.tag -eq 'v9.9.8') "installed.json says $($state.tag)"
+        Assert (!(Test-Path -LiteralPath $NewBundleDir) -and (Test-Path -LiteralPath (Join-Path $BundleDir 'DenwaMate-v9.9.8-windows\Install.ps1'))) 'the bundle was not kept as the installed one'
+        Assert ((Read-Data 'app\install.json') -eq '{"commit":"c0ffee"}') 'the installed version was changed'
+        Assert (!(Complete-InterruptedUpdate)) 'a second start changed it again'
+        $null = Invoke-Update
+        Assert-NewInstalled
+    }
+    Check 'a stopped update whose version is not the installed one is left to the normal update' {
+        New-Installed $newUninstall
+        [IO.File]::WriteAllText((Join-Path $AppDir 'install.json'), '{"commit":"aaa"}')
+        [IO.File]::WriteAllText($StatePath, '{"tag":"v1.0.0"}')
+        $stopped = Join-Path $NewBundleDir 'DenwaMate-v9.9.8-windows'
+        Write-Text (Join-Path $stopped 'manifest.json') '{"commit":"bbb"}'
+        Write-Text (Join-Path $stopped 'Install.ps1') $installer
+        Assert (!(Complete-InterruptedUpdate)) 'a different version was recorded as installed'
+        Assert (([IO.File]::ReadAllText($StatePath) | ConvertFrom-Json).tag -eq 'v1.0.0') 'installed.json was changed'
+        $null = Invoke-Update
+        Assert-NewInstalled
+    }
     Check 'an older uninstaller leaving the folder Windows made for the phone worker does not stop the update' {
         New-Installed $oldUninstall -Registered
         $null = Invoke-Update

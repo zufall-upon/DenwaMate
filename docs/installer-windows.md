@@ -2,7 +2,7 @@
 
 WSL側の受付アプリ（固定電話＝ひかり電話のルーターの内線として受ける部分を含む）と、Windows側の通話worker（スマホ受付・おまけ。`tools/windows_phone/build_package.ps1` の成果物）、Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.3.0-windows.zip` は [GitHub Releases（v0.3.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.0) から入手します。
+配布zip `DenwaMate-v0.3.1-windows.zip` は [GitHub Releases（v0.3.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.1) から入手します。
 
 ## 配布物の中身
 
@@ -33,7 +33,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.3.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.0) から `DenwaMate-v0.3.0-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。導入の最後に、[固定電話の通信の許可](#fixed-line-network)を説明して確認します。
+[GitHub Releases（v0.3.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.1) から `DenwaMate-v0.3.1-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。導入中は何も質問しません。[固定電話の通信の許可](#fixed-line-network)は、受付画面の準備で固定電話を選んだときに行います。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -47,7 +47,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 | WSL側の履歴・APIキー等 | `~/.local/share/denwamate/private` | `-WslPrivateDir` |
 | 画面のポート | 8765（8766は本人専用画面用に予約） | `-Port` |
 | スタートメニュー | `DenwaMate` フォルダに起動・停止・スマホ受付を有効にする・固定電話の通信を許可する・アンインストール | `-ShortcutDirectory` / `-NoShortcuts` |
-| 固定電話の通信の許可（`.wslconfig`・ファイアウォール） | 導入の最後に説明して確認する | `-NoFixedLineNetwork`（今は確認しない） |
+| 固定電話の通信の許可（`.wslconfig`・ファイアウォール） | 導入中は確認しない（受付画面の準備から、DenwaMateが説明して確認する） | なし（`-NoFixedLineNetwork` は以前の更新入口のために受け付けるだけ） |
 | ヘッドセットのハンズフリー切替 | 使う（仕組みの登録は通話workerの登録に続けて行う） | `-DisableHeadsetSwitch`（使わず、登録もしない） |
 | 通話worker（スマホ受付）の登録 | **しない**（導入後の初回の起動で、登録するかを確認する） | `-RegisterPhoneWorker`（導入中に同じ確認をする） |
 
@@ -64,7 +64,13 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 <a id="fixed-line-network"></a>
 ## 固定電話（ひかり電話のルーター）の通信を許可する
 
-固定電話の受付では、ひかり電話のルーターがPCの内線（WSLの中のAsterisk）へ電話を届けます。そのため、次の2つを設定します。どちらも、内容を表示して `y` と答えたときだけ行います。導入の最後と、スタートメニューの「固定電話の通信を許可する」（導入先の `Enable-FixedLine.cmd`）から実行できます。
+固定電話の受付では、ひかり電話のルーターがPCの内線（WSLの中のAsterisk）へ電話を届けます。そのため、次の2つを設定します。どちらも、DenwaMateの画面に内容を表示し、「はい」を選んだときだけ行います。始め方は次のどれかです（どれも同じ画面です）。
+
+- 受付画面の準備で「固定電話（ひかり電話のルーター）」を選ぶと、設定が済むまで「ネットワークの設定が必要です」と表示されます。「このPCで固定電話の通信を許可する」を押します。
+- タスクトレイのDenwaMateのメニューで「固定電話の通信を許可する」を選びます。
+- スタートメニューの「固定電話の通信を許可する」を選びます。
+
+WSLの再起動に「はい」と答えると、DenwaMateは受付を安全に止めて（通話中は確認します）、WSLを再起動し、自動で起動し直します。導入や更新の途中では、何も質問しません（v0.3.0では更新の途中でこの質問を待って止まることがありました。v0.3.1で直しました）。
 
 | 設定 | 内容 | 影響と戻し方 |
 | --- | --- | --- |
@@ -246,9 +252,10 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 
 本物の通話workerを使った待受、実際の着信、有料のAI接続は確認していません。
 
-## 確認済みの範囲（v0.3.0、固定電話）
+## 確認済みの範囲（v0.3.0〜v0.3.1、固定電話）
 
 - 机上（模擬ルーター・実Asterisk、課金なし）：内線の登録とその確認（登録できた・断られた・返事なし）、待受のまま3回続けてAIが応答、本人が先に出た場合（ルーターが呼び出しを取り消す・取り消さない）、設定秒数後のAI応答、登録の更新とルーター停止からの登録し直し、受話器に回す（成功・無応答・話中・取消）、AIエラー時とAI起動失敗時に電話を保持すること。`tools/check_fixed_line.py`。
+- 導入・更新が入力待ちで止まらないこと：入力できない状態（更新入口と同じ、開いたまま答えない標準入力）で `Install.ps1` を時間制限つきで実行（`tools/windows_phone/check_install_unattended.ps1`、v0.3.0 では時間切れ）。中断された更新からの立ち直り（`tools/windows_update/check_update.ps1`）。
 - `.wslconfig` の書き換えと戻し、ファイアウォール規則の追加と削除：一時的な偽のHOMEと偽のコマンドで確認（`tools/windows_phone/check_fixed_line_network.ps1`）。このPCの `.wslconfig`・ファイアウォールは変えていません。
 ## 未確認・未対応
 

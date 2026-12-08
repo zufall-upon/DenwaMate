@@ -264,7 +264,8 @@ allowed = EXPECTED | {
     "installer/windows/Uninstall.cmd", "installer/windows/Uninstall.ps1", "installer/windows/build-bridge.sh",
     "installer/windows/PhoneWorker.ps1", "installer/windows/Enable-PhoneReception.ps1", "installer/windows/Enable-PhoneReception.cmd",
     # 固定電話（ひかり電話のルーター）受付と、その通信設定
-    "installer/windows/FixedLineNetwork.ps1", "installer/windows/Enable-FixedLine.cmd", "installer/ubuntu/fixed-line-firewall.sh",
+    "installer/windows/FixedLineNetwork.ps1", "installer/windows/Enable-FixedLine.cmd", "installer/windows/Enable-FixedLine.ps1",
+    "tools/windows_phone/check_install_unattended.ps1", "installer/ubuntu/fixed-line-firewall.sh",
     "tools/fixed_line.py", "tools/check_fixed_line.py", "tools/check_fixed_line_ui.py", "tools/check_ubuntu_firewall.py",
     "tools/windows_phone/check_fixed_line_network.ps1",
     # Windows用スクリプトのCRLFを行末空白と数えないための指定

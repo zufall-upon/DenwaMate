@@ -255,14 +255,44 @@ function Test-DenwaMateFirewallPresent($Firewall) {
     return $true
 }
 
+# Who can answer a question here: 'gui' (DenwaMate.exe shows yes/no for an
+# @@ASK line and writes the answer to standard input), 'console' (a person at a
+# terminal) or $null (nobody: an update, a redirected or non-interactive run).
+function Get-DenwaMateAnswerChannel {
+    if ($env:DENWAMATE_GUI -eq '1') { return 'gui' }
+    if (![Environment]::UserInteractive) { return $null }
+    try { if ([Console]::IsInputRedirected) { return $null } } catch { return $null }
+    foreach ($argument in [Environment]::GetCommandLineArgs()) {
+        if ($argument -match '^[-/]noni') { return $null }
+    }
+    return 'console'
+}
+
+# A question nobody can answer is never waited for: it counts as "not now".
 function Read-DenwaMateYes([string]$Question) {
+    $channel = Get-DenwaMateAnswerChannel
+    if ($channel -eq 'gui') {
+        [Console]::Out.WriteLine('@@ASK:' + $Question.Trim() + ' 「はい」を選ぶと進みます')
+        [Console]::Out.Flush()
+        $answer = [Console]::In.ReadLine()
+        return ([string]$answer).Trim([char]0xFEFF, ' ') -match '^(y|yes|はい)$'
+    }
+    if ($channel -ne 'console') { return $false }
     return ((Read-Host $Question) -match '^\s*(y|yes|はい)\s*$')
 }
 
 # Explain, ask and apply. Install.ps1 and Enable-FixedLine.cmd use this. An
 # update finds its earlier record and asks nothing again.
 function Enable-DenwaMateFixedLineNetwork([string]$HomeDir = $env:USERPROFILE, [string]$StateDir = '',
-                                         [scriptblock]$Ask = { param($question) Read-DenwaMateYes $question }) {
+                                         [scriptblock]$Ask = $null, [switch]$DeferRestart) {
+    if (!$Ask) {
+        if (!(Get-DenwaMateAnswerChannel)) {
+            # Nobody can answer here (for example an update): change nothing now.
+            Write-Host '固定電話の通信の設定は、あとで受付画面の準備から行います（ここでは何も変えません）。'
+            return $null
+        }
+        $Ask = { param($question) Read-DenwaMateYes $question }
+    }
     $old = Read-DenwaMateNetworkState $StateDir
     $state = [ordered]@{ wslconfig = $null; firewall = $null }
     if ($old) { $state.wslconfig = $old.wslconfig; $state.firewall = $old.firewall }
@@ -311,7 +341,15 @@ function Enable-DenwaMateFixedLineNetwork([string]$HomeDir = $env:USERPROFILE, [
             }
         }
     }
-    if ($restart) {
+    $state.restart = $false
+    if ($restart -and $DeferRestart) {
+        # DenwaMate.exe stops its own reception first, then restarts WSL and itself.
+        if (& $Ask '  WSLを今すぐ再起動して反映しますか？（DenwaMateと、動いているWSLはすべていったん止まり、DenwaMateは自動で起動し直します） [y/N]') {
+            $state.restart = $true
+        } else {
+            Write-Host '  あとでPCを再起動すると反映されます。' -ForegroundColor Yellow
+        }
+    } elseif ($restart) {
         if (& $Ask '  WSLを今すぐ再起動して反映しますか？（動いているWSLはすべて止まります） [y/N]') {
             & wsl.exe --shutdown
             Write-Host '  WSLを再起動しました。' -ForegroundColor Green

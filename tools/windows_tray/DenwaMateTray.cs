@@ -62,6 +62,7 @@ namespace DenwaMate
                     bool quiet = args.Length > 1 && (args[1].Equals("/quiet", StringComparison.OrdinalIgnoreCase) || args[1] == "--quiet");
                     return Modes.Stop(install, quiet);
                 case "--enable-phone": return Modes.EnablePhone(install);
+                case "--enable-fixed-line": return Modes.EnableFixedLine(install);
                 case "--uninstall": return Modes.Uninstall(install);
                 case "--open": return TrayApp.Signal(install, "open") ? 0 : 1;
                 case "--menu": return TrayApp.Signal(install, "menu") ? 0 : 1;
@@ -126,7 +127,22 @@ namespace DenwaMate
             string arguments = "-d " + Distro + " --cd \"" + App + "\" -e env " + environment +
                 " \"" + Private + "/.sortie-env/python/bin/python\" -B \"" + App + "/tools/windows_launcher.py\"";
             if (Port != 8765) arguments += " --port " + Port;
-            return Hidden.StartInfo(Hidden.Wsl, arguments);
+            var info = Hidden.StartInfo(Hidden.Wsl, arguments);
+            // Where the fixed-line network record is (WSL sees it as a /mnt path),
+            // so that the setup screen can tell whether that setting is done.
+            info.EnvironmentVariables["DENWAMATE_FIXED_LINE_RECORD"] = FixedLineRecord;
+            string shared = info.EnvironmentVariables["WSLENV"];
+            info.EnvironmentVariables["WSLENV"] = (string.IsNullOrEmpty(shared) ? "" : shared + ":") + "DENWAMATE_FIXED_LINE_RECORD/p";
+            return info;
+        }
+
+        internal static string FixedLineRecord
+        {
+            get
+            {
+                return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "DenwaMate", "fixed-line-network.json");
+            }
         }
 
         internal ProcessStartInfo StopCommand()
@@ -175,7 +191,7 @@ namespace DenwaMate
     internal sealed class ReceptionStatus
     {
         internal string State, LeftId, LeftResult;
-        internal int EnablePhone;
+        internal int EnablePhone, EnableFixedLine;
 
         internal static ReceptionStatus Parse(string json)
         {
@@ -183,6 +199,7 @@ namespace DenwaMate
             var status = new ReceptionStatus { State = data["state"] as string };
             object value;
             if (data.TryGetValue("enable_phone", out value) && value is int) status.EnablePhone = (int)value;
+            if (data.TryGetValue("enable_fixed_line", out value) && value is int) status.EnableFixedLine = (int)value;
             var left = data.TryGetValue("left_call", out value) ? value as Dictionary<string, object> : null;
             if (left != null)
             {
@@ -552,8 +569,11 @@ namespace DenwaMate
         private readonly System.Windows.Forms.Timer poll = new System.Windows.Forms.Timer();
         private readonly Log log;
         private Job server;
-        private ScriptWindow preflight, enabling;
-        private int enableTaken;
+        private ScriptWindow preflight, enabling, fixing;
+        private int enableTaken, fixedTaken;
+        // Set when the fixed-line setting needs WSL restarted: after this tray has
+        // stopped its reception and left, RunSingle restarts WSL and DenwaMate.
+        private bool restartWsl;
         private bool ready, stopping, leaving, polling, slowNoted;
         private DateTime started;
         private readonly LeftCallNotice leftCall = new LeftCallNotice();
@@ -587,8 +607,13 @@ namespace DenwaMate
                 }
                 var app = new TrayApp(install);
                 Application.Run(app);
-                return app.exitCode;
+                if (!app.restartWsl) return app.exitCode;
             }
+            // The single-instance lock is released: restart WSL, then this DenwaMate.
+            Modes.ShutdownWsl();
+            try { Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = false, WorkingDirectory = install.Root }); }
+            catch (Exception error) { Dialogs.Error("DenwaMateを起動し直せませんでした。スタートメニューから起動してください。\n\n" + error.Message); return 1; }
+            return 0;
         }
 
         private int exitCode;
@@ -604,11 +629,13 @@ namespace DenwaMate
             statusItem = new ToolStripMenuItem("待受の状態: 起動中") { Enabled = false };
             var enable = new ToolStripMenuItem("スマホ受付を有効にする");
             enable.Click += (s, e) => EnablePhone();
+            var fixedLine = new ToolStripMenuItem("固定電話の通信を許可する");
+            fixedLine.Click += (s, e) => EnableFixedLine();
             var logs = new ToolStripMenuItem("ログを開く");
             logs.Click += (s, e) => OpenLog();
             var exit = new ToolStripMenuItem("終了");
             exit.Click += (s, e) => Exit();
-            menu.Items.AddRange(new ToolStripItem[] { open, statusItem, new ToolStripSeparator(), enable, logs, exit });
+            menu.Items.AddRange(new ToolStripItem[] { open, statusItem, new ToolStripSeparator(), fixedLine, enable, logs, exit });
             icon.Icon = Art.Icon(SystemInformation.SmallIconSize);
             icon.ContextMenuStrip = menu;
             icon.Text = "DenwaMate - 起動中";
@@ -617,6 +644,7 @@ namespace DenwaMate
             Listen("open", OpenScreen);
             Listen("menu", () => { SetForegroundWindow(ui.Handle); menu.Show(Cursor.Position); });
             Listen("exit", Exit);
+            Listen("fixed", EnableFixedLine);
             SystemEvents.SessionEnding += (s, e) =>
             {
                 if (server != null && server.Running)
@@ -674,7 +702,7 @@ namespace DenwaMate
                 server.Line += line => log.Add(line);
                 server.Finished += ServerFinished;
                 started = DateTime.Now;
-                enableTaken = 0; // A new server counts its requests from zero.
+                enableTaken = fixedTaken = 0; // A new server counts its requests from zero.
                 server.Start(install.Server());
                 poll.Start();
             }
@@ -713,6 +741,12 @@ namespace DenwaMate
                 enableTaken = status.EnablePhone;
                 log.Add("tray: phone worker registration requested from the screen");
                 EnablePhone();
+            }
+            if (status.EnableFixedLine > fixedTaken)
+            {
+                fixedTaken = status.EnableFixedLine;
+                log.Add("tray: fixed-line network setting requested from the screen");
+                EnableFixedLine();
             }
             if (!ready)
             {
@@ -768,6 +802,55 @@ namespace DenwaMate
             }
         }
 
+        // "固定電話の通信を許可する": the tray menu, the Start menu or the setup screen.
+        // The script explains WSL mirrored mode and the firewall rules and asks
+        // with yes/no buttons (one administrator approval for the firewall).
+        private void EnableFixedLine()
+        {
+            if (fixing != null && !fixing.IsDisposed)
+            {
+                if (!fixing.Visible) fixing.Show();
+                fixing.Activate();
+                return;
+            }
+            try
+            {
+                var window = new ScriptWindow("固定電話の通信を許可する", "固定電話の通信の設定を確認しています...", log, false);
+                window.FormClosed += (s, e) => { if (fixing == window) fixing = null; };
+                window.Done += code =>
+                {
+                    if (code != 20) return;
+                    window.Report("WSLを再起動するため、DenwaMateをいったん終了します。");
+                    RestartForWsl();
+                };
+                fixing = window;
+                window.Run(install.Script("Enable-FixedLine.ps1", ""));
+            }
+            catch (Exception error)
+            {
+                fixing = null;
+                Dialogs.Error("固定電話の通信を許可する画面を開けませんでした。\n\n" + error.Message);
+            }
+        }
+
+        // Mirrored networking takes effect after WSL restarts. Stop the reception
+        // safely first (never during a call without the person's choice).
+        private void RestartForWsl()
+        {
+            if (stopping || leaving) return;
+            if (server == null || !server.Running) { restartWsl = true; Leave(0); return; }
+            bool allowed;
+            asking = true;
+            try { allowed = SafeStop.Allowed(install); }
+            finally { asking = false; }
+            if (!allowed) { Notify(ToolTipIcon.Info, "WSLは再起動していません。あとでPCを再起動すると反映されます。"); return; }
+            restartWsl = true;
+            stopping = true;
+            SetState("終了しています");
+            Notify(ToolTipIcon.Info, "WSLを再起動するため、DenwaMateをいったん終了します...");
+            RequestStop(1);
+        }
+
         private void OpenLog()
         {
             if (!File.Exists(log.FilePath)) log.Add("tray: log opened");
@@ -790,6 +873,12 @@ namespace DenwaMate
             {
                 enabling.Activate();
                 Notify(ToolTipIcon.Info, "スマホ受付の登録中です。表示された確認に答えてから、終了してください。");
+                return;
+            }
+            if (fixing != null && fixing.Running)
+            {
+                fixing.Activate();
+                Notify(ToolTipIcon.Info, "固定電話の通信の設定中です。表示された確認に答えてから、終了してください。");
                 return;
             }
             if (server == null || !server.Running) { Leave(0); return; }
@@ -912,6 +1001,33 @@ namespace DenwaMate
             window.Run(info);
             Application.Run();
             return result;
+        }
+
+        // From the Start menu: the running tray does it (it can restart WSL and
+        // itself); otherwise this process shows the same window.
+        internal static int EnableFixedLine(Installation install)
+        {
+            if (TrayApp.Signal(install, "fixed")) return 0;
+            var window = new ScriptWindow("固定電話の通信を許可する", "固定電話の通信の設定を確認しています...",
+                new Log(install.LogDirectory, "action.log", false), false);
+            int code = Show(window, install.Script("Enable-FixedLine.ps1", ""));
+            if (code != 20) return code;
+            ShutdownWsl();
+            Dialogs.Info("WSLを再起動しました。DenwaMateを起動すると、固定電話で受けられます。");
+            return 0;
+        }
+
+        internal static void ShutdownWsl()
+        {
+            try
+            {
+                using (var process = Process.Start(Hidden.StartInfo(Hidden.Wsl, "--shutdown")))
+                {
+                    process.StandardInput.Close();
+                    process.WaitForExit(120000);
+                }
+            }
+            catch (Exception error) { Dialogs.Error("WSLを再起動できませんでした。PCを再起動すると反映されます。\n\n" + error.Message); }
         }
 
         internal static int EnablePhone(Installation install)

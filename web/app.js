@@ -1748,6 +1748,18 @@ function fixedCheckText(check) {
     "no-response": "ルーターから返事がありません。ルーターのアドレスと、このPCが同じネットワークにつながっているかを確認してください。",
     error: "登録を確かめられませんでした。ルーターのアドレスとネットワークを確認してください。"}[check.state] || "";
 }
+// The PC's own network setting for the fixed line (Windows: WSL mirrored mode
+// and the firewall rules, set through DenwaMate.exe). Empty when nothing is needed.
+function fixedNetworkText() {
+  const n = fixedLine?.network;
+  if (!n || n.ready || n.platform === "linux") return "";
+  const parts = n.platform === "wsl" ? [`WSLのミラーモード：${n.mirrored === true ? "設定済み" : n.mirrored === false ? "未設定" : "確認できません"}`,
+    `ファイアウォールの許可：${n.firewall === true ? "設定済み" : n.firewall === false ? "未設定" : "確認できません"}`] : [];
+  const how = n.request === "requested" ? "Windowsに出た「固定電話の通信を許可する」の画面で操作してください（ほかの窓の後ろに隠れていることがあります）。" :
+    n.request === "available" ? "「このPCで固定電話の通信を許可する」を押すと、Windowsに確認の画面が出ます。内容を読み、よければ「はい」を選んでください。" :
+    "タスクトレイ（画面右下）のDenwaMateのメニューで「固定電話の通信を許可する」を選んでください。";
+  return "ネットワークの設定が必要です。" + (parts.length ? `（${parts.join("・")}）` : "") + how;
+}
 function fixedStatusText() {
   if (!fixedLine?.settings) return "固定電話の設定がまだありません。「受付」の「受付の準備へ」で、ルーターのアドレスと内線の情報を入れてください。";
   const s = fixedLine.status || {};
@@ -1759,7 +1771,7 @@ function fixedStatusText() {
       ringing: "着信中です。本人が出なければ、設定した秒数のあとAIが出ます。", call: "AIが応対しています。",
       restarting: "登録し直しています。", error: "ルーターに届きません。ネットワークを確認しています。"}[s.state] || "待受の状態を確認しています。";
     if (s.last && fixedOutcomes[s.last.outcome]) text += ` 直近の着信（${s.last.at}）：${fixedOutcomes[s.last.outcome]}。`;
-    return text;
+    return text + (fixedNetworkText() ? " " + fixedNetworkText() : "");
   }
   const where = `ルーター ${fixedLine.settings.hgw} の内線${fixedLine.settings.extension}で受けます。`;
   return where + (fixedCheckText(fixedLine.check) || "待受を始めると、ルーターに内線を登録します。");
@@ -2759,6 +2771,10 @@ function wizardRender(open) {
   $("wizard-hgw-guide").open = !saved;
   if (!wizard.hgwDirty && saved && !$("wizard-hgw-address").value) wizardHgwFill();
   $("wizard-hgw-check").textContent = fixedCheckText(fixedLine?.check);
+  $("wizard-hgw-network").textContent = fixedNetworkText();
+  $("wizard-hgw-network").dataset.ready = String(!fixedNetworkText());
+  $("wizard-hgw-network-enable").hidden = !fixedNetworkText() || fixedLine?.network?.request !== "available";
+  $("wizard-hgw-network-enable").disabled = !setupToken || setupBusy || wizard.hgwSaving || wizard.hgwChecking;
   $("wizard-hgw-check").dataset.ready = String(fixedLine?.check?.state === "registered");
   $("wizard-start-lead").textContent = fixed ?
     "準備ができました。「待受を始める」を押すと、固定電話の着信を待ちます。待受中はこの画面を開いたままにしてください。" :
@@ -2936,6 +2952,9 @@ $("wizard-next").onclick = () => {
     if (!setupBusy) { wizard.saving = false; wizard.feedback = "キーを保存できませんでした。画面との接続を確認してください。"; }
   } else wizardMove(1);
   renderJourney();
+};
+$("wizard-hgw-network-enable").onclick = () => {
+  if (!$("wizard-hgw-network-enable").disabled && setupSend("enable-fixed-line-network")) $("wizard-hgw-network-enable").disabled = true;
 };
 $("wizard-phone-enable").onclick = () => {
   if (!$("wizard-phone-enable").disabled && setupSend("enable-phone-reception")) $("wizard-phone-enable").disabled = true;

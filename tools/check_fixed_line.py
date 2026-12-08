@@ -378,6 +378,52 @@ class FixedLineUnitTests(unittest.TestCase):
             changed = SimpleNamespace(**{**vars(args), name: value})
             self.assertFalse(api_budget.fixed_line_settings_approved(changed), name)
 
+    def test_network_status_linux_wsl_nat_mirrored_and_record(self):
+        from fixed_line import network_status
+        root = private_root(self)
+        proc = root / "proc"
+        (proc / "sys/kernel").mkdir(parents=True)
+        (proc / "sys/kernel/osrelease").write_text("6.8.0-generic\n")
+        self.assertEqual(network_status(proc=proc, environ={})["ready"], True)  # Ubuntu without WSL
+        (proc / "sys/kernel/osrelease").write_text("6.6.87.2-microsoft-standard-WSL2\n")
+        def wslinfo(mode):
+            return lambda *a, **k: SimpleNamespace(returncode=0, stdout=mode + "\n")
+        record = root / "fixed-line-network.json"
+        view = network_status(proc=proc, environ={"DENWAMATE_FIXED_LINE_RECORD": str(record)}, run=wslinfo("nat"))
+        self.assertEqual((view["platform"], view["ready"], view["mirrored"], view["firewall"]), ("wsl", False, False, False))
+        record.write_text('\ufeff{"wslconfig": {"action": "added"}, "firewall": {"defender": ["DenwaMate-FixedLine-SIP"]}}')
+        view = network_status(proc=proc, environ={"DENWAMATE_FIXED_LINE_RECORD": str(record)}, run=wslinfo("mirrored"))
+        self.assertEqual((view["ready"], view["mirrored"], view["firewall"]), (True, True, True))
+        view = network_status(proc=proc, environ={}, run=wslinfo("mirrored"))  # older DenwaMate.exe
+        self.assertEqual((view["ready"], view["firewall"]), (False, None))
+        def broken(*a, **k):
+            raise OSError("no wslinfo")
+        self.assertEqual(network_status(proc=proc, environ={}, run=broken)["mirrored"], None)
+
+    def test_setup_screen_asks_the_tray_for_the_network_setting(self):
+        import api_setup
+        setup = api_setup.TrialSetup(SimpleNamespace(public_mock_only=True, closed=False, action_lock=threading.Lock(),
+                                                     call=None, state="idle", status=lambda: {"state": "idle"}),
+                                     key_store=__import__("private_store").PrivateKeyStore(private_root(self) / "keys"))
+        status = {"platform": "wsl", "ready": False, "mirrored": False, "firewall": False}
+        calls = []
+        setup.fixed_network_probe = lambda: (calls.append(1), dict(status))[1]
+        self.assertIsNone(setup.fixed_network_status()["request"])  # No tray: the screen says to use its menu.
+        with self.assertRaises(ValueError):
+            setup.request_fixed_network("owner")
+        self.assertEqual(setup.tray_fixed_network(), 0)  # The tray polls: now it is present.
+        setup.tray_seen = time.monotonic()
+        self.assertEqual(setup.fixed_network_status()["request"], "available")
+        setup.request_fixed_network("owner")
+        self.assertEqual(setup.fixed_network_status()["request"], "requested")
+        self.assertEqual(setup.tray_fixed_network(), 1)  # The tray takes it once.
+        status.update(ready=True, mirrored=True, firewall=True)
+        view = setup.fixed_network_status()
+        self.assertEqual((view["ready"], view["request"]), (True, "available"))  # Looked again after the tray took it.
+        self.assertEqual(setup.snapshot()["fixed_line"]["network"]["ready"], True)
+        status["platform"] = "linux"
+        setup.fixed_network_cache = None
+        self.assertIsNone(setup.fixed_network_status()["request"])
 
 class FixedLineStandbyTests(unittest.TestCase):
     """Real private Asterisk against the local mock gateway."""

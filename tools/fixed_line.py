@@ -10,6 +10,7 @@ directory. The password is never returned to the screen or written to logs.
 from dataclasses import asdict, dataclass
 import ipaddress
 import json
+from pathlib import Path
 import re
 import socket
 import threading
@@ -469,3 +470,42 @@ exten => s,1,UserEvent(DenwaMateHandsetAnswered,CallRecordId: {call_record_id},C
  same => n,Wait(20)
  same => n,Hangup()
 """
+
+def network_status(*, proc=Path("/proc"), environ=None, run=None):
+    """Whether this PC can receive the router's calls; no secrets, no changes.
+
+    Ubuntu without WSL: ready (its installer opened ufw when asked). WSL: the
+    router reaches the PC only in mirrored networking (`wslinfo`) and through
+    the Windows firewall rules that DenwaMate.exe records in the file named by
+    DENWAMATE_FIXED_LINE_RECORD (None: unknown, an older DenwaMate.exe).
+    """
+    import os
+    import subprocess
+    environ = os.environ if environ is None else environ
+    run = subprocess.run if run is None else run
+    try:
+        release = (proc / "sys/kernel/osrelease").read_text().lower()
+    except OSError:
+        release = ""
+    if not ((proc / "sys/fs/binfmt_misc/WSLInterop").exists() or "microsoft" in release):
+        return {"platform": "linux", "ready": True, "mirrored": None, "firewall": None}
+    mode = None
+    try:
+        completed = run(["wslinfo", "--networking-mode"], capture_output=True, text=True, timeout=3)
+        if completed.returncode == 0:
+            mode = completed.stdout.strip().lower() or None
+    except (OSError, subprocess.SubprocessError):
+        mode = None
+    firewall = None
+    record = environ.get("DENWAMATE_FIXED_LINE_RECORD")
+    if record:
+        try:
+            data = json.loads(Path(record).read_text(encoding="utf-8-sig"))
+            firewall = bool(isinstance(data, dict) and isinstance(data.get("firewall"), dict) and
+                            data["firewall"].get("defender"))
+        except FileNotFoundError:
+            firewall = False
+        except (OSError, ValueError):
+            firewall = None
+    mirrored = None if mode is None else mode == "mirrored"
+    return {"platform": "wsl", "ready": bool(mirrored and firewall), "mirrored": mirrored, "firewall": firewall}

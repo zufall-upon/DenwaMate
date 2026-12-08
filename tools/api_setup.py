@@ -141,6 +141,12 @@ class TrialSetup:
         self.fixed_line_network = None
         self.fixed_line_check = None
         self.fixed_line_last_result = None
+        # "固定電話の通信を許可する" requests for the Windows tray (like the
+        # phone worker registration), and a short cache of the network status.
+        self.fixed_network_request = 0
+        self.fixed_network_taken = 0
+        self.fixed_network_cache = None
+        self.fixed_network_probe = None  # Desk checks only: replaces fixed_line.network_status.
         self.budget_ledger = budget_ledger if budget_ledger is not None else api_budget.BudgetLedger()
         if budget_ledger is None:
             # No earlier server process can still finish its own pending intent.
@@ -461,6 +467,7 @@ class TrialSetup:
                     "reception_audit": bool(self.prepared and getattr(self.prepared[0], "incoming_reception_audit", False)),
                     "external_audio": audio,
                     "fixed_line": {"settings": self.fixed_line_public(),
+                                   "network": self.fixed_network_status(),
                                    "status": self.fixed_line_status.snapshot(),
                                    "check": dict(self.fixed_line_check) if self.fixed_line_check else None,
                                    "last_result": copy.deepcopy(self.fixed_line_last_result),
@@ -658,6 +665,43 @@ class TrialSetup:
                 raise ValueError("private store unavailable") from None
             self._fixed_line_public = False
             self.fixed_line_check = None
+
+    FIXED_NETWORK_CACHE_SECONDS = 5
+
+    def fixed_network_status(self):
+        """Whether the fixed-line network setting is done, and if it can be started here."""
+        from fixed_line import network_status
+        with self.lock:
+            cached = self.fixed_network_cache
+            if cached is None or time.monotonic() - cached[0] > self.FIXED_NETWORK_CACHE_SECONDS:
+                try:
+                    status = (self.fixed_network_probe or network_status)()
+                except Exception:
+                    status = {"platform": "unknown", "ready": False, "mirrored": None, "firewall": None}
+                cached = self.fixed_network_cache = (time.monotonic(), status)
+            view = dict(cached[1])
+            tray = self.tray_seen is not None and time.monotonic() - self.tray_seen < self.TRAY_FRESH_SECONDS
+            view["request"] = ("requested" if self.fixed_network_request > self.fixed_network_taken else
+                               "available" if tray and view["platform"] == "wsl" else None)
+            return view
+
+    def request_fixed_network(self, owner):
+        """Ask the Windows tray to explain and set the fixed-line network."""
+        with self.lock:
+            if not owner or self.phase not in {"idle", "prepared", "finished"}:
+                raise ValueError("fixed-line network setting unavailable")
+        if self.fixed_network_status()["request"] not in {"available", "requested"}:
+            raise ValueError("fixed-line network setting unavailable")
+        with self.lock:
+            self.fixed_network_request += 1
+
+    def tray_fixed_network(self):
+        """The latest network setting request for the tray."""
+        with self.lock:
+            if self.fixed_network_request > self.fixed_network_taken:
+                self.fixed_network_taken = self.fixed_network_request
+                self.fixed_network_cache = None  # Look again once the tray has done it.
+            return self.fixed_network_request
 
     def check_fixed_line(self):
         """Try one registration of the saved extension (no call is made or answered)."""

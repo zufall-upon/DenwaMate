@@ -24,7 +24,8 @@ try {
     foreach ($name in 'headset_switch.ps1', 'install_headset_switch.ps1', '..\..\installer\windows\PhoneWorker.ps1',
             '..\..\installer\windows\Enable-PhoneReception.ps1', '..\..\installer\windows\Install.ps1',
             '..\..\installer\windows\Uninstall.ps1', 'check_worker_update.ps1', '..\windows_update\check_update.ps1', '..\windows_tray\build_tray.ps1',
-            '..\windows_tray\check_notice.ps1', '..\..\installer\windows\FixedLineNetwork.ps1', 'check_fixed_line_network.ps1') {
+            '..\windows_tray\check_notice.ps1', '..\..\installer\windows\FixedLineNetwork.ps1', 'check_fixed_line_network.ps1',
+            '..\..\installer\windows\Enable-FixedLine.ps1', 'check_install_unattended.ps1') {
         $path = (Join-Path $PSScriptRoot $name).Replace("'", "''")
         & powershell.exe -NoProfile -NonInteractive -Command "`$e=`$null; [void][Management.Automation.Language.Parser]::ParseFile('$path',[ref]`$null,[ref]`$e); if (`$e) { `$e | ForEach-Object { `$_.Message }; exit 1 }"
         if ($LASTEXITCODE) { throw "$name does not parse in Windows PowerShell" }
@@ -36,6 +37,9 @@ try {
     # Fixed line: .wslconfig and firewall rules with a fake HOME and fake commands.
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check_fixed_line_network.ps1') | Select-String '^(FAIL|PASS)' | ForEach-Object { $_.Line }
     if ($LASTEXITCODE) { throw 'fixed-line network checks failed' }
+    # The installer never waits for an answer nobody can give (an update).
+    & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot 'check_install_unattended.ps1') | Select-String '^(ok|FAIL|PASS)' | ForEach-Object { $_.Line }
+    if ($LASTEXITCODE) { throw 'unattended install checks failed' }
     # The windowless programs: the tray application builds, and both it and the
     # phone worker are GUI subsystem images (no console window on start).
     & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot '..\windows_tray\build_tray.ps1') -OutputDirectory (Join-Path $outDir 'tray')

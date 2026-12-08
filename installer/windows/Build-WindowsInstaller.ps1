@@ -54,7 +54,7 @@ foreach ($name in 'wsl-setup.sh','wsl-stop.sh','wsl-uninstall.sh') {
 }
 # Start menu entry that registers the phone worker; under payload, so the manifest hashes it.
 $null = New-Item -ItemType Directory -Path (Join-Path $payload 'phone-entry')
-foreach ($name in 'PhoneWorker.ps1','Enable-PhoneReception.ps1','Enable-PhoneReception.cmd','FixedLineNetwork.ps1','Enable-FixedLine.cmd') {
+foreach ($name in 'PhoneWorker.ps1','Enable-PhoneReception.ps1','Enable-PhoneReception.cmd','FixedLineNetwork.ps1','Enable-FixedLine.ps1','Enable-FixedLine.cmd') {
     Copy-Item -LiteralPath (Join-Path $from $name) -Destination (Join-Path $payload 'phone-entry')
 }
 foreach ($name in 'install_headset_switch.ps1','headset_switch.ps1') {

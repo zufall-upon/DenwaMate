@@ -1858,7 +1858,8 @@ def _serve_console(console, port, setup=None, history_store=None):
                 return Response(403, "Forbidden", Headers({"Content-Length": "0", "Cache-Control": "no-store"}), b"")
             body = json.dumps({"state": setup.tray_state(console.status().get("state")),
                                "left_call": setup.tray_left_call(),
-                               "enable_phone": setup.tray_phone_enable()}).encode()
+                               "enable_phone": setup.tray_phone_enable(),
+                               "enable_fixed_line": setup.tray_fixed_network()}).encode()
             return Response(200, "OK", Headers({"Content-Type": "application/json; charset=utf-8",
                 "Content-Length": str(len(body)), "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff", "Cross-Origin-Resource-Policy": "same-origin"}), body)
@@ -1952,6 +1953,10 @@ def _serve_console(console, port, setup=None, history_store=None):
                             setup.save_key(command.get("settings"))
                         elif action == "save-fixed-line":
                             setup.save_fixed_line(command.get("settings"))
+                        elif action == "enable-fixed-line-network":
+                            if set(command) != {"token", "action"}:
+                                raise ValueError("unexpected network parameters")
+                            setup.request_fixed_network(token)
                         elif action in {"fixed-handset", "fixed-handset-cancel", "fixed-hangup"}:
                             if set(command) != {"token", "action"}:
                                 raise ValueError("unexpected fixed-line call parameters")
@@ -1984,7 +1989,7 @@ def _serve_console(console, port, setup=None, history_store=None):
                         name = command.get("action") if isinstance(command, dict) else None
                         if name not in ("confirm-phone-release", "enable-phone-reception", "claim-personal-browser", "prepare", "save-key", "delete-key",
                                         "save-fixed-line", "delete-fixed-line", "check-fixed-line",
-                                        "fixed-handset", "fixed-handset-cancel", "fixed-hangup", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
+                                        "fixed-handset", "fixed-handset-cancel", "fixed-hangup", "enable-fixed-line-network", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
                             name = None
                         phone_reason = None
                         settings = command.get("settings") if isinstance(command, dict) else None

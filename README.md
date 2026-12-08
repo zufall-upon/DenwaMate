@@ -48,12 +48,12 @@ AIが応対している途中で自分が出られるようになったら、画
 
 ## 導入
 
-[GitHub Releases（v0.3.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.0)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.3.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.1)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows 11＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.3.0-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.3.0-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows 11＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.3.1-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.3.1-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 固定電話の受付は、Windows版とUbuntu版のどちらでも使えます。スマホの着信受付は、Windows版だけです。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -65,7 +65,7 @@ AIが応対している途中で自分が出られるようになったら、画
    3. 「電話設定」の「内線設定」で、空いているIP端末の内線（例：**3**）を「有効」にし、ユーザIDとパスワードを決めて保存します。
    4. 「着信設定」（番号ごとの着信の設定）で、いつもの電話機（例：内線1）と**一緒に**内線3も鳴らすように選んで保存します。
    5. （受話器に回す場合のみ）もう1つIP端末の内線（例：**4**）を有効にし、ユーザIDとパスワードを決めます。内線4は着信させません。
-2. **PCの通信の許可**：インストーラーが、説明を表示して確認してから設定します。
+2. **PCの通信の許可**：受付画面の準備で固定電話を選ぶと、「ネットワークの設定が必要です」と表示されます（Windows版）。「このPCで固定電話の通信を許可する」を押すと、DenwaMateが内容を説明し、「はい」を選んだときだけ設定します。タスクトレイのDenwaMateのメニューの「固定電話の通信を許可する」からも始められます。
    - Windows版：WSLのネットワークを「ミラーモード」にする設定（`.wslconfig` の `[wsl2] networkingMode=mirrored` の1行だけ）と、Windowsファイアウォール・Hyper-Vファイアウォールの許可（ルーターと同じネットワークから、UDP 5062 と 21000〜21020 だけ）。管理者の確認は1回です。ミラーモードはこのPCのすべてのWSLに効き、反映にはWSLの再起動が必要です。
    - Ubuntu版：ufwが有効な場合だけ、同じポートをルーターのネットワークに開けるかを確認します（sudoを使います）。
    - 削除すると、DenwaMateが変えた項目だけを元に戻します。更新では設定を引き継ぎ、もう一度は聞きません。

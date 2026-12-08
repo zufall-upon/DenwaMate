@@ -174,9 +174,35 @@ function Invoke-Installer([string]$installer, [string]$workerRemovedFrom) {
     if ($workerRemovedFrom -and [IO.File]::ReadAllText($installer).Contains('PhoneWorkerRemovedFrom')) {
         $installArgs += @('-PhoneWorkerRemovedFrom', $workerRemovedFrom)
     }
+    # Since v0.3.1 the installer never asks; an older one is told not to.
+    if ([IO.File]::ReadAllText($installer).Contains('NoFixedLineNetwork')) { $installArgs += '-NoFixedLineNetwork' }
+    # Nobody answers questions during an update: the installer gets an empty,
+    # closed standard input, so a question can never leave the update waiting.
     # Out-Host keeps the installer output on screen and out of the return value.
-    & $PowerShell @installArgs | Out-Host
+    @() | & $PowerShell @installArgs | Out-Host
     return ($LASTEXITCODE -eq 0)
+}
+
+# An update that was stopped after its installer had installed the new version
+# (for example while the installer waited for an answer) leaves that version in
+# the app folder, its bundle in bundle-new and the older tag in installed.json.
+# Make the record match what is installed, so the next update starts from it.
+function Complete-InterruptedUpdate {
+    if (!(Test-Path -LiteralPath $NewBundleDir) -or !(Test-Path -LiteralPath (Join-Path $AppDir 'install.json'))) { return $false }
+    try {
+        $installer = Find-Installer $NewBundleDir
+        $bundleCommit = [string]((Get-Content -LiteralPath (Join-Path (Split-Path -Parent $installer) 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json).commit)
+        $appCommit = [string]((Get-Content -LiteralPath (Join-Path $AppDir 'install.json') -Raw -Encoding UTF8 | ConvertFrom-Json).commit)
+    } catch { return $false }
+    $folder = Split-Path -Leaf (Split-Path -Parent $installer)
+    if (!$bundleCommit -or $bundleCommit -ne $appCommit -or $folder -notmatch '^DenwaMate-(v\d+\.\d+\.\d+)-windows$') { return $false }
+    $tag = $Matches[1]
+    if (Test-Path -LiteralPath $BundleDir) { Remove-Item -LiteralPath $BundleDir -Recurse -Force }
+    Rename-Item -LiteralPath $NewBundleDir -NewName (Split-Path -Leaf $BundleDir)
+    $state = [ordered]@{ tag = $tag; asset = "$folder.zip"; digest = $null; installed_at = (Get-Date).ToString('o'); completed_after_stop = $true }
+    [IO.File]::WriteAllText($StatePath, ($state | ConvertTo-Json), $NoBom)
+    Info "前回の更新で $tag は導入済みでした。記録をそろえました。"
+    return $true
 }
 
 # A folder without an install record is what a stopped update or removal left
@@ -217,7 +243,7 @@ function Uninstall-Current {
     # v0.2.10 and later keep a phone worker registered outside their folder.
     $uninstallArgs = @()
     if ([IO.File]::ReadAllText($uninstall).Contains('KeepPhoneWorker')) { $uninstallArgs += '-KeepPhoneWorker' }
-    & $PowerShell -NoProfile -ExecutionPolicy Bypass -File $uninstall @uninstallArgs | Out-Host
+    @() | & $PowerShell -NoProfile -ExecutionPolicy Bypass -File $uninstall @uninstallArgs | Out-Host
     $code = $LASTEXITCODE
     if ($inside -and !(Get-WorkerInside)) { $script:WorkerRemovedFrom = $inside }
     if (!(Test-Path -LiteralPath $AppDir)) { return }
@@ -259,6 +285,7 @@ function Install-Release($release, $asset) {
 }
 
 # ---- main ----
+try { $null = Complete-InterruptedUpdate } catch { Warn "前回の更新の記録をそろえられませんでした: $($_.Exception.Message)" }
 $installedTag = $null
 $installed = (Test-Path -LiteralPath (Join-Path $AppDir 'DenwaMate.cmd')) -and (Test-Path -LiteralPath (Join-Path $AppDir 'install.json'))
 if ($installed -and (Test-Path -LiteralPath $StatePath)) {

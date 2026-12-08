@@ -146,10 +146,43 @@ try {
     Ok ((Read-Config $dir) -eq "[wsl2]`r`nmemory=4GB`r`n" -and !$script:rules.Count -or $script:rules.Keys -eq @('Unrelated')) 'declined: nothing changed'
     Ok ($script:questions.Count -eq 2) 'declined: no restart question'
 
-    # Wiring: install offers it; only a removal (not an update) reverts it.
+    # Nobody to answer (an update, a redirected input): nothing is asked or changed.
+    $dir = New-Home 'unanswered' "[wsl2]`r`nmemory=4GB`r`n"
+    $script:elevations = @(); $script:wsl = @()
+    $result = & { $env:DENWAMATE_GUI = $null; function Get-DenwaMateAnswerChannel { $null }
+                  Enable-DenwaMateFixedLineNetwork -HomeDir $dir -StateDir (Join-Path $root 'state3') 6>$null }
+    Ok ($null -eq $result -and (Read-Config $dir) -eq "[wsl2]`r`nmemory=4GB`r`n" -and !$script:elevations.Count -and !$script:wsl.Count) 'no answer possible: nothing asked, nothing changed'
+    Ok (!(Read-DenwaMateYes 'q') -or (Get-DenwaMateAnswerChannel) -eq 'console') 'a question nobody can answer counts as no'
+    # From DenwaMate.exe (DENWAMATE_GUI=1): an @@ASK line, the answer on standard input.
+    $probe = Join-Path $root 'ask.ps1'
+    [IO.File]::WriteAllText($probe, "[Console]::OutputEncoding = [Text.Encoding]::UTF8`r`n. '$($network.Replace("'", "''"))'`r`nif (Read-DenwaMateYes '  ミラーモードにしますか？ [y/N]') { 'answer=yes' } else { 'answer=no' }", (New-Object Text.UTF8Encoding $true))
+    foreach ($reply in 'yes', 'no') {
+        $info = New-Object Diagnostics.ProcessStartInfo((Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'), "-NoProfile -ExecutionPolicy Bypass -File `"$probe`"")
+        $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true
+        $info.StandardOutputEncoding = New-Object Text.UTF8Encoding $false
+        $info.EnvironmentVariables['DENWAMATE_GUI'] = '1'
+        $child = [Diagnostics.Process]::Start($info)
+        $line = $child.StandardOutput.ReadLine()
+        $child.StandardInput.WriteLine($reply); $child.StandardInput.Close()
+        $rest = $child.StandardOutput.ReadToEnd(); $null = $child.WaitForExit(20000)
+        Ok ($line -like '@@ASK:*ミラーモードにしますか*' -and $rest.Trim() -eq "answer=$reply") "DenwaMate.exe asks with yes/no buttons ($reply)"
+    }
+    # From DenwaMate.exe the WSL restart is left to it (it stops its reception first).
+    $dir = New-Home 'deferred' "[wsl2]`r`nmemory=4GB`r`n"
+    $script:wsl = @(); $script:questions = @()
+    $state = Enable-DenwaMateFixedLineNetwork -HomeDir $dir -StateDir (Join-Path $root 'state4') -Ask $yes -DeferRestart 6>$null
+    Ok ($state.restart -and !$script:wsl.Count -and $script:questions[-1] -match 'DenwaMate') 'the tray restarts WSL itself after the answer'
+    $null = Disable-DenwaMateFixedLineNetwork -StateDir (Join-Path $root 'state4') 6>$null
+
+    # Wiring: the installer never asks; the setup screen starts it through DenwaMate.exe;
+    # only a removal (not an update) reverts it.
     $install = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\installer\windows\Install.ps1'))
     $uninstall = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\installer\windows\Uninstall.ps1'))
-    Ok ($install.Contains('Enable-DenwaMateFixedLineNetwork') -and $install.Contains("'FixedLineNetwork.ps1'")) 'Install.ps1 offers the settings'
+    $enable = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\..\installer\windows\Enable-FixedLine.ps1'))
+    Ok (!$install.Contains('Enable-DenwaMateFixedLineNetwork') -and $install.Contains("'Enable-FixedLine.ps1'") -and
+        $install.Contains('--enable-fixed-line')) 'Install.ps1 never asks; it installs the tray entry'
+    Ok ($enable.Contains('-DeferRestart') -and $enable.Contains('exit 20')) 'Enable-FixedLine.ps1 leaves the WSL restart to DenwaMate.exe'
     Ok ($uninstall.Contains('if (!$KeepPhoneWorker -and (Test-Path -LiteralPath $network))') -and $uninstall.Contains('Disable-DenwaMateFixedLineNetwork')) 'Uninstall.ps1 reverts only on removal'
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue
