@@ -77,7 +77,7 @@ class AMI:
                             waiting = self.pending.get(packet.get("ActionID"))
                         if waiting is not None:
                             waiting.put_nowait(packet)
-                    elif packet.get("Event") in {"UserEvent", "Hangup"}:
+                    elif packet.get("Event") in {"UserEvent", "Hangup", "Registry", "OriginateResponse"}:
                         self.events.put_nowait(packet)
         except (OSError, EOFError, ValueError, queue.Full):
             if not self.stopped.is_set():
@@ -128,17 +128,38 @@ class AMI:
         self.thread.join(timeout=2)
 
 
-def admission_dialplan(audio_port, call_record_id, generation, context):
-    """One prepared call, shared by the supported real channel technologies."""
+def admission_dialplan(audio_port, call_record_id, generation, context, ring_seconds=None, aliases=()):
+    """One prepared call, shared by the supported real channel technologies.
+
+    ring_seconds (PJSIP fixed line only) keeps the call ringing that long
+    before answering, so that a person who picks up the house phone first
+    takes the call; the gateway then cancels this extension's ringing.
+    """
     if (type(audio_port) is not int or not 1 <= audio_port <= 65535 or
             type(generation) is not int or generation < 1 or
             context not in INCOMING_CONTEXTS.values()):
         raise ValueError("invalid single-call admission profile")
+    if ring_seconds is not None and (context != INCOMING_CONTEXTS["PJSIP"] or type(ring_seconds) is not int or
+                                     not 1 <= ring_seconds <= 60):
+        raise ValueError("invalid fixed-line ring delay")
+    if (not isinstance(aliases, tuple) or (context != INCOMING_CONTEXTS["PJSIP"] and aliases) or
+            not all(isinstance(alias, str) and alias.isdigit() and 1 <= len(alias) <= 2 for alias in aliases)):
+        raise ValueError("invalid fixed-line extension alias")
     for value in (call_record_id,):
         if not isinstance(value, str) or str(uuid.UUID(value)) != value:
             raise ValueError("canonical UUID required")
     sip_header = ",SipCallId: ${CHANNEL(pjsip,call-id)}" if context == INCOMING_CONTEXTS["PJSIP"] else ""
     alias = " exten => 100,1,Goto(s,1)\n" if sip_header else ""
+    # Some gateways address the extension number instead of the contact user.
+    alias += "".join(f" exten => {value},1,Goto(s,1)\n" for value in aliases)
+    # Fixed line: if the AI's audio route ends without an explicit hang-up, the
+    # call stays connected (silent) until the caller, the person or a handoff
+    # ends it. AIがエラーで止まっても電話は切らない.
+    keep = " same => n,Wait(36000)\n" if ring_seconds is not None else ""
+    ringing = (f""" same => n,UserEvent(DenwaMateRinging,CallRecordId: {call_record_id},ChannelUniqueid: ${{UNIQUEID}}{sip_header})
+ same => n,Ringing()
+ same => n,Wait({ring_seconds})
+""" if ring_seconds is not None else "")
     # REGISTER can advertise the contact before the controller subscribes to
     # AMI. Keep that valid early INVITE unanswered until its event can be read.
     admission = (f""" exten => s,1,Set(DENWAMATE_READY_WAITS=0)
@@ -148,7 +169,7 @@ def admission_dialplan(audio_port, call_record_id, generation, context):
  same => n,GotoIf($[${{DENWAMATE_READY_WAITS}}<750]?wait-receiver)
  same => n,Hangup()
  same => n(receiver-ready),Set(DENWAMATE_CALL_ID={call_record_id})
-""" if sip_header else f" exten => s,1,Set(DENWAMATE_CALL_ID={call_record_id})\n")
+{ringing}""" if sip_header else f" exten => s,1,Set(DENWAMATE_CALL_ID={call_record_id})\n")
     return f"""[{context}]
 {alias}{admission} same => n,Set(DENWAMATE_GENERATION={generation})
  same => n,Set(DENWAMATE_AUDIO_UUID=${{UUID()}})
@@ -156,5 +177,5 @@ def admission_dialplan(audio_port, call_record_id, generation, context):
  same => n,NoOp(DENWAMATE_ANSWER_MS=${{STRFTIME(,,%s%3q)}})
  same => n,UserEvent(DenwaMateIncoming,CallRecordId: {call_record_id},AudioUUID: ${{DENWAMATE_AUDIO_UUID}},Generation: {generation},ChannelName: ${{CHANNEL(name)}},ChannelUniqueid: ${{UNIQUEID}},Technology: ${{CHANNEL(channeltype)}},ContextName: ${{CONTEXT}}{sip_header})
  same => n,AudioSocket(${{DENWAMATE_AUDIO_UUID}},127.0.0.1:{audio_port})
- same => n,Hangup()
+{keep} same => n,Hangup()
 """

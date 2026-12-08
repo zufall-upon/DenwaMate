@@ -4,6 +4,7 @@ This is not an authentication system. The enclosing host verifies the peer,
 Host and Origin before exposing this controller to a browser.
 """
 import copy
+import dataclasses
 import math
 import os
 import re
@@ -129,6 +130,17 @@ class TrialSetup:
         self.key_store = key_store if key_store is not None else PrivateKeyStore()
         # A separate private store, so an OpenAI key is never sent to Google.
         self.gemini_key_store = PrivateKeyStore(PRIVATE_DIRECTORY.with_name("gemini-private"))
+        # Fixed-line (HGW IP extension) settings in their own private store.
+        # The password is never sent back to the screen.
+        from fixed_line import FixedLineStore, LineStatus
+        self.fixed_line_store = FixedLineStore()
+        self.fixed_line_status = LineStatus()
+        self._fixed_line_public = None
+        # In-process desk-check hook only (registrar port, local address and
+        # ports of a local mock gateway); never set from the screen.
+        self.fixed_line_network = None
+        self.fixed_line_check = None
+        self.fixed_line_last_result = None
         self.budget_ledger = budget_ledger if budget_ledger is not None else api_budget.BudgetLedger()
         if budget_ledger is None:
             # No earlier server process can still finish its own pending intent.
@@ -181,7 +193,7 @@ class TrialSetup:
             return isinstance(self.current, FrozenConsole)
 
     # Reception states in which a conversation is, or may still be, connected.
-    TRAY_CALL_STATES = frozenset({"greeting", "mock-ai", "preparing", "human", "handoff-failed",
+    TRAY_CALL_STATES = frozenset({"greeting", "mock-ai", "preparing", "human", "handoff-failed", "handset",
                                   "ending", "incoming-media-lost", "mobile-media-lost"})
 
     def tray_state(self, console_state=None):
@@ -402,7 +414,8 @@ class TrialSetup:
             # still governs standby and the retained result until reset().
             phone_operation = (self.phone_operation_mode == api_budget.PHONE_USER_OPERATION or
                 (self.prepared and self.prepared[2] is None and
-                 getattr(self.prepared[0], "incoming_phone_factory", None)))
+                 (getattr(self.prepared[0], "incoming_phone_factory", None) or
+                  getattr(self.prepared[0], "incoming_fixed_line", None))))
             if phone_operation:
                 allowed = self.budget_ledger.phone_standby_allowed()
                 budget = dict(mode=api_budget.PHONE_USER_OPERATION,allowed=allowed,
@@ -446,7 +459,18 @@ class TrialSetup:
                      "browser_audio_selected": browser_audio_selected,
                      "live_audio_capture": bool(self.prepared and getattr(self.prepared[0], "incoming_live_capture_directory", None)),
                     "reception_audit": bool(self.prepared and getattr(self.prepared[0], "incoming_reception_audit", False)),
-                    "external_audio": audio}
+                    "external_audio": audio,
+                    "fixed_line": {"settings": self.fixed_line_public(),
+                                   "status": self.fixed_line_status.snapshot(),
+                                   "check": dict(self.fixed_line_check) if self.fixed_line_check else None,
+                                   "last_result": copy.deepcopy(self.fixed_line_last_result),
+                                   "call": (self.current.handset_status()
+                                            if callable(getattr(self.current, "handset_status", None)) and
+                                            getattr(self.current, "fixed_line", None) is not None else None),
+                                   "active": bool(self.phase in {"starting", "running", "stopping"} and
+                                                  self.phone_active_owner is not None and
+                                                  self.phone_session is None and
+                                                  self.fixed_line_status.state()[0] != "stopped")}}
 
     def _can_request_phone_release(self):
         from windows_phone.normal_policy import NormalWorker, release_availability
@@ -596,6 +620,89 @@ class TrialSetup:
             except (OSError, UnicodeError, ValueError):
                 raise ValueError("private store unavailable") from None
 
+    def fixed_line_public(self):
+        """Saved HGW settings for the screen (never the passwords), or None."""
+        with self.lock:
+            if self._fixed_line_public is None:
+                try:
+                    self._fixed_line_public = (self.fixed_line_store.load().public()
+                                               if self.fixed_line_store.exists() else False)
+                except (OSError, UnicodeError, ValueError):
+                    self._fixed_line_public = False
+            return self._fixed_line_public or None
+
+    def save_fixed_line(self, data):
+        from fixed_line import merge
+        with self.lock:
+            if self.phase not in {"idle", "finished"} or (self.fixed_line_check or {}).get("state") == "checking":
+                raise ValueError("stop the standby before changing the fixed-line settings")
+            try:
+                previous = self.fixed_line_store.load() if self.fixed_line_store.exists() else None
+            except (OSError, UnicodeError, ValueError):
+                previous = None
+            settings = merge(previous, data, **self.fixed_line_store.validate)
+            try:
+                self.fixed_line_store.save(settings)
+            except (OSError, UnicodeError, ValueError):
+                raise ValueError("private store unavailable") from None
+            self._fixed_line_public = settings.public()
+            self.fixed_line_check = None
+
+    def delete_fixed_line(self):
+        with self.lock:
+            if self.phase not in {"idle", "finished"} or (self.fixed_line_check or {}).get("state") == "checking":
+                raise ValueError("stop the standby before deleting the fixed-line settings")
+            try:
+                self.fixed_line_store.delete()
+            except (OSError, UnicodeError, ValueError):
+                raise ValueError("private store unavailable") from None
+            self._fixed_line_public = False
+            self.fixed_line_check = None
+
+    def check_fixed_line(self):
+        """Try one registration of the saved extension (no call is made or answered)."""
+        from fixed_line import check_registration
+        with self.lock:
+            if self.phase not in {"idle", "finished"}:
+                # The running standby shows its own registration state; a second
+                # registration of the same extension would replace its contact.
+                raise ValueError("the standby already shows its registration")
+            if (self.fixed_line_check or {}).get("state") == "checking":
+                raise ValueError("registration check already running")
+            try:
+                settings = self.fixed_line_store.load()
+            except (OSError, UnicodeError, ValueError):
+                raise ValueError("fixed-line settings unavailable") from None
+            network = dict(self.fixed_line_network or {})
+            check = {"state": "checking", "at": time.strftime("%H:%M:%S")}
+            self.fixed_line_check = check
+        def work():
+            try:
+                outcome = check_registration(settings, network)
+            except Exception:
+                outcome = "error"
+            with self.lock:
+                if self.fixed_line_check is check:
+                    self.fixed_line_check = {"state": outcome, "at": time.strftime("%H:%M:%S")}
+        threading.Thread(target=work, daemon=True).start()
+
+    def fixed_line_call_action(self, action):
+        """「受話器に回す」, its cancel, or ending a call kept after the AI stopped."""
+        with self.lock:
+            console = self.current
+            if (self.phase not in {"starting", "running", "stopping"} or console is None or
+                    getattr(console, "fixed_line", None) is None):
+                raise ValueError("no fixed-line call")
+        if action == "fixed-handset":
+            if not console.handset_call():
+                raise ValueError("the house phone could not be called")
+        elif action == "fixed-handset-cancel":
+            console.handset_cancel()
+        elif action == "fixed-hangup":
+            console.release_fixed_call()
+        else:
+            raise ValueError("invalid fixed-line call action")
+
     def reconcile_budget(self, data):
         with self.lock:
             pjsip_prepared = (self.phase == 'prepared' and self.prepared and
@@ -629,7 +736,29 @@ class TrialSetup:
 
     def _prepare_locked(self, owner, data):
         phone = isinstance(data, dict) and data.get("source") == "windows-phone"
+        fixed = isinstance(data, dict) and data.get("source") == "fixed-line"
+        fixed_settings = None
         phone_wait = 30
+        if fixed:
+            # Fixed line (HGW IP extension): the same user-operated standby as
+            # the phone; the HGW settings come from the private store only.
+            phone_wait = data.pop("phone_answer_wait", 10)
+            if type(phone_wait) is not int or not 1 <= phone_wait <= 60:
+                raise ValueError("phone answer wait must be 1 to 60 whole seconds")
+            if (data.get("phone_audio_consent") is not True or data.get("phone_cost_consent") is not True or
+                    self.connector is not None or self.phone_session is not None or
+                    self.synthetic_authorization is not None or self.personal_browser_capability is not None or
+                    "external_audio_consent" in data or "sip_profile" in data or "sip_consent" in data or
+                    any(data.get(k) for k in ("budget_mode", "external_cost_confirmed", "managed_audio", "browser_audio",
+                                               "nonbilling_fixed_greeting", "technical_short", "managed_response_stop",
+                                               "live_audio_capture"))):
+                raise ValueError("fixed-line consent unavailable")
+            try:
+                fixed_settings = dataclasses.replace(self.fixed_line_store.load(), ring_seconds=phone_wait)
+            except (OSError, ValueError, UnicodeError, TypeError):
+                raise ValueError("fixed-line settings unavailable") from None
+            data.pop("phone_cost_consent")
+            data.pop("phone_audio_consent")
         if phone:
             phone_wait = data.pop("phone_answer_wait", 30)
             if type(phone_wait) is not int or not 1 <= phone_wait <= 60:
@@ -661,14 +790,14 @@ class TrialSetup:
                                          "provider", "gemini_paid"}):
             raise ValueError("invalid settings")
         budget_mode = data.pop("budget_mode", None)
-        if phone and self.connector is None:
+        if (phone or fixed) and self.connector is None:
             from windows_phone.normal_policy import MODE
             budget_mode = MODE
         cost_confirmed = data.pop("external_cost_confirmed", False)
         if budget_mode not in (None, api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION,
                                api_budget.PHONE_USER_OPERATION):
             raise ValueError("unapproved budget mode")
-        if budget_mode == api_budget.PHONE_USER_OPERATION and not phone:
+        if budget_mode == api_budget.PHONE_USER_OPERATION and not (phone or fixed):
             raise ValueError("phone settings required")
         if budget_mode == api_budget.BROWSER_USER_OPERATION and (
                 self.personal_browser_capability is not None or self.synthetic_authorization is not None):
@@ -683,7 +812,7 @@ class TrialSetup:
         if "external_audio_consent" in data and data.get("source") != "external-pcm":
             raise ValueError("invalid settings")
         source = data.pop("source", "passive")
-        if source not in {"passive", "phone-free", "external-pcm", "pjsip"}:
+        if source not in {"passive", "phone-free", "external-pcm", "pjsip", "fixed-line"} or (source == "fixed-line") != fixed:
             raise ValueError("invalid incoming source")
         sip_profile = data.pop('sip_profile', None)
         sip_consent = data.pop('sip_consent', False)
@@ -725,11 +854,11 @@ class TrialSetup:
             # Real calls carry a third party's speech. Gemini's unpaid tier may
             # use and human-review content, so real reception needs the user's
             # confirmation that the key belongs to a billed (paid) project.
-            if not phone and (budget_mode != api_budget.BROWSER_USER_OPERATION or not browser_audio):
+            if not (phone or fixed) and (budget_mode != api_budget.BROWSER_USER_OPERATION or not browser_audio):
                 raise ValueError("Gemini is available for phone reception and PC conversation only")
             # The PC conversation carries only the user's own voice (unpaid
             # tier allowed for that test); a real phone call needs the paid tier.
-            if phone and self.connector is None and gemini_paid is not True:
+            if (phone or fixed) and self.connector is None and gemini_paid is not True:
                 raise ValueError("Gemini paid-tier confirmation required")
         key = data.pop("key")
         use_saved_key = data.pop("use_saved_key", False)
@@ -773,7 +902,7 @@ class TrialSetup:
         if data["live_consent"] is not True or data["spec_reviewed"] is not True:
             raise ValueError("explicit confirmation required")
         normal_user = budget_mode == api_budget.BROWSER_USER_OPERATION
-        normal_phone = phone and self.connector is None
+        normal_phone = (phone or fixed) and self.connector is None
         if (normal_phone or normal_user) and self.connector is None:
             # Since v0.2.18 the text proxy can be used during any AI-answered
             # call: it is offered whenever this OpenAI setup supports it, not
@@ -815,8 +944,14 @@ class TrialSetup:
         args.incoming_managed_audio = managed_audio
         args.incoming_phone_factory = self.phone_worker_factory if phone else None
         args.voice_provider = provider
-        if phone:
+        if phone or fixed:
             args.phone_audio_consent = args.phone_cost_consent = True  # Both checked above.
+        if fixed:
+            args.incoming_technology = 'PJSIP'
+            args.incoming_fixed_line = fixed_settings
+            # Each standby cycle captures its own profile (this PC's address
+            # on the route to the HGW may change between cycles).
+            args.incoming_sip_profile = None
         args.incoming_browser_audio = browser_audio
         if source == 'pjsip':
             args.incoming_technology = 'PJSIP'
@@ -852,7 +987,7 @@ class TrialSetup:
             self.preparation_mode = budget_mode
             self.preparation_nonce = secrets.token_urlsafe(32) if budget_mode in (
                 api_budget.EXTERNAL_SELF_CONFIRMATION, api_budget.BROWSER_USER_OPERATION) else None
-            if phone:
+            if phone or fixed:
                 self.preparation_nonce = secrets.token_urlsafe(32)
             self.owner = owner
             self.phase = "prepared"
@@ -870,6 +1005,11 @@ class TrialSetup:
                 raise ValueError("phone preparation is no longer current")
             if connector is None and phone_factory is not None and not api_budget.phone_settings_approved(args):
                 raise ValueError("phone preparation policy mismatch")
+            fixed = getattr(args, "incoming_fixed_line", None) is not None
+            if fixed and (connector is not None or nonbilling or phone_factory is not None or
+                          not api_budget.fixed_line_settings_approved(args)):
+                raise ValueError("fixed-line preparation policy mismatch")
+            phone_like = phone_factory is not None or fixed
             external = self.preparation_nonce is not None
             personal = self.personal_browser_prepared
             captured_mode = self.preparation_mode
@@ -890,7 +1030,7 @@ class TrialSetup:
                 if owner == self.audio_owner:
                     self._release_audio_on_failure()
                 raise ValueError("external route or manual steps unconfirmed")
-            if not nonbilling and phone_factory is not None:
+            if not nonbilling and phone_like:
                 if not external or not self.budget_ledger.phone_standby_allowed():
                     raise ValueError("phone ledger unavailable")
             elif not nonbilling:
@@ -915,7 +1055,7 @@ class TrialSetup:
                 synthetic = self.synthetic_authorization
                 if synthetic is not None:
                     synthetic.begin_start(self, owner, nonce, args)
-                if not nonbilling and phone_factory is None:
+                if not nonbilling and not phone_like:
                     try:
                         # Persist before entering the runner. A crash or concurrent
                         # server cannot silently turn an uncertain attempt into zero.
@@ -949,8 +1089,8 @@ class TrialSetup:
                 if synthetic is not None:
                     synthetic.activate(self)
                 self.browser_user_active_nonce = self.preparation_nonce if normal else None
-                self.phone_active_nonce = self.preparation_nonce if phone_factory else None
-                self.phone_operation_mode = captured_mode if phone_factory else None
+                self.phone_active_nonce = self.preparation_nonce if phone_like else None
+                self.phone_operation_mode = captured_mode if phone_like else None
                 self.prepared, self.owner = None, None
                 self.preparation_nonce = None
                 self.preparation_mode = None
@@ -967,8 +1107,8 @@ class TrialSetup:
                 self.active_test_backend = connector is not None
                 self.browser_audio = getattr(args, 'incoming_browser_audio', False)
                 self.phone_capability = secrets.token_urlsafe(32) if phone_factory else None
-                self.phone_active_owner = owner if phone_factory else None
-                self.phone_proxy_selected = bool(phone_factory and args.incoming_private_proxy)
+                self.phone_active_owner = owner if phone_like else None
+                self.phone_proxy_selected = bool(phone_like and args.incoming_private_proxy)
                 self.stop_event = threading.Event()
                 if args.incoming_technical_short:
                     # Includes lock/admission/thread scheduling, not just connection.
@@ -977,7 +1117,8 @@ class TrialSetup:
                                        if budget_run_id is not None and args.incoming_private_proxy else None)
                 self.phase = "starting"
                 try:
-                    runner = self._run_phone_standby if phone_factory else self._run
+                    runner = (self._run_phone_standby if phone_factory else
+                              self._run_fixed_line_standby if fixed else self._run)
                     self.thread = threading.Thread(target=runner, args=(args, key_input, connector, budget_run_id,
                                                                           response_stop_limit, self.private_budget, personal, captured_mode), daemon=True)
                     self.thread.start()
@@ -1105,6 +1246,77 @@ class TrialSetup:
             # consent, and each call has its own private budget. It never opens
             # a private sideband (phone calls review text only).
 
+    def _run_fixed_line_standby(self, args, key_input, connector, *options):
+        """Fixed-line standby: register the HGW extension and take any number of calls.
+
+        Each cycle owns one private PBX that registers, waits (calls the person
+        answers first stay with the person), and ends after one AI-answered
+        call. The next cycle registers again, so a gateway or network restart
+        is recovered by the registration retry or by a new cycle.
+        """
+        from fixed_line import EXPIRATION, HGW_SIP_PORT, RTP_START, SIP_PORT, StandbyCycle, local_address
+        armed_key = key_input.key
+        key_input.clear()
+        settings = args.incoming_fixed_line
+        status = self.fixed_line_status
+        failures = 0
+        status.set("starting")
+        try:
+            while True:
+                with self.lock:
+                    stop = self.stop_event
+                    if stop.is_set() or self.phone_active_owner is None:
+                        if self.phase != "finished":
+                            self.result = {"reason": "interrupted", "finalization": "not-started",
+                                           "connection_attempts": 0}
+                            self.phone_active_owner = self.phone_active_nonce = self.phone_capability = None
+                            self.phase = "finished"
+                        return
+                    if not self.budget_ledger.phone_standby_allowed():
+                        self.phone_active_owner = self.phone_active_nonce = self.phone_capability = None
+                        self.result = {"reason": "price-or-settings-unavailable", "finalization": "not-started",
+                                       "connection_attempts": 0}
+                        self.phase = "finished"
+                        return
+                    network = dict(self.fixed_line_network or {})
+                try:
+                    local = network.get("local_address") or local_address(settings.hgw)
+                    profile = settings.profile(local, registrar_port=network.get("registrar_port", HGW_SIP_PORT),
+                                               sip_port=network.get("sip_port", SIP_PORT),
+                                               rtp_port=network.get("rtp_port", RTP_START),
+                                               expiration=network.get("expiration", EXPIRATION))
+                except (OSError, ValueError):
+                    # No route to the HGW yet (network down or restarting).
+                    failures += 1
+                    status.set("error", "network-unavailable")
+                    stop.wait(min(60, 5 * failures))
+                    continue
+                cycle = StandbyCycle(settings.ring_seconds, status, aliases=(settings.extension,),
+                                     handset=settings, **network.get("cycle", {}))
+                call_args = copy.copy(args)
+                call_args.incoming_sip_profile = profile
+                call_args.incoming_fixed_cycle = cycle
+                try:
+                    if not self._run(call_args, KeyInput(armed_key), connector, *options, repeat_phone=True):
+                        return
+                finally:
+                    call_args.incoming_sip_profile = None
+                if cycle.found_at is not None:
+                    failures = 0
+                    status.note("ai-answered")
+                elif not cycle.registered:
+                    # Never registered in this cycle (PBX, port or HGW problem):
+                    # back off instead of restarting in a tight loop.
+                    failures += 1
+                    with self.lock:
+                        stop = self.stop_event
+                    stop.wait(min(60, 5 * failures))
+                status.set("restarting")
+        finally:
+            armed_key = None
+            key_input.clear()
+            status.set("stopped")
+
     def _run(self, args, key_input, connector, budget_run_id=None, response_stop_limit=None, private_budget=None, personal=False, captured_mode=None, *, repeat_phone=False):
         managed = getattr(args, "incoming_managed_audio", False) is True
         retain_audit = getattr(args, "incoming_reception_audit", False) is True
@@ -1112,6 +1324,7 @@ class TrialSetup:
         reception_diagnostics = None
         adapter_started = False
         phone_factory = getattr(args, "incoming_phone_factory", None)
+        fixed_cycle = getattr(args, "incoming_fixed_cycle", None) if repeat_phone else None
         call_stop = self.stop_event
         confirmed_phone = False
         phone_ledger = (self.budget_ledger if connector is None else self.phone_test_ledger) if repeat_phone else None
@@ -1255,6 +1468,37 @@ class TrialSetup:
                         args.incoming_authorized_phone_connector = phone_connector
                     else:
                         options['connector'] = phone_connector
+                elif fixed_cycle is not None:
+                    fixed_connected = []
+                    def fixed_connector(**kw):
+                        nonlocal budget_run_id, private_budget
+                        with self.lock:
+                            if (connector is not None or connector is not self.connector or
+                                    self.phone_active_owner is None or self.stop_event is not call_stop or
+                                    fixed_cycle.found_at is None):
+                                raise ValueError("stale fixed-line connection")
+                            if fixed_connected:
+                                # The call's one replacement Live connection: the same
+                                # answered call, usage record and private budget.
+                                if len(fixed_connected) != 1:
+                                    raise ValueError("fixed-line replacement connection unavailable")
+                                fixed_connected.append(True)
+                            else:
+                                fixed_connected.append(True)
+                                budget_run_id = phone_ledger.reserve_phone_connection(args)
+                                if args.incoming_private_proxy:
+                                    private_budget = api_budget.PrivateResponsesBudget(
+                                        phone_ledger, budget_run_id, call_stop, keep_call_on_limit=True)
+                                    self.private_budget = private_budget
+                        if getattr(args, "voice_provider", "openai") == "gemini":
+                            from gemini_live import GeminiLiveAdapter
+                            return GeminiLiveAdapter.connect_authorized(**kw)
+                        adapter = live_trial.OpenAILiveAdapter.connect_authorized(**kw)
+                        if private_budget is not None:
+                            # Like the phone: outward words are reviewed as text only.
+                            adapter.configure_private_services(kw['api_key'], private_budget, allow_sideband=False)
+                        return adapter
+                    args.incoming_authorized_phone_connector = fixed_connector
                 if personal:
                     options['personal_browser_grant'] = True
                 if captured_mode == api_budget.BROWSER_USER_OPERATION:
@@ -1270,7 +1514,7 @@ class TrialSetup:
                 reason = 'media-fault'
             allowed = {"error", "interrupted", "incoming-timeout", "incoming-fault", "cleanup-unconfirmed",
                        "elapsed-limit", "usage-limit", "local-end", "remote-end", "channel-ended", "test-stop", "media-fault",
-                       "reception-complete", "no-response", "price-or-settings-unavailable"}
+                       "reception-complete", "no-response", "price-or-settings-unavailable", "handset"}
             visible = {"reason": reason if reason in allowed else "other",
                        "finalization": result.get("finalization") if result.get("finalization") in {"closed", "unconfirmed", "not-started"} else "unconfirmed",
                        "channel_end_confirmed": result.get("channel_end_confirmed") is True,
@@ -1392,6 +1636,21 @@ class TrialSetup:
                 visible['elapsed_limit_exceeded'] = (visible.get('elapsed_limit_exceeded') is True or
                                                      total > api_budget.TECHNICAL_SECONDS)
         with self.lock:
+            if (fixed_cycle is not None and not call_stop.is_set() and
+                    (budget_run_id is None or visible.get("budget_recorded") is True) and
+                    self.phone_active_owner is not None and connector is self.connector and
+                    result and result.get("cleanup_running") is not True and
+                    visible.get("owned_pbx_stopped") is True):
+                # Fixed line: the cycle's private PBX is confirmed stopped; wait
+                # for the next call. The last call's outcome stays visible.
+                if fixed_cycle.found_at is not None:
+                    self.fixed_line_last_result = visible
+                self.current = None
+                self.result = None
+                self.phone_proxy_selected = bool(getattr(args, "incoming_private_proxy", False))
+                self.stop_event = threading.Event()
+                self.phase = "starting"
+                return True
             if (repeat_phone and confirmed_phone and not call_stop.is_set() and
                     (phone_ledger is None or visible.get("budget_recorded") is True) and
                     self.phone_active_owner is not None and self.phone_worker_factory is phone_factory and

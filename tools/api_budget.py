@@ -81,6 +81,33 @@ RISK_CONDITIONS = ('model', 'voice', 'backend', 'backend_model', 'media', 'sourc
 
 
 def phone_settings_approved(args):
+    """Normal user-operated reception: the smartphone worker or the fixed line."""
+    return _worker_phone_settings_approved(args) or fixed_line_settings_approved(args)
+
+
+def fixed_line_settings_approved(args):
+    """Fixed-line (HGW IP extension) standby, operated by the user like the phone."""
+    from windows_phone.normal_policy import MODE, valid_seconds
+    from fixed_line import FixedLineSettings
+    settings = getattr(args, "incoming_fixed_line", None)
+    return (getattr(args, "budget_mode", None) == MODE and isinstance(settings, FixedLineSettings) and
+            getattr(args, "incoming_phone_factory", None) is None and
+            valid_seconds(args.max_elapsed) and valid_seconds(args.max_usage_seconds) and
+            args.phone_audio_consent is True and args.phone_cost_consent is True and
+            args.media == "incoming" and args.incoming_technology == "PJSIP" and
+            args.incoming_caller_source == "fixed-line" and args.incoming_external_consent is False and
+            args.incoming_local_caller is False and args.incoming_browser_audio is False and
+            args.incoming_managed_audio is False and args.personal_browser_grant is False and
+            args.external_cost_confirmed is False and
+            args.incoming_wait == settings.ring_seconds and
+            (args.incoming_private_proxy is False or
+             (args.incoming_private_proxy is True and getattr(args, 'voice_provider', 'openai') == 'openai' and
+              args.allow_backend_charges is True and args.backend_model == 'gpt-6-luna')) and
+            args.incoming_technical_short is False and args.incoming_managed_response_stop is False and
+            args.incoming_conversation_timed is False and args.incoming_live_capture_directory is None)
+
+
+def _worker_phone_settings_approved(args):
     from windows_phone.normal_policy import MODE, NormalWorker, valid_seconds
     return (getattr(args, "budget_mode", None) == MODE and
             isinstance(getattr(args, "incoming_phone_factory", None), NormalWorker) and
@@ -1491,6 +1518,12 @@ class BudgetLedger:
     def reserve_phone_connection(self, args):
         """Caller must first claim its admitted worker; no browser grant or monetary cap."""
         def add(directory, data, active):
+            if fixed_line_settings_approved(args):
+                # Fixed line: DenwaMate answered the HGW extension; this is that call's one record.
+                if not self._phone_clear(directory, data, active):
+                    raise ValueError("phone usage reservation unavailable")
+                return self._begin_locked(directory, data, active, args.model, args.backend_model,
+                                          private_proxy=args.incoming_private_proxy, external=True)
             if ((args.budget_mode == PHONE_USER_OPERATION and not phone_settings_approved(args)) or
                     getattr(args, 'phone_audio_consent', False) is not True or
                     getattr(args, 'phone_cost_consent', False) is not True or

@@ -262,9 +262,18 @@ class IncomingConsole(app.Console):
                   human_factory=None, connector_kind=None, local_caller=False, caller_source="phone-free",
                   fixed_test_greeting=False, history_store=None, conversation_seconds=None,
                   unlimited_conversation=False,
-                  reception_audit=False, private_proxy_admitted=False):
+                  reception_audit=False, private_proxy_admitted=False, fixed_line=None):
         if technology not in INCOMING_CONTEXTS or not math.isfinite(wait_seconds) or wait_seconds <= 0:
             raise ValueError("explicit supported technology and finite wait required")
+        if fixed_line is not None and (technology != "PJSIP" or sip_profile is None):
+            raise ValueError("fixed-line standby requires a registered PJSIP profile")
+        # One fixed-line standby cycle (fixed_line.StandbyCycle) or None.
+        self.fixed_line = fixed_line
+        # Fixed line: the house phone leg ("受話器に回す"), a call kept after
+        # the AI stopped, and the person's request to end that kept call.
+        self.handset = None
+        self.fixed_hold = False
+        self.fixed_release = threading.Event()
         self.technology, self.wait_seconds, self.adapter_factory = technology, wait_seconds, adapter_factory
         if local_caller and technology != "Local":
             raise ValueError("fixed caller requires the private Local channel")
@@ -1869,7 +1878,7 @@ class IncomingConsole(app.Console):
 
     def note_finish_request(self, call, reason, source, trigger=None):
         reasons = {'media-fault', 'channel-ended', 'time-limit', 'test-stop', 'local-end', 'local-bye',
-                   'mobile-channel-ended', 'reception-complete', 'no-response'}
+                   'mobile-channel-ended', 'reception-complete', 'no-response', 'handset'}
         triggers = {'incoming-timeout', 'elapsed-limit', 'usage-limit', 'media-fault', 'interrupted',
                     'incoming-fault', 'cleanup-unconfirmed'}
         with self.media_diagnostic_lock:
@@ -2116,6 +2125,9 @@ class IncomingConsole(app.Console):
                 from sip_registration import append_registration, configure_network
                 configure_network(directory, self.sip_port, profile)
                 append_registration(directory, profile)
+                if self.fixed_line is not None and self.fixed_line.handset is not None:
+                    from fixed_line import append_handset
+                    append_handset(directory, self.fixed_line.handset, profile)
         else:
             lab.config(directory, 19000, 21000, audio_port)
         modules = ["pbx_config", "func_strings", "func_channel", "func_uuid", "app_userevent",
@@ -2130,6 +2142,8 @@ class IncomingConsole(app.Console):
         existing = module_path.read_text() if self.technology == "PJSIP" else "[modules]\nautoload=no\nnoload=chan_mobile.so\n"
         module_path.write_text(existing + "".join(f"load={m}.so\n" for m in modules if f"load={m}.so\n" not in existing))
         self.operator_secret, self.fixture_secret = secrets.token_hex(24), secrets.token_hex(24)
+        # Calling the house phone needs Originate; nothing else does.
+        manager_write = "call,originate" if self.handset_available() else "call"
         manager = f"""[general]
 enabled=yes
 webenabled=no
@@ -2139,7 +2153,7 @@ displayconnects=no
 [receiver]
 secret={self.operator_secret}
 read=call,user,system
-write=call
+write={manager_write}
 deny=0.0.0.0/0.0.0.0
 permit=127.0.0.1/255.255.255.255
 """
@@ -2153,7 +2167,10 @@ permit=127.0.0.1/255.255.255.255
 """
         (directory / "etc/manager.conf").write_text(manager)
         (directory / "etc/manager.conf").chmod(0o600)
-        contexts = admission_dialplan(audio_port, self.call_record_id, self.generation, self.context)
+        fixed = self.fixed_line
+        contexts = admission_dialplan(audio_port, self.call_record_id, self.generation, self.context,
+                                      **({"ring_seconds": fixed.ring_seconds, "aliases": fixed.aliases}
+                                         if fixed is not None else {}))
         if self.local_caller_enabled:
             application = f"AudioSocket(${{DENWAMATE_AUDIO_UUID}},127.0.0.1:{audio_port})"
             channel = f"Dial(AudioSocket/127.0.0.1:{audio_port}/${{DENWAMATE_AUDIO_UUID}})"
@@ -2161,6 +2178,9 @@ permit=127.0.0.1/255.255.255.255
             contexts = contexts.replace(application, channel, 1)
         if self.technology == "Local":
             contexts += "[unrelated-local]\n exten => s,1,Answer()\n same => n,Wait(90)\n same => n,Hangup()\n"
+        if self.handset_available():
+            from fixed_line import handset_dialplan
+            contexts += handset_dialplan(self.call_record_id)
         (directory / "etc/extensions.conf").write_text(contexts)
         if self.mobile_profile is not None:
             files = self.mobile_profile.incoming_files(audio_port, self.call_record_id, self.generation)
@@ -2212,7 +2232,14 @@ permit=127.0.0.1/255.255.255.255
                 lab.check(response.get("Response") == "Success", "incoming AMI readiness was not acknowledged")
             self.ready.set()
             self.state = "waiting-incoming"
-            deadline = time.monotonic() + self.wait_seconds
+            fixed = self.fixed_line
+            if fixed is not None:
+                # Wait for any number of calls the person answers first; only
+                # an answered call (or the end of this cycle) ends the wait.
+                fixed.begin()
+                deadline = time.monotonic() + fixed.cycle_seconds
+            else:
+                deadline = time.monotonic() + self.wait_seconds
             if self.local_caller_enabled:
                 from local_caller import LocalCaller
                 self.local_caller = LocalCaller(self, source=self.caller_source)
@@ -2223,10 +2250,25 @@ permit=127.0.0.1/255.255.255.255
                 if self.local_caller and self.local_caller.error: raise OSError("private Local caller failed")
                 if self.ami.fault: raise OSError("private incoming AMI failed")
                 if time.monotonic() >= deadline: raise TimeoutError("no correlated incoming channel")
+                if fixed is not None:
+                    fixed.check()
                 for event in self.ami.drain():
-                    if event.get("Event") == "Hangup":
+                    if event.get("Event") == "Registry":
+                        if fixed is not None:
+                            fixed.registry(event)
+                    elif event.get("Event") == "Hangup":
                         self.recent_ends.append(event.get("Uniqueid"))
+                        ended = fixed.hangup(event.get("Uniqueid")) if fixed is not None else None
+                        if ended == "person-answered":
+                            self.event("本人が応答", "AIが出る前に呼び出しが終わりました。AIは応答していません。")
+                        elif ended == "ended-at-answer":
+                            self.event("応答直後に終了", "DenwaMateが出た直後に回線側で通話が終わりました。AIは応答していません。")
+                    elif event.get("UserEvent") == "DenwaMateRinging":
+                        if fixed is not None:
+                            fixed.ring(event, self.call_record_id)
                     elif event.get("UserEvent") == "DenwaMateIncoming":
+                        if fixed is not None:
+                            fixed.answering(event)
                         candidate = self.identify(event)
                         if candidate is not None:
                             with self.lock:
@@ -2235,6 +2277,10 @@ permit=127.0.0.1/255.255.255.255
                         self.rejected_events += 1
                 self.cancel.wait(0.01)
             endpoint = self.endpoint
+            if fixed is not None:
+                # The answered call has its own bounded media admission.
+                fixed.found()
+                deadline = time.monotonic() + FIXED_LINE_MEDIA_WAIT_SECONDS
             lab.check(lab.send_control(control_port, "EXPECT_UUID " + endpoint["audio_uuid"]) == "expected:identity",
                       "audio identity binding failed")
             while True:
@@ -2325,6 +2371,223 @@ permit=127.0.0.1/255.255.255.255
                 reserved.close()
             self.pending_processes = []
 
+    # ----- Fixed line: never hang up on an AI error; hand over to the house phone -----
+    # The AI may end the call only after its closing words; the person may end it
+    # with "電話を切る"; otherwise the call is kept (AI stopped) until the caller
+    # hangs up. "受話器に回す" rings the house phone from the second extension and
+    # bridges it inside the private PBX: nothing more reaches the AI or the text.
+    FIXED_LINE_HANGUP_REASONS = frozenset({"reception-complete", "no-response", "channel-ended",
+                                           "mobile-channel-ended"})
+
+    def handset_available(self):
+        fixed = getattr(self, "fixed_line", None)
+        return bool(fixed is not None and getattr(fixed, "handset", None) is not None)
+
+    def handset_status(self):
+        with self.lock:
+            if getattr(self, "fixed_line", None) is None:
+                return None
+            view = {"state": "idle"} if self.handset is None else {
+                key: self.handset[key] for key in ("state", "at") if key in self.handset}
+            view["available"] = self.handset_available()
+            view["hold"] = self.fixed_hold
+            return view
+
+    def fixed_line_may_hang_up(self):
+        request = self.finish_request or {}
+        return (request.get("reason") in self.FIXED_LINE_HANGUP_REASONS or
+                (request.get("reason") in {"local-end", "local-bye"} and request.get("source") == "console-action") or
+                self.fixed_release.is_set())
+
+    def release_fixed_call(self):
+        """The person ends a call that was kept after the AI stopped."""
+        with self.lock:
+            if self.fixed_line is None or not self.fixed_hold:
+                raise ValueError("no kept fixed-line call")
+            self.fixed_release.set()
+
+    def handset_call(self):
+        from fixed_line import HANDSET_RING_SECONDS
+        with self.lock:
+            endpoint = self.endpoint
+            ai_call = (self.call is not None and self.state in {"greeting", "mock-ai"} and endpoint is not None and
+                       endpoint.get("owner") == "ai")
+            if not self.handset_available() or endpoint is None or endpoint.get("ended") or not (ai_call or self.fixed_hold):
+                raise ValueError("handset handoff unavailable")
+            if self.handset is not None and self.handset["state"] in {"calling", "connecting", "connected"}:
+                raise ValueError("the house phone is already called")
+            channel_id = str(uuid.uuid4())
+            self.handset = {"state": "calling", "channel_id": channel_id, "channel": None, "cancel": False,
+                            "at": time.strftime("%H:%M:%S")}
+        seconds = getattr(self.fixed_line, "handset_ring_seconds", HANDSET_RING_SECONDS)
+        try:
+            response = self.ami.action("Originate", Channel=f"PJSIP/{self.fixed_line.handset.handset_extension}@hgw-handset",
+                                       Context="denwamate-handset", Exten="s", Priority="1",
+                                       Timeout=str(int(seconds * 1000)), Async="true", ChannelId=channel_id,
+                                       CallerID=f'"DenwaMate" <{self.fixed_line.handset.caller_extension}>')
+            queued = response.get("Response") == "Success"
+        except (OSError, TimeoutError, ValueError):
+            queued = False
+        with self.lock:
+            if not queued:
+                self.handset.update(state="failed", at=time.strftime("%H:%M:%S"))
+        if queued:
+            self.event("受話器を呼び出し中", "家の電話機を呼び出しています。出るまでAIが応対を続けます。")
+        else:
+            self.event("交代未成立", "受話器を呼び出せませんでした。AIが応対を続けます。")
+        return queued
+
+    def handset_cancel(self):
+        with self.lock:
+            handset = self.handset
+            if handset is None or handset["state"] != "calling":
+                raise ValueError("the house phone is not being called")
+            handset["cancel"] = True
+        try:
+            self.ami.action("Hangup", Channel=handset["channel_id"])
+        except (OSError, TimeoutError, ValueError):
+            pass
+
+    def _handset_event(self, event):
+        """Called from poll_events for the house phone leg's AMI events."""
+        handset = self.handset
+        if handset is None:
+            return
+        kind = event.get("Event")
+        if (kind == "UserEvent" and event.get("UserEvent") == "DenwaMateHandsetAnswered" and
+                event.get("CallRecordId") == self.call_record_id and
+                event.get("ChannelUniqueid") == handset["channel_id"] and handset["state"] == "calling"):
+            handset["channel"] = event.get("ChannelName")
+            threading.Thread(target=self._handset_answered, args=(handset,), daemon=True).start()
+        elif kind == "OriginateResponse" and event.get("Response") == "Failure" and handset["state"] == "calling" and (
+                event.get("Uniqueid") in {handset["channel_id"], "", "<null>", None}):
+            self._handset_not_connected(handset)
+        elif kind == "Hangup" and event.get("Uniqueid") == handset["channel_id"]:
+            if handset["state"] == "calling":
+                self._handset_not_connected(handset)
+            elif handset["state"] == "connected":
+                handset["state"] = "ended"
+                # The house phone hung up: end the outside call as well.
+                endpoint = self.endpoint
+                if endpoint is not None and not endpoint.get("ended"):
+                    try:
+                        self.ami.action("Hangup", Channel=endpoint["uniqueid"])
+                    except (OSError, TimeoutError, ValueError):
+                        pass
+
+    def _handset_not_connected(self, handset):
+        handset["state"] = "cancelled" if handset.get("cancel") else "no-answer"
+        handset["at"] = time.strftime("%H:%M:%S")
+        if self.fixed_line is not None:
+            self.fixed_line.status.note("handset-cancelled" if handset.get("cancel") else "handset-no-answer")
+        self.event("交代未成立", "受話器は出ませんでした。" + ("呼び出しを取り消しました。" if handset.get("cancel") else "") +
+                   ("電話は保持したままです。" if self.fixed_hold else "AIが応対を続けます。"))
+
+    def _handset_bridge(self, handset):
+        endpoint = self.endpoint
+        try:
+            response = self.ami.action("Bridge", Channel1=endpoint["channel_name"], Channel2=handset["channel"], Tone="no")
+            return response.get("Response") == "Success"
+        except (OSError, TimeoutError, ValueError, KeyError):
+            return False
+
+    def _handset_answered(self, handset):
+        with self.lock:
+            held = self.fixed_hold
+        if not held and not self.action_lock.acquire(timeout=5):
+            self._handset_hangup(handset)
+            return
+        try:
+            with self.lock:
+                call = self.call
+                current = self.handset is handset and handset["state"] == "calling"
+                ai_call = call is not None and self.state in {"greeting", "mock-ai"} and not self.fixed_hold
+                if current and (ai_call or self.fixed_hold):
+                    handset["state"] = "connecting"
+                    if ai_call:
+                        self.state, self.handoff = "handset", "受話器へ交代中"
+            if not current or not (ai_call or held or self.fixed_hold):
+                self._handset_hangup(handset)
+                return
+            if ai_call:
+                # The AI leaves the call before the bridge: nothing more reaches it.
+                call["ai"].gate()
+                try:
+                    self.control(call, "EXPECT_CHANNEL_END")
+                except OSError:
+                    pass
+            bridged = self._handset_bridge(handset)
+            with self.lock:
+                handset["state"] = "connected" if bridged else "failed"
+                handset["at"] = time.strftime("%H:%M:%S")
+            if bridged:
+                self.fixed_line.status.note("handset")
+                self.fixed_line.status.set("handset")
+                self.event("受話器に交代", "家の電話機で通話中です。これ以降の音声はAIにも文字起こしにも送りません。")
+            else:
+                self._handset_hangup(handset)
+                self.event("交代未成立", "受話器につなげませんでした。AIは止めたまま、電話は保持します。")
+            if ai_call:
+                # Ends the AI part; the call itself is kept (see end_channel).
+                self.request_finish("handset", "handset")
+        finally:
+            if not held:
+                self.action_lock.release()
+
+    def _handset_hangup(self, handset):
+        try:
+            self.ami.action("Hangup", Channel=handset["channel_id"])
+        except (OSError, TimeoutError, ValueError):
+            pass
+
+    def keep_unadmitted_fixed_call(self):
+        """An answered fixed-line call whose AI never started is kept as well."""
+        endpoint = self.endpoint
+        pbx = (self.resources or {}).get("asterisk")
+        if (self.fixed_line is None or endpoint is None or endpoint.get("ended") or self.summary is not None or
+                self.ami is None or pbx is None or pbx.poll() is not None):
+            return None
+        return self._hold_fixed_line_call({"endpoint": endpoint, "asterisk": pbx})
+
+    def _hold_fixed_line_call(self, call):
+        """Keep the caller connected (AI stopped) until they or the person end it."""
+        endpoint = call["endpoint"]
+        try:
+            self.gate_incoming_media()
+        except Exception:
+            pass  # An AI that never started has nothing to gate.
+        with self.lock:
+            self.fixed_hold = True
+            connected = (self.handset or {}).get("state") == "connected"
+        self.fixed_line.status.set("handset" if connected else "hold")
+        if not connected:
+            self.event("通話を保持", "AIは止まりました。電話は切らずに、相手が切るのを待ちます。" +
+                       ("「受話器に回す」で家の電話機に回せます。" if self.handset_available() else ""))
+        released_at = None
+        try:
+            while True:
+                self.poll_events()
+                if endpoint["ended"]:
+                    return True
+                if call["asterisk"].poll() is not None or self.ami.fault or self.ami.stopped.is_set():
+                    return False
+                if self.fixed_release.is_set() and released_at is None:
+                    released_at = time.monotonic()
+                    try:
+                        endpoint["hangup_requested"] = self.ami.action("Hangup", Channel=endpoint["uniqueid"]).get("Response") == "Success"
+                    except (OSError, TimeoutError, ValueError):
+                        pass
+                if released_at is not None and time.monotonic() - released_at > 5:
+                    return False
+                if (self.handset or {}).get("state") == "connected":
+                    self.fixed_line.status.set("handset")
+                time.sleep(0.05)
+        finally:
+            handset = self.handset
+            if handset is not None and handset["state"] in {"calling", "connecting", "connected"}:
+                self._handset_hangup(handset)
+            with self.lock:
+                self.fixed_hold = False
     def identify(self, event):
         if (event.get("CallRecordId") != self.call_record_id or event.get("Generation") != str(self.generation) or
                 event.get("Technology") != self.technology or event.get("ContextName") != self.context):
@@ -2372,6 +2635,10 @@ permit=127.0.0.1/255.255.255.255
                     except OSError: pass
                 elif event.get("UserEvent") == "DenwaMateIncoming":
                     self.rejected_events += 1  # Single admission; never rebind.
+                elif event.get("Event") == "Registry" and self.fixed_line is not None:
+                    self.fixed_line.registry(event)
+                if self.handset is not None and event.get("Event") in {"UserEvent", "OriginateResponse", "Hangup"}:
+                    self._handset_event(event)
 
     def telephony_end_reason(self, call):
         if self.call is not call: return None
@@ -2422,6 +2689,8 @@ permit=127.0.0.1/255.255.255.255
 
     def end_channel(self, call):
         endpoint = call["endpoint"]
+        if self.fixed_line is not None and not endpoint["ended"] and not self.fixed_line_may_hang_up():
+            return self._hold_fixed_line_call(call)
         self.gate_incoming_media()
         self.poll_events()
         if endpoint["ended"]: return True
@@ -2574,8 +2843,10 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                                    history_store=history_store,
                                    conversation_seconds=args.max_elapsed if normal_phone else conversation_seconds,
                                   unlimited_conversation=unlimited_conversation,
-                                   reception_audit=reception_audit, private_proxy_admitted=private_proxy_admitted)
+                                   reception_audit=reception_audit, private_proxy_admitted=private_proxy_admitted,
+                                   fixed_line=getattr(args, "fixed_line", None))
         console.normal_phone = normal_phone
+        fixed = getattr(args, "fixed_line", None)
         try:
             host = browser_server_factory or app.run_incoming_server
             browser_server = host(console, browser_port) if browser_port is not None else None
@@ -2616,6 +2887,10 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                         connected_reported = True
                         if on_connected:
                             on_connected(connected_at)
+                if fixed is not None and connected_at is None and fixed.found_at is not None:
+                    # A fixed-line call answered late in a long standby cycle
+                    # keeps the normal bounded startup after its own answer.
+                    limit = min(limit, fixed.found_at + api_budget.STARTUP_GRACE_SECONDS)
                 if limit is not None and time.monotonic() >= limit:
                     result["reason"] = "incoming-timeout" if (conversation_seconds is not None or unlimited_conversation) and connected_at is None else "elapsed-limit"
                     break
@@ -2707,6 +2982,13 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                 if console.resources and console.resources.get("bridge") and console.resources["bridge"].poll() is None:
                     result["media_observation"] = console.media()
             finally:
+                if fixed is not None and not (thread_started and thread.is_alive()):
+                    # AIがエラーで止まっても電話は切らない: an answered call whose AI
+                    # failed to start is kept until the caller or the person ends it.
+                    try:
+                        console.keep_unadmitted_fixed_call()
+                    except Exception:
+                        result["reason"] = "cleanup-unconfirmed"
                 if browser_server:
                     browser_server.shutdown()
                     browser_thread.join(timeout=join_budget(3))
@@ -2725,6 +3007,8 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
 
 # Post-admission wait for the phone media path (the previous fixed value).
 NORMAL_PHONE_MEDIA_WAIT_SECONDS = 30
+# Fixed line: media admission after DenwaMate answered the ringing extension.
+FIXED_LINE_MEDIA_WAIT_SECONDS = 30
 
 def run_authorized(args, key, connector, *, observer=None, stop_event=None, connector_kind="authorized-live-request", history_store=None, private_budget=None, managed_stop=None, personal_browser_grant=False, browser_user_operation=False):
     """Only called after live_trial validates all explicit Live conditions.
@@ -2771,6 +3055,15 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
     # This is headroom, not a real-time scheduler or a guarantee of completion.
     media_deadline = (started + startup_grace if conversation_timed or unlimited else
                       deadline - close_grace if short else deadline - min(10, args.max_elapsed / 4))
+    # A fixed-line standby cycle may wait hours for its call. Its first Live
+    # connection is bounded from DenwaMate's answer, not from the cycle start.
+    fixed_cycle = getattr(args, "incoming_fixed_cycle", None) if normal_phone else None
+    if fixed_cycle is not None:
+        media_deadline = started + fixed_cycle.cycle_seconds + startup_grace
+    def answered_media_deadline():
+        if fixed_cycle is not None and fixed_cycle.found_at is not None:
+            return min(media_deadline, fixed_cycle.found_at + startup_grace)
+        return media_deadline
     stop_event = stop_event if stop_event is not None else threading.Event()
     box, adapters, watchdogs = [key], [], []
     attempts = 0
@@ -2828,7 +3121,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
             if (attempts != 1 or not adapters or stop_event.is_set() or
                     (reconnect_limit is not None and time.monotonic() >= reconnect_limit)):
                 raise RuntimeError("replacement incoming Live connection unavailable")
-        elif attempts or stop_event.is_set() or time.monotonic() >= media_deadline:
+        elif attempts or stop_event.is_set() or time.monotonic() >= answered_media_deadline():
             raise RuntimeError("single incoming Live connection unavailable")
         if (getattr(args, 'budget_mode', None) != captured_mode or
                 (browser_user_operation and
@@ -2848,7 +3141,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
         else:
             own_diagnostic = diagnostic
         own_diagnostic.mark("connect_attempt")
-        limit = (reconnect_limit if reconnect_limit is not None else time.monotonic() + 5) if reconnect else media_deadline
+        limit = (reconnect_limit if reconnect_limit is not None else time.monotonic() + 5) if reconnect else answered_media_deadline()
         try:
             # Kept for the call's one replacement connection; cleared at the end.
             api_key = box[0]
@@ -2933,6 +3226,7 @@ def run_authorized(args, key, connector, *, observer=None, stop_event=None, conn
                                   normal_phone_settings=args if normal_phone else None,
                                   max_elapsed=args.max_elapsed, mobile_profile=args.incoming_profile,
                                   sip_profile=args.incoming_sip_profile,
+                                  fixed_line=fixed_cycle,
                                   browser_port=getattr(args, "incoming_browser_port", None))
         def receive_call():
             return run(options, observer=observe_short if short else observer, stop_event=stop_event, adapter_factory=factory,

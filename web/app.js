@@ -1133,9 +1133,10 @@ function renderJourney(s = lastStatus) {
       const startNote = setupTestBackend ? "詳細設定の「非課金のローカル試験を開始」を押すまで接続しません。" :
         "詳細設定の「今回1回だけ実API試験を開始」を押すまで接続しません。マイクの取得はその後の別操作です。";
       next = (canStartPrepared ? startNote + " " : "") + preparedNext();
-    } else if (phoneNormal() && phoneWaiting && setupPhase === "starting" && !setupBusy && !active) {
-      state = "スマホの着信を待っています";
-      next = "着信ごとにPCへの転送可否を確認し、転送できない場合は応答しません。";
+    } else if (phoneNormal() && (phoneWaiting || (fixedSelected() && fixedLine?.active)) && setupPhase === "starting" && !setupBusy && !active) {
+      state = fixedSelected() ? "固定電話の着信を待っています" : "スマホの着信を待っています";
+      next = fixedSelected() ? "本人が出なければ、設定した秒数のあとAIが出ます。" :
+        "着信ごとにPCへの転送可否を確認し、転送できない場合は応答しません。";
       phoneStandbyDisplayed = true;
     } else {
       state = "接続・準備中です"; next = "準備が終わるまでお待ちください。中止できます。";
@@ -1719,6 +1720,50 @@ let phonePackage = "unconfirmed";
 // "requested" (the tray has not taken it yet), "opened", or null.
 let phoneEnable = null;
 const phoneNormal = () => $("api-source").value === "windows-phone" && !setupTestBackend;
+// The line a standby receives: the fixed line (an IP extension of the Hikari
+// Denwa router, the main use) or a smartphone over Bluetooth (a bonus). Both
+// use the same standby, consent and timing; only the line differs. Earlier
+// smartphone users keep the smartphone until they choose otherwise.
+const receptionLineKey = "denwamate-reception-line-v1";
+function storedLine() {
+  try {
+    const value = localStorage.getItem(receptionLineKey);
+    if (value === "fixed" || value === "smartphone") return value;
+    return localStorage.getItem("denwamate.setup-wizard-done.v1") === "1" ? "smartphone" : "fixed";
+  } catch (_) { return "fixed"; }
+}
+let receptionLine = storedLine();
+// Server projection of the fixed line: saved settings (never a password),
+// standby status, the last registration check and whether it is active.
+let fixedLine = null;
+const fixedSelected = () => $("api-source").value === "windows-phone" && receptionLine === "fixed";
+const lineReady = () => fixedSelected() ? !setupTestBackend && !!fixedLine?.settings : phoneAvailable;
+const fixedOutcomes = {"person-answered": "本人が出ました（AIは出ていません）", "ended-at-answer": "出た直後に切れました（AIは出ていません）",
+  "ai-answered": "AIが応対しました"};
+function fixedCheckText(check) {
+  if (!check) return "";
+  return {checking: "ルーターに内線を登録できるか確かめています…",
+    registered: `ルーターに内線を登録できました（${check.at}）。`,
+    rejected: "ルーターが登録を断りました。ユーザIDとパスワード、ルーターの内線設定（有効・優先着信ポートが無効）を確認してください。",
+    "no-response": "ルーターから返事がありません。ルーターのアドレスと、このPCが同じネットワークにつながっているかを確認してください。",
+    error: "登録を確かめられませんでした。ルーターのアドレスとネットワークを確認してください。"}[check.state] || "";
+}
+function fixedStatusText() {
+  if (!fixedLine?.settings) return "固定電話の設定がまだありません。「受付」の「受付の準備へ」で、ルーターのアドレスと内線の情報を入れてください。";
+  const s = fixedLine.status || {};
+  if (["starting", "running", "stopping"].includes(setupPhase) && fixedLine.active) {
+    let text = {starting: "待受を始めています。", registering: "ルーターに内線を登録しています。",
+      registered: "着信待受中です（ルーターに内線を登録済み）。本人が出なければ、設定した秒数のあとAIが出ます。",
+      retrying: "ルーターに登録できていません。自動で登録し直しています。",
+      rejected: "ルーターが登録を断りました。ユーザIDとパスワードを確認してください。自動で登録し直します。",
+      ringing: "着信中です。本人が出なければ、設定した秒数のあとAIが出ます。", call: "AIが応対しています。",
+      restarting: "登録し直しています。", error: "ルーターに届きません。ネットワークを確認しています。"}[s.state] || "待受の状態を確認しています。";
+    if (s.last && fixedOutcomes[s.last.outcome]) text += ` 直近の着信（${s.last.at}）：${fixedOutcomes[s.last.outcome]}。`;
+    return text;
+  }
+  const where = `ルーター ${fixedLine.settings.hgw} の内線${fixedLine.settings.extension}で受けます。`;
+  return where + (fixedCheckText(fixedLine.check) || "待受を始めると、ルーターに内線を登録します。");
+}
 
 function phoneFailureView(result) {
   const f = result?.phone_failure;
@@ -1807,6 +1852,27 @@ function phoneStatusView() {
   const leftCall = ["left-connected", "state-unknown"].includes(phoneHangup?.result);
   const leftTitle = phoneHangup?.result === "left-connected" ? "通話がつながったままです" : "通話がつながったままの可能性があります";
   if (leftCall && setupPhase !== "finished") return {title: leftTitle, next: phoneHangupText(phoneHangup.result)[1], warning: true};
+  const fixedCall = fixedSelected() ? fixedLine?.call : null;
+  if (fixedSelected() && fixedLine?.active && fixedLine?.status?.state === "handset")
+    return {title: "受話器で通話中です", next: "家の電話機で話しています。AIと文字起こしは止めています。電話を切ると待受に戻ります。"};
+  if (fixedSelected() && fixedLine?.active && fixedLine?.status?.state === "hold")
+    return {title: "AIが止まりました（電話はつながったままです）",
+      next: "相手が切るまで電話はそのままです。" + (fixedCall?.available ? "「受話器に回す」で家の電話機に回せます。" : "") +
+        "終えるときは「電話を切る」を押してください。", warning: true};
+  if (fixedSelected() && fixedCall?.state === "calling")
+    return {title: "受話器を呼び出しています", next: "家の電話機が出るまでAIが応対を続けます。やめるときは「呼び出しを取り消す」を押してください。", call: true};
+  // The waiting fixed-line console is not a call: only "call" shows the call view below.
+  if (fixedSelected() && ["starting", "running"].includes(setupPhase) && fixedLine?.active && fixedLine?.status?.state !== "call") {
+    const state = fixedLine?.status?.state;
+    const titles = {registered: "固定電話の着信を待っています", ringing: "着信中です（本人が出なければAIが出ます）",
+      call: "通話を受けました（AIを接続中）", registering: "ルーターに内線を登録しています",
+      restarting: "ルーターに登録し直しています", retrying: "ルーターに登録できていません",
+      rejected: "ルーターが登録を断りました", error: "ルーターに届きません"};
+    const warning = ["retrying", "rejected", "error"].includes(state);
+    return {title: titles[state] || "固定電話の待受を準備しています",
+      next: (warning ? fixedStatusText() + " " : "先に自分で出た電話には、AIは出ません。") + "やめるときは「待受を止める」を押してください。",
+      warning};
+  }
   if (setupFailure && setupPhase === "idle") return {title: "設定確認に失敗しました", next: "待受は始まっていません。「詳しく見る」で内容を確認してください。", detail: $("api-status").textContent, warning: true};
   if (["starting", "running"].includes(setupPhase) && phoneCall && !phoneCall.ended && !phoneWaiting)
     return {title: phoneCall.state === "waiting-incoming" ? "通話を受けました（AIを接続中）" : "通話中（AIが応対しています）",
@@ -1848,7 +1914,22 @@ function phoneStatusView() {
     detail: $("api-start").disabled ? $("api-start-reason").textContent : ""};
   return {title: "待受はまだ開始していません", next: "「受付」の画面で、順番に準備してください。"};
 }
+function renderFixedCall() {
+  const call = fixedSelected() && fixedLine?.active ? fixedLine.call : null;
+  const state = fixedLine?.status?.state;
+  const inCall = !!call && (["call", "hold"].includes(state) || call.state === "calling");
+  $("fixed-call-actions").hidden = !inCall;
+  if (!inCall) return;
+  const busyLeg = ["calling", "connecting", "connected"].includes(call.state);
+  $("fixed-handset").hidden = !call.available || busyLeg || state === "handset";
+  $("fixed-handset-cancel").hidden = call.state !== "calling";
+  $("fixed-hangup").hidden = !call.hold || call.state === "connected";
+  for (const id of ["fixed-handset", "fixed-handset-cancel", "fixed-hangup"]) $(id).disabled = setupBusy || !setupToken;
+}
+for (const [id, action] of [["fixed-handset", "fixed-handset"], ["fixed-handset-cancel", "fixed-handset-cancel"], ["fixed-hangup", "fixed-hangup"]])
+  $(id).onclick = () => { if (!$(id).disabled && setupSend(action)) $(id).disabled = true; };
 function renderPhoneStatus() {
+  renderFixedCall();
   const view = phoneStatusView();
   $("phone-state-card").hidden = !view;
   if (!view) return;
@@ -1905,7 +1986,7 @@ $("phone-answer-wait").addEventListener("input", () => {
   setupRender({phase: setupPhase});
 });
 $("phone-answer-save").onclick = () => {
-  if (!phoneNormal() || setupPhase !== "idle" || setupBusy || !phoneAvailable) return;
+  if (!phoneNormal() || setupPhase !== "idle" || setupBusy || !lineReady()) return;
   const value = answerWait();
   if (!validAnswerWait(value)) { $("phone-answer-feedback").textContent = "1〜60の整数を入力してください。"; return; }
   try {
@@ -1976,7 +2057,7 @@ function missingSetup() {
   applyPhoneDefaults();
   const missing = [];
   if ($("api-source").value === "windows-phone") {
-    if (!phoneAvailable) missing.push("使用可能なWindowsスマホ受付接続");
+    if (!lineReady()) missing.push(fixedSelected() ? "固定電話（ひかり電話のルーター）の設定" : "使用可能なWindowsスマホ受付接続");
     if (phoneNormal() && !validAnswerWait(answerWait())) missing.push("応答までの秒数（1〜60の整数）");
     if (!$("phone-audio").checked || !$("phone-cost").checked) missing.push("スマホ通話専用の音声・料金の同意");
     if (selectedProvider() === "gemini" && !$("gemini-paid").checked) missing.push("Geminiキーが有料枠であることの確認");
@@ -2126,6 +2207,10 @@ function setupRender(status, ok = true) {
   if (typeof status.windows_phone_package === "string") phonePackage = status.windows_phone_package;
   if (Object.hasOwn(status, "windows_phone_enable")) phoneEnable = typeof status.windows_phone_enable === "string" ? status.windows_phone_enable : null;
   if (typeof status.windows_phone_waiting === "boolean") phoneWaiting = status.windows_phone_waiting;
+  if (Object.hasOwn(status, "fixed_line")) fixedLine = status.fixed_line && typeof status.fixed_line === "object" ? status.fixed_line : null;
+  // A reloaded page during a standby shows the line that standby receives.
+  if (fixedLine?.active) receptionLine = "fixed";
+  else if (status.windows_phone_waiting === true) receptionLine = "smartphone";
   phoneLastSkip = status.phone_last_skip && typeof status.phone_last_skip === "object" ? status.phone_last_skip : null;
   phoneRouteCan = typeof status.phone_route_can === "boolean" ? status.phone_route_can : null;
 phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" && Array.isArray(status.phone_headset.devices) ? status.phone_headset : null;
@@ -2208,9 +2293,9 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("api-spec-text").textContent = normalPhone ? "今回のスマホ受付のモデル・音声と接続条件を確認しました" : "この試験のモデル・音声と接続条件を確認しました";
   $("api-live-consent-text").textContent = normalPhone ? "今回の待受で受付する各通話のLive課金利用を許可する" : "Liveの課金利用を今回1回だけ許可する";
   $("api-backend-consent-text").textContent = normalPhone ? "今回の待受で受付する各通話のResponses課金利用を許可する" : "Responsesの別途課金利用も今回1回だけ許可する";
-  document.body.dataset.phoneUnavailable = String(phoneSelected && !phoneAvailable && setupPhase === "idle");
+  document.body.dataset.phoneUnavailable = String(phoneSelected && !lineReady() && setupPhase === "idle");
   $("phone-permission").hidden = !phoneSelected;
-  $("phone-permission").disabled = !editable || !phoneAvailable;
+  $("phone-permission").disabled = !editable || !lineReady();
   $("phone-availability").textContent = phoneAvailable ? "試験用接続が利用可能です。実通話・課金は行いません。" : "この起動環境ではスマホ受付を開始できません。電話登録・AI接続・課金は行いません。";
   if (phoneAvailable && !setupTestBackend) $("phone-availability").textContent = "待受開始後、未応答の通話を受付した場合だけ外部AIに接続します。利用料が発生します。";
   if (!phoneAvailable && phoneSelected) {
@@ -2263,7 +2348,9 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   $("api-external-confirmation").hidden = $("api-source").value !== "browser-pcm" || setupTestBackend;
   $("api-mode").disabled = !editable;
   for (const id of setupInputs) $(id).disabled = !editable;
-  for (const id of ["phone-elapsed", "phone-usage", "phone-answer-wait", "phone-answer-save"]) $(id).disabled = !editable || !phoneAvailable;
+  for (const id of ["phone-elapsed", "phone-usage", "phone-answer-wait", "phone-answer-save"]) $(id).disabled = !editable || !lineReady();
+  // The fixed line has its own status; none of the smartphone worker texts apply.
+  if (fixedSelected()) $("phone-availability").textContent = fixedStatusText();
   for (const id of ["api-elapsed", "api-usage"]) $(id).disabled = !editable || normalBrowser;
   $("api-technical-short").disabled = $("api-managed-stop").disabled = !editable || shortUnsupported;
   $("api-technical-unavailable").hidden = !shortUnsupported;
@@ -2429,7 +2516,7 @@ for (const id of ["phone-elapsed", "phone-usage"]) $(id).addEventListener("input
   setupRender({phase: setupPhase});
 });
 $("phone-timing-save").onclick = () => {
-  if (!phoneNormal() || setupPhase !== "idle" || setupBusy || !phoneAvailable) return;
+  if (!phoneNormal() || setupPhase !== "idle" || setupBusy || !lineReady()) return;
   const elapsed = phoneSeconds("phone-elapsed"), usage = phoneSeconds("phone-usage");
   if (!validPhoneSeconds(elapsed) || !validPhoneSeconds(usage)) {
     $("phone-timing-feedback").textContent = "制限する項目には有効な秒数を入力してください。以前の保存値は変更されません。";
@@ -2470,7 +2557,7 @@ $("api-check").onclick = () => {
   settings.gemini_paid = settings.provider === "gemini" && $("gemini-paid").checked;
   if (settings.source === "external-pcm") { settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = true; }
   if (settings.source === "windows-phone") {
-    if (!phoneAvailable || !$("phone-audio").checked || !$("phone-cost").checked) return;
+    if (!lineReady() || !$("phone-audio").checked || !$("phone-cost").checked) return;
     settings.phone_audio_consent = $("phone-audio").checked;
     settings.phone_cost_consent = $("phone-cost").checked;
     if (phoneNormal()) {
@@ -2482,6 +2569,7 @@ $("api-check").onclick = () => {
         settings.technical_short = settings.managed_response_stop = false;
     }
   }
+  if (settings.source === "windows-phone" && fixedSelected()) settings.source = "fixed-line";
   if (settings.source === "browser-pcm") { settings.source = "external-pcm"; settings.external_audio_consent = $("api-external-consent").checked; settings.managed_audio = false; settings.browser_audio = true; if (!setupTestBackend) { settings.budget_mode = setupBudget?.mode === "external-self-confirmation" ? "external-self-confirmation" : "browser-user-operation"; settings.external_cost_confirmed = $("api-external-cost-confirmed").checked; } }
   if (settings.source === "pjsip") {
     settings.sip_profile = {registrar_host: $("sip-registrar").value.trim(), registrar_port: Number($("sip-registrar-port").value),
@@ -2527,9 +2615,48 @@ $("api-reset").onclick = () => { renderJourney(); if (!$("api-reset").disabled) 
 // buttons. It fills the existing setup controls and starts the standby through
 // the same checked path; it does not add a second way to connect.
 const wizardDoneKey = "denwamate.setup-wizard-done.v1";
-const wizardNames = ["provider", "key", "paid", "phone", "consent", "start"];
-const wizardTitles = {provider: "電話に出るAIを選ぶ", key: "AIのキーを入れる", paid: "有料枠のキーか確認する",
-  phone: "スマホの着信を受けられるか確認する", consent: "同意と料金の確認", start: "待受を始める"};
+const wizardNames = ["line", "provider", "key", "paid", "hgw", "phone", "consent", "start"];
+const wizardTitles = {line: "着信の相手を選ぶ", provider: "電話に出るAIを選ぶ", key: "AIのキーを入れる", paid: "有料枠のキーか確認する",
+  hgw: "固定電話（ひかり電話のルーター）の設定", phone: "スマホの着信を受けられるか確認する",
+  consent: "同意と料金の確認", start: "待受を始める"};
+const wizardHgwFields = [["wizard-hgw-address", "hgw"], ["wizard-hgw-extension", "extension"], ["wizard-hgw-user", "user_id"],
+  ["wizard-hgw-handset", "handset_extension"], ["wizard-hgw-caller", "caller_extension"], ["wizard-hgw-caller-user", "caller_user_id"]];
+function wizardLineReady(line) { return line === "fixed" ? !!fixedLine?.settings : phoneAvailable; }
+function wizardHgwFill() {
+  const saved = fixedLine?.settings || {};
+  for (const [id, name] of wizardHgwFields) $(id).value = saved[name] || "";
+  $("wizard-hgw-password").value = $("wizard-hgw-caller-password").value = "";
+  $("wizard-hgw-handoff").open = !!saved.caller_extension;
+}
+function wizardHgwComplete() {
+  const value = id => $(id).value.trim();
+  const saved = fixedLine?.settings;
+  return !!(value("wizard-hgw-address") && value("wizard-hgw-extension") && value("wizard-hgw-user") &&
+    ($("wizard-hgw-password").value || saved?.password_saved));
+}
+function wizardSaveHgw() {
+  // Unchanged, saved and already checked: move on even after a failed check
+  // (the standby keeps trying to register and shows its state).
+  if (!wizard.hgwDirty && fixedLine?.settings && wizard.hgwChecked) { wizardMove(1); return; }
+  if (!wizard.hgwDirty && fixedLine?.settings) { wizardCheckHgw(); return; }
+  const values = {password: $("wizard-hgw-password").value, caller_password: $("wizard-hgw-caller-password").value};
+  for (const [id, name] of wizardHgwFields) values[name] = $(id).value.trim();
+  const wait = Number(wizard.answerWait);
+  values.ring_seconds = validAnswerWait(wait) ? wait : 10;
+  $("wizard-hgw-password").value = $("wizard-hgw-caller-password").value = "";
+  wizard.hgwSaving = true; wizard.hgwChecked = false;
+  try {
+    if (!setupSend("save-fixed-line", values)) {
+      wizard.hgwSaving = false; wizard.feedback = "設定を保存できませんでした。画面との接続を確認してください。";
+    }
+  } finally { values.password = values.caller_password = null; }
+}
+function wizardCheckHgw() {
+  wizard.hgwChecking = true; wizard.hgwCheckSeen = false; wizard.hgwChecked = false;
+  if (!setupSend("check-fixed-line")) {
+    wizard.hgwChecking = false; wizard.feedback = "登録を確かめられませんでした。画面との接続を確認してください。";
+  }
+}
 function wizardStored(key) { try { return localStorage.getItem(key); } catch (_) { return null; } }
 function wizardStore(key, value) { try { localStorage.setItem(key, value); } catch (_) { /* The choice still applies to this visit. */ } }
 function wizardKeyState(provider) { return provider === "gemini" ? geminiKeyState : openaiKeyState; }
@@ -2545,7 +2672,10 @@ function wizardDraft() {
     if (data?.version === 1 && validPhoneSeconds(data.elapsed) && validPhoneSeconds(data.usage)) timing = data;
   } catch (_) { /* Unreadable saved limits fall back to the visible defaults. */ }
   const wait = Number(wizardStored(phoneAnswerKey));
-  const draft = {step: "provider", provider, paid: wizardStored(geminiPaidKey) === "1", consent: false,
+  wizardHgwFill();
+  const draft = {step: "line", line: receptionLine, hgwDirty: false, hgwSaving: false, hgwChecking: false,
+    hgwCheckSeen: false, hgwChecked: false,
+    provider, paid: wizardStored(geminiPaidKey) === "1", consent: false,
     answerWait: validAnswerWait(wait) ? String(wait) : "5", elapsed: timing.elapsed ? String(timing.elapsed) : "",
     usage: timing.usage ? String(timing.usage) : "", ...wizardModels(provider),
     saving: false, starting: false, confirming: false, feedback: "", detail: ""};
@@ -2554,27 +2684,39 @@ function wizardDraft() {
   return draft;
 }
 function wizardSteps() {
-  return wizardNames.filter(name => name !== "paid" || wizard.provider === "gemini");
+  return wizardNames.filter(name => (name !== "paid" || wizard.provider === "gemini") &&
+    (name !== "hgw" || wizard.line === "fixed") && (name !== "phone" || wizard.line === "smartphone"));
 }
 function wizardCanAdvance() {
   if (wizard.step === "key") return !!$("wizard-key").value.trim() || wizardKeyState(wizard.provider) === "saved";
   if (wizard.step === "paid") return wizard.paid;
+  if (wizard.step === "hgw") return !wizard.hgwSaving && !wizard.hgwChecking && wizardHgwComplete();
   if (wizard.step === "phone") return phoneAvailable;
   if (wizard.step === "consent") return wizard.consent;
-  if (wizard.step === "start") return wizard.consent && phoneAvailable && wizardKeyState(wizard.provider) === "saved" &&
+  if (wizard.step === "start") return wizard.consent && wizardLineReady(wizard.line) && wizardKeyState(wizard.provider) === "saved" &&
     beginnerPriceState() === "valid";
   return true;
 }
 function wizardBlockedReason() {
   if (wizard.saving) return "キーを保存しています。";
+  if (wizard.hgwSaving) return "固定電話の設定を保存しています。";
+  if (wizard.hgwChecking) return "ルーターに内線を登録できるか確かめています（15秒ほど）。";
   if (wizard.starting) return "待受を始める準備をしています。";
+  if (wizard.step === "hgw" && wizardCanAdvance()) {
+    if (wizard.hgwChecked && !wizard.hgwDirty && fixedLine?.check?.state !== "registered")
+      return "入力を直して「次へ」を押すと、もう一度確かめます。このまま「次へ」を押すと先に進みます（待受中も登録を続けます）。";
+    return "「次へ」を押すと設定を保存し、ルーターに登録できるかを確かめます。";
+  }
   if (wizardCanAdvance()) return "";
   if (wizard.step === "key") return wizardKeyState(wizard.provider) === "unavailable" ?
     "キーの保存場所を確認できません。キーを入力してください。" : "キーを入力すると「次へ」を押せます。";
   if (wizard.step === "paid" || wizard.step === "consent") return "チェックを入れると「次へ」を押せます。";
+  if (wizard.step === "hgw") return "ルーターのアドレス・内線番号・ユーザID・パスワードを入れると「次へ」を押せます。";
   if (wizard.step === "phone") return "準備ができると「次へ」を押せます。";
   if (!wizard.consent) return "「前へ」で同意をもう一度確認してください。";
-  return !phoneAvailable ? "「前へ」でスマホ受付の状態を確認してください。" : "「前へ」でAIのキーを確認してください。";
+  if (!wizardLineReady(wizard.line)) return wizard.line === "fixed" ? "「前へ」で固定電話の設定を確認してください。" :
+    "「前へ」でスマホ受付の状態を確認してください。";
+  return "「前へ」でAIのキーを確認してください。";
 }
 function wizardPhoneHelp() {
   if (phoneAvailable) return "スマホとこのPCをBluetoothでつないでおいてください。";
@@ -2598,7 +2740,7 @@ function wizardRender(open) {
     wizard = wizardDraft();
     // Someone who finished the setup before starts at the consent screen.
     if (wizardStored(wizardDoneKey) === "1" && wizardKeyState(wizard.provider) === "saved" &&
-        (wizard.provider !== "gemini" || wizard.paid)) wizard.step = "consent";
+        (wizard.provider !== "gemini" || wizard.paid) && wizardLineReady(wizard.line)) wizard.step = "consent";
   }
   const steps = wizardSteps(), index = Math.max(0, steps.indexOf(wizard.step));
   wizard.step = steps[index];
@@ -2608,6 +2750,19 @@ function wizardRender(open) {
   const gemini = wizard.provider === "gemini", company = gemini ? "Google" : "OpenAI";
   const busy = wizard.saving || wizard.starting;
   $("wizard-openai").checked = !gemini; $("wizard-gemini").checked = gemini;
+  const fixed = wizard.line === "fixed";
+  $("wizard-line-fixed").checked = fixed; $("wizard-line-smartphone").checked = !fixed;
+  const saved = fixedLine?.settings;
+  $("wizard-hgw-state").textContent = saved ?
+    `設定は保存済みです（ルーター ${saved.hgw}・内線${saved.extension}）。変えないときは、そのまま「次へ」を押してください。` :
+    "まだ設定がありません。先にルーターで内線を作ってから、下に入力してください。";
+  $("wizard-hgw-guide").open = !saved;
+  if (!wizard.hgwDirty && saved && !$("wizard-hgw-address").value) wizardHgwFill();
+  $("wizard-hgw-check").textContent = fixedCheckText(fixedLine?.check);
+  $("wizard-hgw-check").dataset.ready = String(fixedLine?.check?.state === "registered");
+  $("wizard-start-lead").textContent = fixed ?
+    "準備ができました。「待受を始める」を押すと、固定電話の着信を待ちます。待受中はこの画面を開いたままにしてください。" :
+    "準備ができました。「待受を始める」を押すと、スマホの着信を待ちます。";
   $("wizard-key-guide").textContent = gemini ?
     "Google AI Studio（aistudio.google.com）の「Get API key」で作ったキーを貼り付けます。" :
     "OpenAIの管理画面（platform.openai.com）の「API keys」で作ったキーを貼り付けます。";
@@ -2638,17 +2793,21 @@ function wizardRender(open) {
   wizardSet("wizard-backend-model", wizard.backendModel);
   $("wizard-backend-model").disabled = busy || gemini || wizard.backend !== "responses";
   for (const id of ["wizard-openai", "wizard-gemini", "wizard-key", "wizard-paid", "wizard-consent",
-    "wizard-answer-wait", "wizard-elapsed", "wizard-usage", "wizard-model", "wizard-voice", "wizard-backend"])
-    $(id).disabled = busy;
+    "wizard-answer-wait", "wizard-elapsed", "wizard-usage", "wizard-model", "wizard-voice", "wizard-backend",
+    "wizard-line-fixed", "wizard-line-smartphone", "wizard-hgw-password", "wizard-hgw-caller-password",
+    ...wizardHgwFields.map(([id]) => id)])
+    $(id).disabled = busy || wizard.hgwSaving || wizard.hgwChecking;
   $("wizard-summary-ai").textContent = `AI：${gemini ? "Google Gemini" : "OpenAI"}`;
-  $("wizard-summary-wait").textContent = `着信から${wizard.answerWait || "?"}秒、本人が出なければAIが出ます。`;
+  $("wizard-summary-wait").textContent = fixed ?
+    `家の電話と一緒に鳴らし、着信から${wizard.answerWait || "?"}秒、本人が出なければAIが出ます。` :
+    `着信から${wizard.answerWait || "?"}秒、本人が出なければAIが出ます。`;
   $("wizard-summary-proxy").textContent = proxyPossible ?
     "文字で代わりに伝える機能：AIが応対している通話中にいつでも使えます（送ったときだけ別に料金がかかります）。" :
     gemini ? "文字で代わりに伝える機能：Geminiでは使えません。" : "文字で代わりに伝える機能：今の詳しい設定（用件を整理しない等）では使えません。";
   $("wizard-next").textContent = wizard.step === "start" ? "待受を始める" : "次へ";
-  $("wizard-back").disabled = busy || index === 0;
+  $("wizard-back").disabled = busy || wizard.hgwSaving || wizard.hgwChecking || index === 0;
   $("wizard-next").disabled = busy || !wizardCanAdvance();
-  $("wizard-cancel").disabled = busy;
+  $("wizard-cancel").disabled = busy || wizard.hgwSaving || wizard.hgwChecking;
   $("wizard-feedback").textContent = wizard.feedback || wizardBlockedReason();
   $("wizard-error").hidden = !wizard.detail;
   $("wizard-error-detail").textContent = wizard.detail;
@@ -2679,6 +2838,8 @@ function wizardStart() {
   }
   applyProvider(wizard.provider, true);
   if (wizard.provider === "gemini") { $("gemini-paid").checked = wizard.paid; wizardStore(geminiPaidKey, "1"); }
+  receptionLine = wizard.line;
+  wizardStore(receptionLineKey, wizard.line);
   $("api-mode").value = "live"; $("api-fields").hidden = false;
   $("api-source").value = "windows-phone";
   $("api-source").onchange();
@@ -2711,6 +2872,22 @@ function wizardAfterSetup(event) {
     if (event.ok !== false) wizardMove(1);
     else wizard.feedback = "キーを保存できませんでした。もう一度入力して「次へ」を押してください。";
   }
+  if (wizard.hgwSaving && event.action === "save-fixed-line") {
+    wizard.hgwSaving = false;
+    if (event.ok === false) wizard.feedback = "設定を保存できませんでした。ルーターのアドレス（例：192.168.1.1）、内線番号（1〜99）、" +
+      "ユーザIDとパスワード（半角の英字・数字・-・_）を確認してください。受話器に回す設定は、3つの内線番号をすべて別にします。";
+    else { wizard.hgwDirty = false; wizardHgwFill(); wizardCheckHgw(); }
+  }
+  if (wizard.hgwChecking) {
+    if (event.action === "check-fixed-line" && event.ok === false) {
+      wizard.hgwChecking = false; wizard.hgwChecked = true;
+      wizard.feedback = "いまは登録を確かめられません（待受中は待受の画面に登録状態が出ます）。";
+    } else if (fixedLine?.check?.state === "checking") wizard.hgwCheckSeen = true;
+    else if (wizard.hgwCheckSeen && fixedLine?.check) {
+      wizard.hgwChecking = false; wizard.hgwChecked = true;
+      if (fixedLine.check.state === "registered") { wizardMove(1); wizard.feedback = fixedCheckText(fixedLine.check); }
+    }
+  }
   if (!wizard.starting) return;
   const failed = "待受を始められませんでした。時間をおいて、もう一度「待受を始める」を押してください。";
   if (event.action === "prepare" && (event.ok === false || (!setupBusy && setupPhase === "prepared"))) wizardFail(failed);
@@ -2726,6 +2903,13 @@ for (const [id, provider] of [["wizard-openai", "openai"], ["wizard-gemini", "ge
   renderJourney();
 };
 $("wizard-key").addEventListener("input", () => { if (wizard) { wizard.feedback = ""; renderJourney(); } });
+for (const [id, line] of [["wizard-line-fixed", "fixed"], ["wizard-line-smartphone", "smartphone"]]) $(id).onchange = () => {
+  if (!wizard || wizard.line === line) return;
+  wizard.line = line; wizard.feedback = wizard.detail = "";
+  renderJourney();
+};
+for (const id of ["wizard-hgw-password", "wizard-hgw-caller-password", ...wizardHgwFields.map(([id]) => id)])
+  $(id).addEventListener("input", () => { if (wizard) { wizard.hgwDirty = true; wizard.hgwChecked = false; wizard.feedback = ""; renderJourney(); } });
 for (const [id, name] of [["wizard-paid", "paid"], ["wizard-consent", "consent"]])
   $(id).onchange = () => { if (wizard) { wizard[name] = $(id).checked; wizard.feedback = ""; renderJourney(); } };
 for (const [id, name] of [["wizard-answer-wait", "answerWait"], ["wizard-elapsed", "elapsed"], ["wizard-usage", "usage"],
@@ -2743,6 +2927,7 @@ $("wizard-next").onclick = () => {
   if (!wizard || $("wizard-next").disabled) return;
   wizard.feedback = wizard.detail = "";
   if (wizard.step === "start") wizardStart();
+  else if (wizard.step === "hgw") wizardSaveHgw();
   else if (wizard.step === "key" && $("wizard-key").value.trim()) {
     applyProvider(wizard.provider, true);
     $("api-key").value = $("wizard-key").value; $("wizard-key").value = "";

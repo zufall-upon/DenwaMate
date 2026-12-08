@@ -1950,6 +1950,16 @@ def _serve_console(console, port, setup=None, history_store=None):
                             setup.prepare(token, command.get("settings"))
                         elif action == "save-key":
                             setup.save_key(command.get("settings"))
+                        elif action == "save-fixed-line":
+                            setup.save_fixed_line(command.get("settings"))
+                        elif action in {"fixed-handset", "fixed-handset-cancel", "fixed-hangup"}:
+                            if set(command) != {"token", "action"}:
+                                raise ValueError("unexpected fixed-line call parameters")
+                            setup.fixed_line_call_action(action)
+                        elif action in {"delete-fixed-line", "check-fixed-line"}:
+                            if set(command) != {"token", "action"}:
+                                raise ValueError("unexpected fixed-line parameters")
+                            (setup.delete_fixed_line if action == "delete-fixed-line" else setup.check_fixed_line)()
                         elif action == "delete-key":
                             setup.delete_key(command.get("settings"))
                         elif action in {"reconcile-budget", "register-budget-plan"}:
@@ -1972,7 +1982,9 @@ def _serve_console(console, port, setup=None, history_store=None):
                                             **({"candidates": candidates} if candidates is not None else {}), **setup.snapshot(owner=token)}))
                     except (ValueError, TypeError, KeyError, OSError, subprocess.SubprocessError, RuntimeError) as error:
                         name = command.get("action") if isinstance(command, dict) else None
-                        if name not in ("confirm-phone-release", "enable-phone-reception", "claim-personal-browser", "prepare", "save-key", "delete-key", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
+                        if name not in ("confirm-phone-release", "enable-phone-reception", "claim-personal-browser", "prepare", "save-key", "delete-key",
+                                        "save-fixed-line", "delete-fixed-line", "check-fixed-line",
+                                        "fixed-handset", "fixed-handset-cancel", "fixed-hangup", "reconcile-budget", "register-budget-plan", "start", "start-test", "cancel", "reset", "clear-transcript", "status", "audio-prepare", "audio-scan", "audio-route", "audio-confirm", "audio-release"):
                             name = None
                         phone_reason = None
                         settings = command.get("settings") if isinstance(command, dict) else None

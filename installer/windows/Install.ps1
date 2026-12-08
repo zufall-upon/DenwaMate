@@ -11,7 +11,9 @@
     # Set by an update: the phone worker registration the replaced version
     # removed (versions before v0.2.10 registered inside their own folder).
     # The next start offers to register this version (one typed answer).
-    [string]$PhoneWorkerRemovedFrom
+    [string]$PhoneWorkerRemovedFrom,
+    # Do not offer the fixed-line network settings (.wslconfig, firewall) now.
+    [switch]$NoFixedLineNetwork
 )
 # DenwaMate installer for Windows + WSL. Windows PowerShell 5.1 or later.
 $ErrorActionPreference = 'Stop'
@@ -105,7 +107,7 @@ try {
     foreach ($name in 'Uninstall.ps1', 'Uninstall.cmd') { Copy-Item -LiteralPath (Join-Path $bundle $name) -Destination $InstallRoot }
     Copy-Item -LiteralPath (Join-Path $payload 'tray\DenwaMate.exe') -Destination $InstallRoot
     foreach ($name in 'PhoneWorker.ps1', 'Enable-PhoneReception.ps1', 'Enable-PhoneReception.cmd',
-            'install_headset_switch.ps1', 'headset_switch.ps1') {
+            'install_headset_switch.ps1', 'headset_switch.ps1', 'FixedLineNetwork.ps1', 'Enable-FixedLine.cmd') {
         Copy-Item -LiteralPath (Join-Path $payload ('phone-entry\' + $name)) -Destination $InstallRoot
     }
     $scripts = WslPath (Join-Path $InstallRoot 'wsl')
@@ -139,6 +141,14 @@ try {
             $shortcut.Save()
             $receipt.shortcuts += $path
         }
+        $path = Join-Path $shortcutDir '固定電話の通信を許可する.lnk'
+        $shortcut = $shell.CreateShortcut($path)
+        $shortcut.TargetPath = Join-Path $InstallRoot 'Enable-FixedLine.cmd'
+        $shortcut.IconLocation = "$trayPath,0"
+        $shortcut.WorkingDirectory = $InstallRoot
+        $shortcut.Description = 'ひかり電話のルーターからの着信のため、WSLのミラーモードとファイアウォールの許可を設定します'
+        $shortcut.Save()
+        $receipt.shortcuts += $path
     }
 
     $worker = $null
@@ -206,6 +216,17 @@ Write-Host 'DenwaMateを導入しました。' -ForegroundColor Green
 Write-Host "  起動: $(Join-Path $InstallRoot 'DenwaMate.exe')  (タスクトレイに常駐します。画面 http://127.0.0.1:$Port/ )"
 Write-Host "  停止: タスクトレイのDenwaMateで「終了」、または $(Join-Path $InstallRoot 'DenwaMate-Stop.cmd')"
 Write-Host "  削除: $(Join-Path $InstallRoot 'Uninstall.cmd')"
+# Fixed line: WSL mirrored mode and firewall rules, each explained and
+# confirmed first (one administrator confirmation). An update asks nothing.
+if (!$NoFixedLineNetwork) {
+    try {
+        . (Join-Path $InstallRoot 'FixedLineNetwork.ps1')
+        $null = Enable-DenwaMateFixedLineNetwork
+    } catch {
+        Write-Host "固定電話の通信の設定を完了できませんでした: $($_.Exception.Message)" -ForegroundColor Yellow
+        Write-Host "  あとで $(Join-Path $InstallRoot 'Enable-FixedLine.cmd') を実行できます。" -ForegroundColor Yellow
+    }
+}
 $outdated = $false
 try {
     . (Join-Path $InstallRoot 'PhoneWorker.ps1')

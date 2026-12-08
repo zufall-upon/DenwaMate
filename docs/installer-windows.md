@@ -1,8 +1,8 @@
 # Windows版インストーラー
 
-Windows側の通話worker（`tools/windows_phone/build_package.ps1` の成果物）と、WSL側の受付アプリ・Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
+WSL側の受付アプリ（固定電話＝ひかり電話のルーターの内線として受ける部分を含む）と、Windows側の通話worker（スマホ受付・おまけ。`tools/windows_phone/build_package.ps1` の成果物）、Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.2.10-windows.zip` は [GitHub Releases（v0.2.10）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.10) から入手します。
+配布zip `DenwaMate-v0.3.0-windows.zip` は [GitHub Releases（v0.3.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.0) から入手します。
 
 ## 配布物の中身
 
@@ -24,7 +24,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 前提
 
-- Windows 10/11、WSL2、**Ubuntu 26.04 (amd64) のWSLディストリビューション**（例: `wsl --install -d Ubuntu-26.04`）
+- Windows 10/11、WSL2（**固定電話の受付はWindows 11 22H2以降**。WSLのミラーモードを使うため）、**Ubuntu 26.04 (amd64) のWSLディストリビューション**（例: `wsl --install -d Ubuntu-26.04`）
 - そのディストリビューションに `python3`（3.12以上、標準で入っています）。Cコンパイラや追加パッケージは不要で、導入中にダウンロードはしません（まっさらなUbuntu 26.04で確認、下記。ただし通信を遮断した状態での確認はしていません）。Asteriskが使う共有ライブラリが足りない場合は、導入時に不足名を表示して止まります。
 - `Install.cmd` はWindows PowerShell 5.1を、それ自身のモジュール設定で起動します（PowerShell 7の端末から実行しても動きます）。
 - 導入に管理者権限は不要です。スマホ受付には開発者モードが必要で、オンにする操作は管理者が行います。Bluetoothヘッドホンのハンズフリー切替を登録する場合も、管理者の確認が1回必要です。
@@ -33,7 +33,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.2.10）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.10) から `DenwaMate-v0.2.10-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。
+[GitHub Releases（v0.3.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.0) から `DenwaMate-v0.3.0-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。導入の最後に、[固定電話の通信の許可](#fixed-line-network)を説明して確認します。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -46,7 +46,8 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 | WSL側のアプリ | `~/.local/share/denwamate/app` | `-WslAppDir` |
 | WSL側の履歴・APIキー等 | `~/.local/share/denwamate/private` | `-WslPrivateDir` |
 | 画面のポート | 8765（8766は本人専用画面用に予約） | `-Port` |
-| スタートメニュー | `DenwaMate` フォルダに起動・停止・スマホ受付を有効にする・アンインストール | `-ShortcutDirectory` / `-NoShortcuts` |
+| スタートメニュー | `DenwaMate` フォルダに起動・停止・スマホ受付を有効にする・固定電話の通信を許可する・アンインストール | `-ShortcutDirectory` / `-NoShortcuts` |
+| 固定電話の通信の許可（`.wslconfig`・ファイアウォール） | 導入の最後に説明して確認する | `-NoFixedLineNetwork`（今は確認しない） |
 | ヘッドセットのハンズフリー切替 | 使う（仕組みの登録は通話workerの登録に続けて行う） | `-DisableHeadsetSwitch`（使わず、登録もしない） |
 | 通話worker（スマホ受付）の登録 | **しない**（導入後の初回の起動で、登録するかを確認する） | `-RegisterPhoneWorker`（導入中に同じ確認をする） |
 
@@ -60,6 +61,19 @@ powershell -ExecutionPolicy Bypass -File .\Install.ps1 -Distro Ubuntu-26.04
 
 作ったものは導入先の `install.json` に記録され、WSL側の作成物には導入IDの目印を置きます。
 
+<a id="fixed-line-network"></a>
+## 固定電話（ひかり電話のルーター）の通信を許可する
+
+固定電話の受付では、ひかり電話のルーターがPCの内線（WSLの中のAsterisk）へ電話を届けます。そのため、次の2つを設定します。どちらも、内容を表示して `y` と答えたときだけ行います。導入の最後と、スタートメニューの「固定電話の通信を許可する」（導入先の `Enable-FixedLine.cmd`）から実行できます。
+
+| 設定 | 内容 | 影響と戻し方 |
+| --- | --- | --- |
+| WSLのミラーモード | `%USERPROFILE%\.wslconfig` の `[wsl2]` に `networkingMode=mirrored` の1行だけを書きます。ファイルがなければ作り、ほかの設定はそのままです。変更前の内容は `.wslconfig.denwamate-backup` に残します | このPCの**すべてのWSL**に効きます。反映にはWSLの再起動（`wsl --shutdown`）が必要で、そのとき動いているWSLはすべて止まります。再起動するかも確認します。すでにミラーモードなら何もしません |
+| ファイアウォールの許可 | Windows Defenderファイアウォールと、WSL用のHyper-Vファイアウォールに、受信の許可を追加します。UDP 5062（呼び出し）と UDP 21000〜21020（音声）だけを、**ルーターと同じネットワーク**（既定のゲートウェイがある家庭内ネットワーク、例：`192.168.1.0/24`）からだけ許可します。規則名は `DenwaMate-FixedLine-` で始まります | 管理者の確認が**1回**出ます。家庭内ネットワークが見つからないときは追加せず、あとで実行するよう案内します |
+
+何をしたかは `%LOCALAPPDATA%\DenwaMate\fixed-line-network.json` に記録します。更新ではこの記録を引き継ぎ、もう一度は確認しません。削除のときは、この記録にある項目だけを戻します（下記）。
+
+受付画面では、「着信の相手」で「固定電話（ひかり電話のルーター）」を選び、ルーターの設定（アドレス・内線番号・ユーザID・パスワード）を入れます。ルーター側の設定は[README](../README.md#固定電話で受けるための準備)を参照してください。
 ## スマホ受付を有効にする
 
 通話workerのパッケージには署名がないため、登録には開発者モードが必要です。
@@ -124,7 +138,11 @@ Bluetoothヘッドホンがハンズフリー（HFP）で接続されている�
 
 ## AI受付がエラーで止まった場合
 
-AI受付がエラーで止まっても、DenwaMateは**電話を切りません**（`v0.2.2` までと同じ動きです。`v0.2.3`〜`v0.2.5` にあった「エラー時に切る」動作はやめました）。通話workerは、その受付の通話が終わったか続いているかを確かめて知らせるだけです。
+AI受付がエラーで止まっても、DenwaMateは**電話を切りません**。
+
+固定電話の場合：AIを止めたまま通話を保持し、受付画面に「AIが止まりました（電話はつながったままです）」と表示します。「受話器に回す」で家の電話機に回すか、「電話を切る」で終えられます。相手が切ると待受に戻ります。待受を止めた場合も、通話中の電話は相手か本人が終えるまで切りません。DenwaMateが切るのは、AIが締めの案内をして終えたときと、本人が「会話を終える」「電話を切る」を押したときだけです。
+
+スマホの場合：（`v0.2.2` までと同じ動きです。`v0.2.3`〜`v0.2.5` にあった「エラー時に切る」動作はやめました）。通話workerは、その受付の通話が終わったか続いているかを確かめて知らせるだけです。
 
 | 画面と受付履歴の表示 | 意味 |
 | --- | --- |
@@ -170,7 +188,8 @@ AI受付がエラーで止まっても、DenwaMateは**電話を切りません*
 
 - 通話中は削除しません。先に停止を確認し、タスクトレイの常駐が終わらない場合や停止を確認できない場合は削除しません。
 - `install.json` に記録したファイル・ショートカット、この導入のログ、WSL側のアプリとこの導入で作ったPython環境・ランタイムだけを削除します。記録にないものは残して表示します。
-- 履歴とAPIキー（WSL側のデータ置き場）は残します。消す場合は端末で `Uninstall.cmd -RemoveUserData`（この導入で作ったデータ置き場だけが対象。この場合はコマンドの窓で実行します）。
+- 固定電話の通信の許可は、[記録](#fixed-line-network)にある項目だけを戻します。`.wslconfig` はDenwaMateが書いた1行だけを元に戻し（導入後に本人が値を変えていた場合はそのまま）、ファイアウォールは `DenwaMate-FixedLine-` の規則だけを削除します（管理者の確認が1回出ます）。更新（`-KeepPhoneWorker`）では戻しません。
+- 履歴とAPIキー（WSL側のデータ置き場）は残します。固定電話の設定（ルーターのアドレス・内線・パスワード）も同じデータ置き場に残ります。消す場合は端末で `Uninstall.cmd -RemoveUserData`（この導入で作ったデータ置き場だけが対象。この場合はコマンドの窓で実行します）。
 - 通話workerは、この導入で登録した場合（「スマホ受付を有効にする」または `-RegisterPhoneWorker`）だけ登録を解除し、その登録に使っていた `%LOCALAPPDATA%\DenwaMate\PhoneWorker` のフォルダも消します。別の場所の登録は残して表示します。`-RemoveUserData` を付けない削除では、通話workerがPC内に持つ記録は残します。
 - 更新に使う `-KeepPhoneWorker` を付けると、導入先の外の登録は残します（導入先の中にある `v0.2.9` までの登録は、ファイルが消えるため解除します）。
 - 導入先の中で登録していた場合にWindowsが作る隠しフォルダ `windows-phone\microsoft.system.package.metadata` は、登録がなくなっていれば消します（`v0.2.9` まではこれが残り、導入先が消えずに更新が止まりました）。
@@ -227,7 +246,13 @@ pwsh -File installer\windows\Build-WindowsInstaller.ps1 -OutputDirectory <新し
 
 本物の通話workerを使った待受、実際の着信、有料のAI接続は確認していません。
 
+## 確認済みの範囲（v0.3.0、固定電話）
+
+- 机上（模擬ルーター・実Asterisk、課金なし）：内線の登録とその確認（登録できた・断られた・返事なし）、待受のまま3回続けてAIが応答、本人が先に出た場合（ルーターが呼び出しを取り消す・取り消さない）、設定秒数後のAI応答、登録の更新とルーター停止からの登録し直し、受話器に回す（成功・無応答・話中・取消）、AIエラー時とAI起動失敗時に電話を保持すること。`tools/check_fixed_line.py`。
+- `.wslconfig` の書き換えと戻し、ファイアウォール規則の追加と削除：一時的な偽のHOMEと偽のコマンドで確認（`tools/windows_phone/check_fixed_line_network.ps1`）。このPCの `.wslconfig`・ファイアウォールは変えていません。
 ## 未確認・未対応
+
+- 固定電話：実際のひかり電話のルーターでの登録・着信・受話器への交代（PR-500KIを含む）。ルーターが、本人が先に出たときにPCの呼び出しを取り消すか。Hyper-Vファイアウォール規則のポート範囲指定と、ミラーモードでの実際の受信。
 
 - 通信を遮断した状態（オフライン）での導入
 - エクスプローラーからのダブルクリックでの実行、既定のスタートメニューに登録した項目からの起動

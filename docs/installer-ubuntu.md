@@ -1,6 +1,6 @@
 # DenwaMate Ubuntu (Kubuntu) インストーラー
 
-更新日: 2026-12-03。対象: Ubuntu 26.04 系 (Kubuntu 含む) の**一般ユーザー**。
+更新日: 2026-12-08（v0.3.0：固定電話の受付を追加）。対象: Ubuntu 26.04 系 (Kubuntu 含む) の**一般ユーザー**。
 `installer/ubuntu/install.sh` / `installer/ubuntu/uninstall.sh` と、
 `denwamate-start` / `denwamate-stop` で導入・起動・停止・削除する。
 
@@ -27,15 +27,15 @@
 
 ## 1. 導入
 
-[GitHub Releases（v0.2.18）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.2.18) から `DenwaMate-v0.2.18-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
+[GitHub Releases（v0.3.0）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.0) から `DenwaMate-v0.3.0-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
 
 ```sh
-tar -xzf DenwaMate-v0.2.18-ubuntu.tar.gz
-sh DenwaMate-v0.2.18/installer/ubuntu/install.sh
+tar -xzf DenwaMate-v0.3.0-ubuntu.tar.gz
+sh DenwaMate-v0.3.0/installer/ubuntu/install.sh
 ~/.local/share/denwamate/app/bin/denwamate-start --open
 ```
 
-初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.2.18` フォルダです。
+初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.3.0` フォルダです。
 
 既定:
 
@@ -54,13 +54,23 @@ sh installer/ubuntu/install.sh \
     --private /path/to/denwamate/private \  # 私的データ (DENWAMATE_PRIVATE)
     --port 8795 \                           # 起動ポート (1-65535; 既定8765)
     --browser firefox \                     # 画面を開くブラウザ (既定: xdg-open = 既定ブラウザ)
-    --no-desktop-entry                      # desktop entry を作らない
+    --no-desktop-entry \                    # desktop entry を作らない
+    --no-firewall                           # 固定電話用のufw許可を今は確認しない
 #  --prefix=DIR / --private=DIR / --port=N  の = 形式も可。-h/--help
 ```
 
 `XDG_DATA_HOME` を設定すると、apps dir (`applications`) もその下を使う。`--prefix`/`--private`
 は絶対パス(相対は現在のdirから絶対化。`..` を含むpathは拒否)。`--port` は数値のみ。
 
+### 固定電話（ひかり電話のルーター）で受ける
+
+Ubuntu版は、WSLなしで固定電話の受付ができます。PCを、ひかり電話のルーターのIP端末の内線（例：内線3）として登録し、ルーターが家の電話機と一緒に鳴らした着信に、設定した秒数のあと応答します。ルーター側の設定は[README](../README.md#固定電話で受けるための準備)、受付画面での設定は「着信の相手」で「固定電話（ひかり電話のルーター）」を選びます。
+
+- 使う通信：UDP 5062（呼び出し）と UDP 21000〜21020（音声）。PCとルーターが同じ家庭内ネットワークにあることが必要です。
+- **ufwが有効な場合だけ**、導入の最後に、ルーターのネットワーク（既定経路のインタフェースの家庭内ネットワーク、例：`192.168.1.0/24`）からこの2つを許可する規則を表示し、`y` と答えたときだけ `sudo ufw allow ...` で追加します。ufwが無効なら何もしません。端末から実行していないときは、あとで実行するコマンドを表示します：
+  `sh <app>/installer/ubuntu/fixed-line-firewall.sh offer ~/.local/share/denwamate/fixed-line-firewall.rules`
+- 追加した規則は `${XDG_DATA_HOME:-~/.local/share}/denwamate/fixed-line-firewall.rules` に記録します（導入先の外なので、更新しても残ります）。
+- 実際のルーターでの動作は未確認です（模擬ルーターでの机上確認のみ）。
 ### 導入時にすること
 
 - 途中で失敗した場合や Ctrl+C で中断した場合は、**この回に作ったもの(導入先・新規の私的領域・Python環境・desktop entry)だけを自動で取り消す**。原因を直してそのまま再実行できる。既存の内容は消さない。
@@ -200,6 +210,7 @@ Kubuntu 26.04 の Plasma(Wayland)セッションで、隔離ディレクトリ(`
 sh /path/to/DenwaMate/installer/ubuntu/uninstall.sh \
     --prefix <app>            # install.json のある導入先。既定 ${XDG_DATA_HOME:-~/.local/share}/denwamate/app
     [--remove-private-data]   # 既定はOFF。私的データを消すのはこのときだけ
+    [--keep-firewall]         # 更新用。固定電話のufw規則を残す
 ```
 
 1. `denwamate-stop` で**自分の起動分だけ停止**。停止を確認できなければ**何も削除せず中止**する。
@@ -212,7 +223,7 @@ sh /path/to/DenwaMate/installer/ubuntu/uninstall.sh \
    transcript、`runs`, `logs`, 自分で用意した `$DENWAMATE_PRIVATE/.sortie-env/runtime`, `downloads`, `<private>` 自体。
    **`--remove-private-data` のときだけ `<private>` 全体を削除**(明示)。ただし導入前から存在した `<private>` は削除しない。
 4. **受領記録に無いもの・他人のものには触れない。** 安全のため `/`, `$HOME`, `""` を削除対象にしない。
-5. `python3` で `install.json` を読む。**sudo不要。**
+5. `python3` で `install.json` を読む。固定電話のufw規則を導入時に追加していた場合だけ、記録にある規則を `sudo ufw delete allow ...` で削除する（`--keep-firewall` のときは残す）。それ以外は**sudo不要。**
 
 ## 7. 非課金チェック & 検証 (実測)
 
@@ -269,7 +280,8 @@ DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools
 
 ### Ubuntu単体で使える(このPoCの範囲・非課金・ローカル)
 
-- **sudo不要・システム変更なしのユーザー導入/削除**(本インストーラー。実測)。
+- **固定電話（ひかり電話のルーター）の受付**（v0.3.0。WSL不要。模擬ルーター＋実Asteriskで机上確認: `tools/check_fixed_line.py`。実ルーターは未確認）。
+- **sudo不要・システム変更なしのユーザー導入/削除**(本インストーラー。実測。固定電話用のufw許可だけは、本人が `y` と答えたときにsudoを使う)。
 - **ループバックのブラウザ受付コンソール** `http://127.0.0.1:<port>/`、`GET /`→**200**、Japanese web UI(`web/`)、
   リアルタイムWS制御、受付状態、transcript、readiness、有人交代操作の**UI**(コンソール上。実測 HTTP200)。
 - **非課金mock transport**(既定 `mock`/`memory`/`websocket` 合成)、**合成fixture**(`fixtures/`、合成SIP、合成PCM)、

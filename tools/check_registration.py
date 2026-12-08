@@ -23,8 +23,14 @@ def field(message, name):
 
 
 class Registrar:
-    def __init__(self, password="fixture-password", answer_bye=False, address="127.0.0.1"):
+    def __init__(self, password="fixture-password", answer_bye=False, address="127.0.0.1", users=None):
         self.password = password
+        # Additional registering users (e.g. a second IP extension); their
+        # contacts are kept apart from the main fixture-user contact.
+        self.users = {"fixture-user": password, **(users or {})}
+        self.other_contacts = {}
+        # Called for any non-REGISTER request; returning True consumes it.
+        self.on_request = None
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.sock.bind((address, 0)); self.sock.settimeout(0.1)
         self.address = address
@@ -47,10 +53,12 @@ class Registrar:
         for key, quoted, bare in re.findall(r'(\w+)=(?:"([^"]*)"|([^,\s]+))', auth):
             values[key] = quoted or bare
         def md5(value): return hashlib.md5(value.encode()).hexdigest()
-        if values.get("username") != "fixture-user" or values.get("realm") != "fixture-realm" or values.get("nonce") != "fixture-nonce":
+        user = values.get("username")
+        if user not in self.users or values.get("realm") != "fixture-realm" or values.get("nonce") != "fixture-nonce":
             return False
-        ha1 = md5(f"fixture-user:fixture-realm:{self.password}")
-        ha2 = md5("REGISTER:" + values.get("uri", ""))
+        password = self.password if user == "fixture-user" else self.users[user]
+        ha1 = md5(f"{user}:fixture-realm:{password}")
+        ha2 = md5(request.split(" ", 1)[0] + ":" + values.get("uri", ""))
         if values.get("qop") == "auth":
             expected = md5(f'{ha1}:fixture-nonce:{values.get("nc", "")}:{values.get("cnonce", "")}:auth:{ha2}')
         else:
@@ -76,6 +84,8 @@ class Registrar:
             if request.startswith("SIP/2.0"):
                 self.responses.put(request); continue
             if not request.startswith("REGISTER "):
+                if self.on_request is not None and self.on_request(request, address):
+                    continue
                 if self.answer_bye and request.startswith("BYE "):
                     self.reply(request, address, "200 OK")
                     self.requests.put_nowait(request)
@@ -92,7 +102,10 @@ class Registrar:
                 self.last_register = request
                 expires = int(field(request, "Expires") or "15")
                 contact = field(request, "Contact")
-                if expires == 0:
+                user = re.search(r'username="([^"]*)"', field(request, "Authorization"))
+                if user and user.group(1) != "fixture-user":
+                    self.other_contacts[user.group(1)] = None if expires == 0 else contact
+                elif expires == 0:
                     self.unregistered += 1
                 else:
                     self.accepted += 1

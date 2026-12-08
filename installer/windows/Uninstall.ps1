@@ -32,6 +32,17 @@ if ((Get-TrayProcess).Count) {
     exit 1
 }
 
+# Fixed line: an update (-KeepPhoneWorker) keeps the network settings for the
+# next version; a removal reverts DenwaMate's .wslconfig line and removes its
+# firewall rules (one administrator confirmation).
+$network = Join-Path $root 'FixedLineNetwork.ps1'
+if (!$KeepPhoneWorker -and (Test-Path -LiteralPath $network)) {
+    try {
+        . $network
+        $null = Disable-DenwaMateFixedLineNetwork
+    } catch { Write-Host "固定電話の通信の設定を元に戻せませんでした: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
+
 if ($r.headset_switch_installed) {
     if (!(Remove-DenwaMateHeadsetSwitch -Receipt $r -InstallRoot $root)) {
         Write-Host 'ヘッドセット切替を削除できないため、削除を中止しました。管理者の確認を許可して、もう一度実行してください。' -ForegroundColor Red

@@ -25,6 +25,9 @@ class RegistrationProfile:
     client_port: int | None = None
     sip_port: int | None = None
     rtp_port: int | None = None
+    # Long-running fixed-line standby: keep retrying after a gateway or
+    # network restart instead of the fail-fast desk-check behaviour.
+    standby_retry: bool = False
 
     @staticmethod
     def _host(value):
@@ -80,6 +83,8 @@ class RegistrationProfile:
         if self.rtp_port is not None and (type(self.rtp_port) is not int or
                 not 2 <= self.rtp_port <= 65514 or self.rtp_port % 2):
             raise ValueError("invalid explicit RTP range start")
+        if type(self.standby_retry) is not bool:
+            raise ValueError("invalid registration retry mode")
 
 
 def configure_network(run, sip_port, profile):
@@ -147,7 +152,12 @@ contact_user=100
 outbound_auth=synthetic-auth
 expiration={profile.expiration}
 max_random_initial_delay=0
-max_retries=0
+""" + ("""retry_interval=20
+max_retries=1000000
+forbidden_retry_interval=60
+fatal_retry_interval=60
+auth_rejection_permanent=no
+""" if profile.standby_retry else """max_retries=0
 forbidden_retry_interval=0
-""")
+"""))
     (run / "etc/pjsip.conf").chmod(0o600)

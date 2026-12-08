@@ -282,14 +282,19 @@ def exercise(phone, demo, check_limit):
                 print("Firefoxで「受付」の手順を進めて待受を始めてください（代弁は通話中にいつでも使えます）。架空の着信が1件入ります。", flush=True)
             else:
                 # The setup wizard: one screen per decision, explicit phone consent.
-                wizard_step(driver, "1/5", "電話に出るAIを選ぶ")
+                # v0.3.0: the fixed line is the main choice; this run uses the smartphone.
+                wizard_step(driver, "1/6", "着信の相手を選ぶ")
+                assert driver.js("return document.querySelector('#wizard-line-fixed').checked")
+                click("wizard-line-smartphone")
                 click("wizard-next")
-                wizard_step(driver, "2/5", "AIのキーを入れる")
+                wizard_step(driver, "2/6", "電話に出るAIを選ぶ")
+                click("wizard-next")
+                wizard_step(driver, "3/6", "AIのキーを入れる")
                 assert "保存済み" in driver.text("#wizard-key-state")
                 click("wizard-next")
-                wizard_step(driver, "3/5", "スマホの着信を受けられるか確認する")
+                wizard_step(driver, "4/6", "スマホの着信を受けられるか確認する")
                 click("wizard-next")
-                wizard_step(driver, "4/5", "同意と料金の確認")
+                wizard_step(driver, "5/6", "同意と料金の確認")
                 consent = driver.text("#wizard-step-consent")
                 assert "電話専用の同意" in consent and "OpenAI（Live）へ送ります" in consent and "利用料がかかります" in consent
                 # v0.2.18: the standby's consent covers what a proxy instruction sends and costs.
@@ -302,7 +307,7 @@ def exercise(phone, demo, check_limit):
                 assert server.setup.thread is None
                 click("wizard-consent")
                 click("wizard-next")
-                wizard_step(driver, "5/5", "待受を始める")
+                wizard_step(driver, "6/6", "待受を始める")
                 # Nothing to choose beforehand: the proxy is offered during every AI call.
                 assert driver.js("return !document.querySelector('#wizard-advanced').open && !document.querySelector('#wizard-proxy')")
                 assert "通話中にいつでも使えます" in driver.text("#wizard-summary-proxy")

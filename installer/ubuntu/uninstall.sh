@@ -13,6 +13,7 @@ PROG=${0##*/}
 XDG_DATA_HOME=${XDG_DATA_HOME:-"$HOME/.local/share"}
 PREFIX=
 REMOVE_PRIVATE=0
+KEEP_FIREWALL=0
 
 usage() {
     cat <<EOF
@@ -26,6 +27,8 @@ Options:
   --remove-private-data  Also delete the private data directory recorded in
                          the receipt (reception history, API keys, ...).
                          Off by default: private data is kept.
+  --keep-firewall        Keep the fixed-line ufw rules (for an update). By
+                         default the rules DenwaMate added are removed (sudo).
   -h, --help             Show this help
 
 Only artifacts listed in the install.json receipt are removed. Unrecorded
@@ -40,6 +43,7 @@ while [ $# -gt 0 ]; do
                     PREFIX=$2; shift 2 ;;
         --prefix=*) PREFIX=${1#--prefix=}; shift ;;
         --remove-private-data) REMOVE_PRIVATE=1; shift ;;
+        --keep-firewall) KEEP_FIREWALL=1; shift ;;
         -h|--help)  usage; exit 0 ;;
         *)          echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -74,6 +78,22 @@ if [ -x "$STOP" ]; then
     "$STOP" || die "could not confirm DenwaMate stopped; nothing was removed"
 elif [ -n "$PRIVATE" ] && [ -f "$PRIVATE/denwamate.pid" ]; then
     die "denwamate-stop is missing but a pid file exists; stop DenwaMate first, nothing was removed"
+fi
+
+# ---------------------------------------------------------------------------
+# 1b) Fixed line: remove exactly the ufw rules DenwaMate added (recorded
+#     outside the app, so an update with --keep-firewall keeps them).
+# ---------------------------------------------------------------------------
+FIREWALL_RECORD="$XDG_DATA_HOME/denwamate/fixed-line-firewall.rules"
+FIREWALL_SCRIPT="$PREFIX/installer/ubuntu/fixed-line-firewall.sh"
+[ -f "$FIREWALL_SCRIPT" ] || FIREWALL_SCRIPT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/fixed-line-firewall.sh"
+if [ "$KEEP_FIREWALL" -eq 0 ] && [ -s "$FIREWALL_RECORD" ]; then
+    if [ -f "$FIREWALL_SCRIPT" ]; then
+        sh "$FIREWALL_SCRIPT" remove "$FIREWALL_RECORD" ||
+            echo "$PROG: warning: some fixed-line firewall rules remain (listed in $FIREWALL_RECORD)" >&2
+    else
+        echo "$PROG: warning: fixed-line firewall rules remain (listed in $FIREWALL_RECORD)" >&2
+    fi
 fi
 
 # ---------------------------------------------------------------------------

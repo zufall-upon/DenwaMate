@@ -21,7 +21,7 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
     return script.slice(start, end + 3);
   };
   const context = vm.createContext({Object, setupPhase: "stopping", setupResult: null, setupToken: "t", setupFailure: false,
-    phoneNormal: () => true, phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null,
+    phoneNormal: () => true, fixedSelected: () => false, fixedLine: null, phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null,
     phoneLastSkip: null, phoneHangup: {result: "left-connected", recorded: null}});
   vm.runInContext(part("phoneHangupText") + part("phoneStatusView"), context);
   const shown = vm.runInContext("phoneStatusView()", context);
@@ -35,6 +35,29 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   console.log("PASS: a failed phone reception says the call is still connected.");
 }
 
+// v0.3.0 fixed line: a call kept after the AI stopped and a call on the house
+// phone are named as such, with the person's next step.
+{
+  const part = name => {
+    const start = script.indexOf(`\nfunction ${name}(`), end = script.indexOf("\n}\n", start);
+    assert(start >= 0 && end > start, name);
+    return script.slice(start, end + 3);
+  };
+  const fixedLine = {active: true, status: {state: "hold"}, call: {state: "idle", available: true, hold: true}};
+  const context = vm.createContext({Object, setupPhase: "running", setupResult: null, setupToken: "t", setupFailure: false,
+    phoneNormal: () => true, fixedSelected: () => true, fixedLine, phoneCall: null, phoneLastCall: null,
+    phoneWaiting: false, phoneRouteCan: null, phoneLastSkip: null, phoneHangup: null});
+  vm.runInContext(part("phoneHangupText") + part("phoneStatusView"), context);
+  let shown = vm.runInContext("phoneStatusView()", context);
+  assert.equal(shown.title, "AIが止まりました（電話はつながったままです）");
+  assert.match(shown.next, /受話器に回す/);
+  assert.match(shown.next, /電話を切る/);
+  fixedLine.status.state = "handset";
+  assert.equal(vm.runInContext("phoneStatusView().title", context), "受話器で通話中です");
+  fixedLine.status.state = "call"; fixedLine.call = {state: "calling", available: true, hold: false};
+  assert.equal(vm.runInContext("phoneStatusView().title", context), "受話器を呼び出しています");
+  console.log("PASS: fixed line names a kept call, a ringing house phone and a house-phone call.");
+}
 // 12/07 real call: the call ended and was saved, but this PC could not confirm
 // every cleanup step. That is an ordinary end for the person; the facts that
 // could not be confirmed stay in the details, with where the caller's audio went.
@@ -53,7 +76,7 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   const context = vm.createContext({Object, Math, Number, setupPhase: "finished", setupToken: "t", setupFailure: false,
     setupResult: {reason: "cleanup-unconfirmed", finalization: "unconfirmed", channel_end_confirmed: true,
       owned_pbx_stopped: true, history_saved: true, phone_call_ended: true},
-    phoneNormal: () => true, phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null,
+    phoneNormal: () => true, fixedSelected: () => false, fixedLine: null, phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null,
     phoneLastSkip: null, phoneHangup: null, phoneSessionError: null, phoneLastMedia: null, phoneLastAudio: audio,
     phoneLastOutcome: {media_step: "stream", media_status: "authorization-stopped", media_error: 1223, elapsed_ms: 88828,
       reads: 2588, writes: 2406, samples: 1242240, seen: 3},

@@ -1,5 +1,6 @@
 #!/bin/sh
-# DenwaMate Ubuntu/Kubuntu user-space installer. No sudo, no system changes.
+# DenwaMate Ubuntu/Kubuntu user-space installer. No system changes, except the
+# fixed-line ufw rules that are added with sudo only after the person agrees.
 #
 # Installs a clean copy of this repository (git-archive equivalent) into a
 # per-user prefix, prepares a private Python virtualenv with websockets 15.0.1
@@ -24,6 +25,7 @@ PRIVATE=
 PORT=8765
 DESKTOP=1
 BROWSER=
+FIREWALL=1
 
 usage() {
     cat <<EOF
@@ -41,6 +43,8 @@ Options:
                       desktop entry (default: xdg-open, the desktop default)
   --no-desktop-entry  Do not create a .desktop entry in
                       ${XDG_DATA_HOME}/applications
+  --no-firewall       Do not offer the fixed-line ufw rules now (they can be
+                      added later with installer/ubuntu/fixed-line-firewall.sh)
   -h, --help          Show this help
 
 The Python environment is prepared with
@@ -69,6 +73,7 @@ while [ $# -gt 0 ]; do
                          BROWSER=$2; shift 2 ;;
         --browser=*)     BROWSER=${1#--browser=}; shift ;;
         --no-desktop-entry) DESKTOP=0; shift ;;
+        --no-firewall)   FIREWALL=0; shift ;;
         -h|--help)       usage; exit 0 ;;
         *)               echo "$PROG: unknown option: $1" >&2; usage >&2; exit 2 ;;
     esac
@@ -407,4 +412,22 @@ echo "  stop:     $BINDIR/denwamate-stop"
 echo "Private data under --private is kept; uninstall with installer/ubuntu/uninstall.sh."
 if [ "$DESKTOP" -eq 1 ]; then
     echo "  desktop entry: $DESKTOP_FILE"
+fi
+
+# ---------------------------------------------------------------------------
+# Fixed line (Hikari Denwa router): when ufw is enabled, offer to open the
+# call ports for the router's local subnet only. sudo only after "y". The
+# record lives outside the app so that an update keeps it.
+# ---------------------------------------------------------------------------
+FIREWALL_RECORD="$XDG_DATA_HOME/denwamate/fixed-line-firewall.rules"
+if [ "$FIREWALL" -eq 1 ] && [ "$(sh "$SELF_DIR/fixed-line-firewall.sh" status)" = enabled ] && [ ! -s "$FIREWALL_RECORD" ]; then
+    echo ""
+    if [ -t 0 ]; then
+        mkdir -p "$XDG_DATA_HOME/denwamate"
+        sh "$SELF_DIR/fixed-line-firewall.sh" offer "$FIREWALL_RECORD" ||
+            echo "$PROG: warning: the fixed-line firewall rules were not added" >&2
+    else
+        echo "ufw is enabled. For the fixed line, run later:"
+        echo "  sh $PREFIX/installer/ubuntu/fixed-line-firewall.sh offer $FIREWALL_RECORD"
+    fi
 fi
