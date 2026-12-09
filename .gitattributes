@@ -1,3 +1,0 @@
-# Windows scripts are committed with CRLF line endings.
-*.ps1 whitespace=cr-at-eol
-*.cmd whitespace=cr-at-eol
