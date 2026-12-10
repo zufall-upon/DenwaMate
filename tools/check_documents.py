@@ -220,6 +220,8 @@ allowed = EXPECTED | {
     "tools/dots_isolated_launcher.py", "tools/media_diagnostics.py",
     "tools/make_windows_bundle.py", "tools/start_wsl_poc.sh", "tools/budget_transfer.py", "tools/plan_browser_trial.py", "tools/private_browser_short_trial.py",
     "web/index.html", "web/app.js", "web/audio-worklet.js", "web/style.css",
+    # アイコンの元ファイルと、make_icons.pyがそこから作るアイコン
+    "docs/images/denwamate-icon.png", "web/favicon.ico", "web/apple-touch-icon.png", "installer/ubuntu/denwamate.png",
     "docs/images/poc-desktop.png", "docs/images/poc-narrow.png",
     "docs/images/denwamate-banner.svg", "docs/images/denwamate-stack.svg", "docs/images/denwamate-hero.jpg", "docs/images/denwamate-history.png", "docs/images/denwamate-meeting.svg", "docs/images/denwamate-message.svg", "docs/images/denwamate-proxy-screen.jpg",
     "docs/images/poc-320.png", "docs/images/poc-speech-ended.png", "docs/images/poc-incoming.png",
@@ -247,7 +249,7 @@ allowed = EXPECTED | {
     "tools/windows_update/DenwaMate.cmd", "tools/windows_update/check_update.ps1",
     # Windowsのタスクトレイ常駐
     "tools/windows_tray/DenwaMateTray.cs", "tools/windows_tray/app.manifest", "tools/windows_tray/build_tray.ps1",
-    "tools/windows_tray/denwamate.ico", "tools/windows_tray/denwamate-icon-original.png",
+    "tools/windows_tray/denwamate.ico",
     "tools/windows_tray/make_icons.py", "tools/windows_tray/check_notice.ps1",
     "tools/windows_phone/headset_switch.ps1", "tools/windows_phone/headset_switch.py", "tools/windows_phone/install_headset_switch.ps1",
     "tools/windows_phone/lifecycle_peer.cpp", "tools/windows_phone/media.hpp", "tools/windows_phone/media_selftest.cpp",

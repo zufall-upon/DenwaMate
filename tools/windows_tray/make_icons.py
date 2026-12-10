@@ -1,25 +1,32 @@
-# Regenerate the DenwaMate icons from the original artwork.
+# Regenerate every DenwaMate icon from the one original artwork.
 #   python make_icons.py        (needs Pillow; only resampling, the artwork is unchanged)
+#
+# The artwork (docs/images/denwamate-icon.png) is used whole: it is neither
+# redrawn nor cropped. Small sizes get a light unsharp mask only. The same
+# artwork and Pillow version always give the same bytes (no timestamps).
 import io
 import struct
 from pathlib import Path
 from PIL import Image, ImageFilter
 
 HERE = Path(__file__).resolve().parent
-ART = HERE / "denwamate-icon-original.png"
+ROOT = HERE.parents[1]
+ART = ROOT / "docs" / "images" / "denwamate-icon.png"
 ASSETS = HERE.parent / "windows_phone" / "Assets"
+# Windows: tray, windows, DenwaMate.exe and its shortcuts (one .ico file).
 ICON_SIZES = (16, 20, 24, 32, 40, 48, 64, 256)
+# The reception screen's favicon.
+FAVICON_SIZES = (16, 32, 48)
 # Small sizes lose their edges to resampling: a light unsharp mask only there.
 SHARPEN = {16: 90, 20: 80, 24: 65, 32: 45, 40: 30, 44: 25, 48: 20, 50: 20}
 
 
 def artwork():
-    image = Image.open(ART).convert("RGBA")
-    # Trim only the transparent margin (ignoring near-invisible specks).
-    left, top, right, bottom = image.getchannel("A").point(lambda a: 255 if a > 8 else 0).getbbox()
-    side = round(max(right - left, bottom - top) * 1.02)
-    x, y = (left + right - side) // 2, (top + bottom - side) // 2
-    return image.crop((x, y, x + side, y + side))
+    image = Image.open(ART)
+    image.load()
+    if image.size[0] != image.size[1]:
+        raise ValueError("the icon artwork must be square")
+    return image.convert("RGBA")
 
 
 def scaled(image, size):
@@ -51,18 +58,30 @@ def dib(image):
     return header + pixels + bytes(mask)
 
 
-def main():
-    image = artwork()
-    entries = [(size, png(scaled(image, size)) if size == 256 else dib(scaled(image, size)))
-               for size in ICON_SIZES]
+def ico(image, sizes):
+    entries = [(size, png(scaled(image, size)) if size == 256 else dib(scaled(image, size))) for size in sizes]
     offset = 6 + 16 * len(entries)
     table, body = b"", b""
     for size, data in entries:
         table += struct.pack("<BBBBHHII", size % 256, size % 256, 0, 0, 1, 32, len(data), offset + len(body))
         body += data
-    (HERE / "denwamate.ico").write_bytes(struct.pack("<HHH", 0, 1, len(entries)) + table + body)
+    return struct.pack("<HHH", 0, 1, len(entries)) + table + body
+
+
+def outputs(image):
+    """Every generated file, relative to the repository root."""
+    files = {"tools/windows_tray/denwamate.ico": ico(image, ICON_SIZES),
+             "web/favicon.ico": ico(image, FAVICON_SIZES),
+             "web/apple-touch-icon.png": png(scaled(image, 180)),
+             "installer/ubuntu/denwamate.png": png(scaled(image, 256))}
     for name, size in (("Logo44", 44), ("StoreLogo", 50), ("Logo150", 150)):
-        (ASSETS / (name + ".png")).write_bytes(png(scaled(image, size)))
+        files[f"tools/windows_phone/Assets/{name}.png"] = png(scaled(image, size))
+    return files
+
+
+def main():
+    for name, data in outputs(artwork()).items():
+        (ROOT / name).write_bytes(data)
 
 
 if __name__ == "__main__":

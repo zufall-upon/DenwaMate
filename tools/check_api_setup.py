@@ -5520,6 +5520,27 @@ if __name__ == "__main__":
                     thread.join(3)
                     self.assertFalse(thread.is_alive())
 
+        def test_reception_screen_icons_are_served_and_linked(self):
+            """favicon.ico and apple-touch-icon.png come from make_icons.py and are linked by the page."""
+            port = app.lab.reserve_port(socket.SOCK_STREAM)
+            with app.run_server(self.mock_console(), port, setup_key_store=self.store,
+                                setup_history_store=ReceptionHistory(self.root / 'icon-history')) as server:
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    page = urlopen(f'http://127.0.0.1:{port}/', timeout=3).read().decode()
+                    self.assertIn('<link rel="icon" href="/favicon.ico"', page)
+                    self.assertIn('<link rel="apple-touch-icon" href="/apple-touch-icon.png">', page)
+                    for path, mime, head in (('/favicon.ico', 'image/x-icon', b'\0\0\1\0\3\0'),
+                                             ('/apple-touch-icon.png', 'image/png', b'\x89PNG\r\n\x1a\n')):
+                        with urlopen(f'http://127.0.0.1:{port}{path}', timeout=3) as response:
+                            body = response.read()
+                            self.assertEqual(response.headers['Content-Type'], mime)
+                            self.assertEqual(response.headers['X-Content-Type-Options'], 'nosniff')
+                        self.assertTrue(body.startswith(head), path)
+                        self.assertEqual(body, (app.WEB / path[1:]).read_bytes())
+                finally:
+                    server.shutdown(); thread.join(3); self.assertFalse(thread.is_alive())
         def test_existing_projection_and_capability_checks(self):
             capability_checks(self)
             projection_and_thread_failure_checks(self)

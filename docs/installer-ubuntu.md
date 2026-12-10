@@ -1,6 +1,6 @@
 # DenwaMate Ubuntu (Kubuntu) インストーラー
 
-更新日: 2026-12-08（v0.3.1：固定電話の受付を追加）。対象: Ubuntu 26.04 系 (Kubuntu 含む) の**一般ユーザー**。
+更新日: 2026-12-10（v0.3.0：固定電話の受付を追加。v0.3.2：desktop entry にアイコン）。対象: Ubuntu 26.04 系 (Kubuntu 含む) の**一般ユーザー**。
 `installer/ubuntu/install.sh` / `installer/ubuntu/uninstall.sh` と、
 `denwamate-start` / `denwamate-stop` で導入・起動・停止・削除する。
 
@@ -27,15 +27,15 @@
 
 ## 1. 導入
 
-[GitHub Releases（v0.3.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.1) から `DenwaMate-v0.3.1-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
+[GitHub Releases（v0.3.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.2) から `DenwaMate-v0.3.2-ubuntu.tar.gz` をダウンロードし、展開して導入スクリプトを実行します。
 
 ```sh
-tar -xzf DenwaMate-v0.3.1-ubuntu.tar.gz
-sh DenwaMate-v0.3.1/installer/ubuntu/install.sh
+tar -xzf DenwaMate-v0.3.2-ubuntu.tar.gz
+sh DenwaMate-v0.3.2/installer/ubuntu/install.sh
 ~/.local/share/denwamate/app/bin/denwamate-start --open
 ```
 
-初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.3.1` フォルダです。
+初回の起動では固定版のRustとAsteriskを取得するため、ネットワークとaptの取得元が必要です（§4）。以下の `/path/to/DenwaMate` は展開した `DenwaMate-v0.3.2` フォルダです。
 
 既定:
 
@@ -190,6 +190,7 @@ DENWAMATE_PRIVATE=<app.../private> sh <app>/tools/setup_poc.sh
 - `--no-desktop-entry` が無ければ `${XDG_DATA_HOME:-$HOME/.local/share}/applications/denwamate.desktop` を作る(既存なら上書きせず停止。`update-desktop-database` はあれば実行)。
 - `Exec=<app>/bin/denwamate-start --open`: メニューから選ぶと受付を起動し、画面が応答したらブラウザで `http://127.0.0.1:<port>/` を開く。すでに起動中なら画面を開くだけ。**電話の着信待受を自動で始める意味ではない**。
 - 使うブラウザは `install.sh --browser CMD` で選べる(既定は `xdg-open`、つまりデスクトップの既定ブラウザ)。既定ブラウザがWebブラウザ以外のアプリになっている環境では `--browser firefox` などを指定する。
+- `Icon=<app>/installer/ubuntu/denwamate.png`: メニューのアイコン(v0.3.2から。Windows版・受付画面と同じ図柄)。
 - 右クリックの操作に「DenwaMateを停止」(`denwamate-stop`)がある。
 - receipt に記録され、`uninstall.sh` で削除される。
 
@@ -280,7 +281,7 @@ DENWAMATE_PRIVATE=<private> PYTHONDONTWRITEBYTECODE=1 <venv>/bin/python -B tools
 
 ### Ubuntu単体で使える(このPoCの範囲・非課金・ローカル)
 
-- **固定電話（ひかり電話のルーター）の受付**（v0.3.1。WSL不要。模擬ルーター＋実Asteriskで机上確認: `tools/check_fixed_line.py`。実ルーターは未確認）。
+- **固定電話（ひかり電話のルーター）の受付**（v0.3.0から。WSL不要。模擬ルーター＋実Asteriskで机上確認: `tools/check_fixed_line.py`。実ルーターは未確認）。
 - **sudo不要・システム変更なしのユーザー導入/削除**(本インストーラー。実測。固定電話用のufw許可だけは、本人が `y` と答えたときにsudoを使う)。
 - **ループバックのブラウザ受付コンソール** `http://127.0.0.1:<port>/`、`GET /`→**200**、Japanese web UI(`web/`)、
   リアルタイムWS制御、受付状態、transcript、readiness、有人交代操作の**UI**(コンソール上。実測 HTTP200)。

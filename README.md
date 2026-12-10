@@ -48,12 +48,12 @@ AIが応対している途中で自分が出られるようになったら、画
 
 ## 導入
 
-[GitHub Releases（v0.3.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.1)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.3.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.2)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows 11＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.3.1-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.3.1-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows 11＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.3.2-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.3.2-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 固定電話の受付は、Windows版とUbuntu版のどちらでも使えます。スマホの着信受付は、Windows版だけです。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 

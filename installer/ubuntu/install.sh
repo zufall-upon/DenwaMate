@@ -329,6 +329,7 @@ if [ "$DESKTOP" -eq 1 ]; then
         printf 'Comment=DenwaMate local reception console\n'
         printf 'Comment[ja]=DenwaMateの受付画面を開きます\n'
         printf 'Exec=%s/bin/denwamate-start --open\n' "$PREFIX"
+        printf 'Icon=%s/installer/ubuntu/denwamate.png\n' "$PREFIX"
         printf 'Actions=stop;\n'
         printf 'Terminal=false\n'
         printf 'Categories=Utility;Network;\n'

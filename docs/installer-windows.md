@@ -2,7 +2,7 @@
 
 WSL側の受付アプリ（固定電話＝ひかり電話のルーターの内線として受ける部分を含む）と、Windows側の通話worker（スマホ受付・おまけ。`tools/windows_phone/build_package.ps1` の成果物）、Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.3.1-windows.zip` は [GitHub Releases（v0.3.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.1) から入手します。
+配布zip `DenwaMate-v0.3.2-windows.zip` は [GitHub Releases（v0.3.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.2) から入手します。
 
 ## 配布物の中身
 
@@ -33,7 +33,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.3.1）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.1) から `DenwaMate-v0.3.1-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。導入中は何も質問しません。[固定電話の通信の許可](#fixed-line-network)は、受付画面の準備で固定電話を選んだときに行います。
+[GitHub Releases（v0.3.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.2) から `DenwaMate-v0.3.2-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。導入中は何も質問しません。[固定電話の通信の許可](#fixed-line-network)は、受付画面の準備で固定電話を選んだときに行います。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -97,7 +97,7 @@ WSLの再起動に「はい」と答えると、DenwaMateは受付を安全に�
 
 ### 登録済みの通話workerがある場合
 
-通話workerは版番号で新旧を比べます（`v0.2.15`〜`v0.2.18` の通話workerは `0.0.6.0`、`v0.2.14` は `0.0.5.0`、`v0.2.12`〜`v0.2.13` は `0.0.4.0`、`v0.2.6`〜`v0.2.11` は `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
+通話workerは版番号で新旧を比べます（`v0.3.2` の通話workerは `0.0.7.0`（アイコンだけを変更）、`v0.2.15`〜`v0.3.1` は `0.0.6.0`、`v0.2.14` は `0.0.5.0`、`v0.2.12`〜`v0.2.13` は `0.0.4.0`、`v0.2.6`〜`v0.2.11` は `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
 
 | 登録の状態 | DenwaMateの起動時 | 「スマホ受付を有効にする」 |
 | --- | --- | --- |
@@ -176,7 +176,11 @@ AI受付がエラーで止まっても、DenwaMateは**電話を切りません*
 - トレイのメニュー: 「受付画面を開く」「待受の状態: 待受中・通話中・停止」「スマホ受付を有効にする」「ログを開く」「終了」。状態は受付の `/tray-status`（このPCからのみ。状態名と、エラーで止まった受付の通話が残っているか、受付画面から通話workerの登録を頼まれた回数だけ）で2秒ごとに確認します。受付画面から頼まれると、トレイが「スマホ受付を有効にする」の画面を開きます（登録は画面の確認で「はい」を選んだときだけです）。
 - 終了: トレイの「終了」、またはスタートメニューの「DenwaMateを停止」（`DenwaMate-Stop.cmd`）。どちらも起動した窓の Ctrl+C と同じ停止を依頼し（`wsl-stop.sh`）、強制終了はしません。通話中は確認画面を出します（`DenwaMate-Stop.cmd /quiet` は通話中なら何もせず終了コード1）。停止を確認できない場合は知らせて、常駐を続けます。
 - エラー: 起動に失敗した場合や受付がエラーで止まった場合は、直近の出力とログの場所を日本語の画面で表示します。ログは導入先の `logs\denwamate.log`（前回分は `.1`）と `logs\action.log` です。
-- アイコンのファイルは `tools/windows_tray/denwamate.ico` の1つです。原画 `denwamate-icon-original.png` から `make_icons.py`（Pillowが必要）で、このファイルと通話workerの `Assets` を作ります。
+- アイコンの元ファイルは `docs/images/denwamate-icon.png`（1254×1254、外側は透過）の1つです。`tools/windows_tray/make_icons.py`（Pillowが必要）が、図柄を描き直さず・切り抜かずに縮小だけで（小さいサイズは軽くシャープ化）、次を作ります。同じ元ファイルからは同じバイト列になります。
+  - `tools/windows_tray/denwamate.ico`（16・20・24・32・40・48・64・256）：タスクトレイ、DenwaMate.exe と更新・確認の窓、スタートメニューのショートカット
+  - 通話workerの `Assets`（Logo44・StoreLogo・Logo150）
+  - 受付画面の `web/favicon.ico`（16・32・48）と `web/apple-touch-icon.png`（180）
+  - Ubuntu版のdesktop entry の `installer/ubuntu/denwamate.png`（256）
 
 ## 最新版に更新する入口（テスト用のフォルダ）
 
