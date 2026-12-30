@@ -3,7 +3,9 @@
 import hashlib
 import io
 import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -73,6 +75,46 @@ class WindowsLauncherTests(unittest.TestCase):
         self.assertEqual(start.call_args.args[0], ["sh", str(launcher.START)])
         self.assertEqual(start.call_args.kwargs["env"]["DENWAMATE_PORT"], "8791")
         self.assertFalse(server.terminated)
+
+    def test_tray_opens_the_screen_only_until_a_key_is_saved(self):
+        with tempfile.TemporaryDirectory() as private:
+            values = {"DENWAMATE_TRAY": "1", "DENWAMATE_PRIVATE": private}
+            with patch.dict(os.environ, values), patch.object(launcher, "watch_session_end"):
+                self.assertEqual(self.run_launcher(FakeServer(launcher.READY + "\n"))[3].call_count, 1)
+                for name in ("application-private", "gemini-private"):
+                    key = Path(private, name, "api-key")
+                    key.parent.mkdir()
+                    key.touch()
+                    result, message, _, browser = self.run_launcher(FakeServer(launcher.READY + "\n"))
+                    self.assertEqual(result, 0)
+                    browser.assert_not_called()
+                    self.assertIn(launcher.READY, message)
+                    key.unlink()
+            with patch.dict(os.environ, {"DENWAMATE_PRIVATE": private}):
+                os.environ.pop("DENWAMATE_TRAY", None)
+                self.assertTrue(launcher.screen_wanted())
+
+    def test_session_end_stops_like_ctrl_c_and_starts_no_windows_program(self):
+        from windows_phone.headset_switch import HeadsetSwitch
+        with tempfile.TemporaryDirectory() as folder:
+            marker, runs = Path(folder, "ending"), []
+            Path(folder, "state.json").write_text('{"serial": 1, "disabled": ["x"]}', encoding="utf-8")
+            switch = HeadsetSwitch(folder, run=runs.append, timeout=0)
+            for sent, stopped in ((b"", False), (b"yes\r\n", False), (b"session-", False), (b"session-end\r\n", True)):
+                read, write = os.pipe()
+                try:
+                    os.write(write, sent)
+                    os.close(write)
+                    with patch.object(launcher.os, "kill") as kill, \
+                         patch.dict(os.environ, {"DENWAMATE_SESSION_END": str(marker)}):
+                        launcher.watch_session_end(marker, read)
+                        self.assertEqual(kill.call_count, int(stopped))
+                        self.assertEqual(marker.exists(), stopped)
+                        with self.assertRaises(RuntimeError if stopped else TimeoutError):
+                            switch.restore()
+                finally:
+                    os.close(read)
+            self.assertEqual(len(runs), 3)  # Never after the session end.
 
     def test_busy_port_or_failed_start_never_opens_an_existing_service(self):
         for output in ("OSError: [Errno 98] Address already in use\n", launcher.READY + " extra\n"):

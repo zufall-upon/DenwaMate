@@ -4,9 +4,11 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 
 
@@ -118,6 +120,39 @@ def _stop_signal(_signum, _frame):
     raise KeyboardInterrupt
 
 
+def screen_wanted():
+    """Whether to open the reception screen when DenwaMate has started.
+
+    The tray application opens it on request, so it opens by itself only until
+    an API key is saved: the first setup needs it.
+    """
+    if os.environ.get("DENWAMATE_TRAY") != "1":
+        return True
+    private = Path(os.environ.get("DENWAMATE_PRIVATE", ""))
+    return not any((private / name / "api-key").exists() for name in ("application-private", "gemini-private"))
+
+
+def watch_session_end(marker, source=0):
+    """Stop like Ctrl+C when the tray reports that Windows is ending the session.
+
+    No Windows program can start any more then; the marker tells the reception
+    not to try (see headset_switch).
+    """
+    pending = b""
+    while True:
+        try:
+            data = os.read(source, 256)
+        except OSError:
+            return
+        if not data:
+            return
+        pending = (pending + data)[-256:]
+        if b"session-end" in pending:
+            marker.touch()
+            os.kill(os.getpid(), signal.SIGTERM)
+            return
+
+
 def restore_headset():
     """Re-enable headset hands-free left off by an interrupted standby."""
     try:
@@ -146,12 +181,18 @@ def main(argv=()):
     ready_line = f"DenwaMate local PoC http://127.0.0.1:{port} / Ctrl-C to stop"
     env = os.environ.copy()
     env["DENWAMATE_PORT"] = str(port)
+    tray = os.environ.get("DENWAMATE_TRAY") == "1"
+    marker = None
+    if tray:
+        marker = Path(tempfile.mkdtemp(prefix="denwamate-session-")) / "ending"
+        env["DENWAMATE_SESSION_END"] = os.environ["DENWAMATE_SESSION_END"] = str(marker)
     command = ["sh", str(START)]
     if personal:
         command.append("--personal-browser-grant")
     try:
         server = subprocess.Popen(
             command,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -169,6 +210,8 @@ def main(argv=()):
     failed = False
     browser_done, browser_failed = threading.Event(), threading.Event()
     browser_watcher = None
+    if tray:
+        threading.Thread(target=watch_session_end, args=(marker,), daemon=True).start()
     try:
         for line in server.stdout:
             if personal:
@@ -202,6 +245,8 @@ def main(argv=()):
             print(line, end="", flush=True)
             if not ready and line.rstrip("\r\n") == ready_line:
                 ready = True
+                if not screen_wanted():
+                    continue
                 try:
                     if port == 8765:
                         open_browser()
@@ -240,6 +285,8 @@ def main(argv=()):
             signal.signal(sig, handler)
         if server.poll() is not None:
             restore_headset()
+            if marker is not None:
+                shutil.rmtree(marker.parent, ignore_errors=True)
         try:
             server.stdout.close()
         except Exception:

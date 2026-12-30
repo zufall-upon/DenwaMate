@@ -41,6 +41,11 @@ class HeadsetSwitch:
         return value
 
     def _request(self, action):
+        ending = os.environ.get("DENWAMATE_SESSION_END")
+        if ending and Path(ending).exists():
+            # Windows is shutting down and starts no program any more. The next
+            # start of DenwaMate turns the headset on again.
+            raise RuntimeError("Windows is ending the session")
         with _LOCK:
             before = self.state()["serial"]
             self._run(TASKS[action])

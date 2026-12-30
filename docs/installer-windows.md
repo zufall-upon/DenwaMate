@@ -2,7 +2,7 @@
 
 WSL側の受付アプリ（固定電話＝ひかり電話のルーターの内線として受ける部分を含む）と、Windows側の通話worker（スマホ受付・おまけ。`tools/windows_phone/build_package.ps1` の成果物）、Pythonランタイム・ブリッジ用ランタイム・起動/停止入口を、1つの配布フォルダ（zip）から一括で導入・削除するための仕組みです。
 
-配布zip `DenwaMate-v0.3.2-windows.zip` は [GitHub Releases（v0.3.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.2) から入手します。
+配布zip `DenwaMate-v0.3.3-windows.zip` は [GitHub Releases（v0.3.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.3) から入手します。
 
 ## 配布物の中身
 
@@ -33,7 +33,7 @@ WSLの受付アプリは、起動のたびに `src/main.rs`（ブリッジ）を
 
 ## 導入
 
-[GitHub Releases（v0.3.2）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.2) から `DenwaMate-v0.3.2-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。導入中は何も質問しません。[固定電話の通信の許可](#fixed-line-network)は、受付画面の準備で固定電話を選んだときに行います。
+[GitHub Releases（v0.3.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.3) から `DenwaMate-v0.3.3-windows.zip` をダウンロードして展開し、`Install.cmd` を実行します。導入中は何も質問しません。[固定電話の通信の許可](#fixed-line-network)は、受付画面の準備で固定電話を選んだときに行います。
 
 配布物は未署名のため、Windowsが警告（SmartScreen）を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -97,7 +97,7 @@ WSLの再起動に「はい」と答えると、DenwaMateは受付を安全に�
 
 ### 登録済みの通話workerがある場合
 
-通話workerは版番号で新旧を比べます（`v0.3.2` の通話workerは `0.0.7.0`（アイコンだけを変更）、`v0.2.15`〜`v0.3.1` は `0.0.6.0`、`v0.2.14` は `0.0.5.0`、`v0.2.12`〜`v0.2.13` は `0.0.4.0`、`v0.2.6`〜`v0.2.11` は `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
+通話workerは版番号で新旧を比べます（`v0.3.2`〜`v0.3.3` の通話workerは `0.0.7.0`（`v0.3.2` でアイコンだけを変更）、`v0.2.15`〜`v0.3.1` は `0.0.6.0`、`v0.2.14` は `0.0.5.0`、`v0.2.12`〜`v0.2.13` は `0.0.4.0`、`v0.2.6`〜`v0.2.11` は `0.0.3.0`、`v0.2.5` は `0.0.2.0`、`v0.2.4` までは `0.0.1.0`）。
 
 | 登録の状態 | DenwaMateの起動時 | 「スマホ受付を有効にする」 |
 | --- | --- | --- |
@@ -172,9 +172,10 @@ AI受付がエラーで止まっても、DenwaMateは**電話を切りません*
 
 ## 起動・停止
 
-- 起動: スタートメニューの「DenwaMate」（導入先の `DenwaMate.exe`。`DenwaMate.cmd` もこれを起動します）。黒いコマンドの窓は出さず、タスクトレイに常駐します。既存の `tools/windows_launcher.py` を窓なしの `wsl.exe` で起動し、準備ができたらブラウザで画面を開きます。通話や有料接続は自動では始まりません。起動の前に、通話workerが未登録の場合（「いいえ」と答える前）と、古い通話workerの入れ替えや復旧が必要な場合は確認画面を出します。
+- 起動: スタートメニューの「DenwaMate」（導入先の `DenwaMate.exe`。`DenwaMate.cmd` もこれを起動します）。黒いコマンドの窓は出さず、タスクトレイに常駐します。既存の `tools/windows_launcher.py` を窓なしの `wsl.exe` で起動します。受付画面が自動で開くのは、APIキーをまだ保存していない間だけです（v0.3.3から）。保存した後は、トレイの「受付画面を開く」、アイコンのダブルクリック、または「DenwaMate」をもう一度開くと表示します。通話や有料接続は自動では始まりません。起動の前に、通話workerが未登録の場合（「いいえ」と答える前）と、古い通話workerの入れ替えや復旧が必要な場合は確認画面を出します。
 - トレイのメニュー: 「受付画面を開く」「待受の状態: 待受中・通話中・停止」「スマホ受付を有効にする」「ログを開く」「終了」。状態は受付の `/tray-status`（このPCからのみ。状態名と、エラーで止まった受付の通話が残っているか、受付画面から通話workerの登録を頼まれた回数だけ）で2秒ごとに確認します。受付画面から頼まれると、トレイが「スマホ受付を有効にする」の画面を開きます（登録は画面の確認で「はい」を選んだときだけです）。
 - 終了: トレイの「終了」、またはスタートメニューの「DenwaMateを停止」（`DenwaMate-Stop.cmd`）。どちらも起動した窓の Ctrl+C と同じ停止を依頼し（`wsl-stop.sh`）、強制終了はしません。通話中は確認画面を出します（`DenwaMate-Stop.cmd /quiet` は通話中なら何もせず終了コード1）。停止を確認できない場合は知らせて、常駐を続けます。
+- Windowsのシャットダウン・再起動・サインアウト: トレイが、動いている受付の標準入力に `session-end` と伝え、Ctrl+Cと同じ停止を依頼して最大4秒待ちます。この時点では新しいプログラムを起動できないため（起動するとWindowsが `wsl.exe` のエラー 0xc0000142 を表示します）、`wsl.exe` や `schtasks.exe` は起動しません。待受のために切ったヘッドホンのハンズフリーは、次にDenwaMateを起動したときに元に戻します。
 - エラー: 起動に失敗した場合や受付がエラーで止まった場合は、直近の出力とログの場所を日本語の画面で表示します。ログは導入先の `logs\denwamate.log`（前回分は `.1`）と `logs\action.log` です。
 - アイコンの元ファイルは `docs/images/denwamate-icon.png`（1254×1254、外側は透過）の1つです。`tools/windows_tray/make_icons.py`（Pillowが必要）が、図柄を描き直さず・切り抜かずに縮小だけで（小さいサイズは軽くシャープ化）、次を作ります。同じ元ファイルからは同じバイト列になります。
   - `tools/windows_tray/denwamate.ico`（16・20・24・32・40・48・64・256）：タスクトレイ、DenwaMate.exe と更新・確認の窓、スタートメニューのショートカット
@@ -184,7 +185,7 @@ AI受付がエラーで止まっても、DenwaMateは**電話を切りません*
 
 ## 最新版に更新する入口（テスト用のフォルダ）
 
-`tools/windows_update/DenwaMate.cmd` は、置いたフォルダの `.denwamate\app` に最新のReleaseを導入して起動する入口です（同じフォルダに `DenwaMate.exe` があれば窓なしで動き、記録は `.denwamate\update.log` に残します）。先頭の設定（WSLのディストリビューション名・ポート）を、使う環境に合わせます。
+`tools/windows_update/DenwaMate.cmd` は、置いたフォルダの `.denwamate\app` に最新のReleaseを導入して起動する入口です（同じフォルダに `DenwaMate.exe` があれば窓なしで動き、記録は `.denwamate\update.log` に残します。更新がなければ確認の窓は出しません。この `DenwaMate.exe` は、導入した版が起動したときに同じ版へ自動でそろえます）。先頭の設定（WSLのディストリビューション名・ポート）を、使う環境に合わせます。
 
 - 新しい版があれば、配布zipを取得してハッシュを照合し、入っている版を外してから新しい版を導入します。新しい版を導入できなければ、前の版を入れ直します。
 - 入っている版の `Uninstall.ps1` が `-KeepPhoneWorker` に対応していれば付けて呼び、通話workerの登録を残します。

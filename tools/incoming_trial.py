@@ -2275,7 +2275,8 @@ permit=127.0.0.1/255.255.255.255
                                 self.endpoint = candidate
                             break
                         self.rejected_events += 1
-                self.cancel.wait(0.01)
+                # Fixed-line standby lasts for hours: wake less often.
+                self.cancel.wait(0.05 if fixed is not None else 0.01)
             endpoint = self.endpoint
             if fixed is not None:
                 # The answered call has its own bounded media admission.
@@ -2933,7 +2934,7 @@ def run(args, *, observer=None, stop_event=None, adapter_factory=None, model="gp
                             continue
                         result["reason"] = console.summary["end_reason"] if console.summary else "incoming-fault"
                         break
-                stop_event.wait(0.01)
+                stop_event.wait(0.05 if fixed is not None and console.ready.is_set() and console.endpoint is None else 0.01)
         except KeyboardInterrupt:
             result["reason"] = "interrupted"
         finally:

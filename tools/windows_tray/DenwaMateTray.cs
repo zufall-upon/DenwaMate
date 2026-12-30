@@ -301,6 +301,9 @@ namespace DenwaMate
             catch (InvalidOperationException) { }
         }
 
+        // Without the UI thread's queue: true when the process has ended.
+        internal bool WaitForExit(int milliseconds) { return process.WaitForExit(milliseconds); }
+
         private void Post(Action action)
         {
             try { ui.BeginInvoke(action); }
@@ -432,6 +435,8 @@ namespace DenwaMate
         private readonly bool lazy;
         private bool asking, shown;
         internal bool Warned { get; private set; }
+        // Lines that a lazy window does not appear for.
+        internal Func<string, bool> Routine;
         internal event Action<int> Done;
         internal bool Running { get { return job.Running; } }
 
@@ -508,7 +513,7 @@ namespace DenwaMate
             if (line.Contains("できませんでした")) Warned = true;
             if (line.Length == 0 && output.TextLength == 0) return;
             output.AppendText(line + "\r\n");
-            if (!shown && line.Length > 0) Reveal();
+            if (!shown && line.Length > 0 && (Routine == null || !Routine(line))) Reveal();
         }
 
         private void Reply(string answer)
@@ -645,11 +650,10 @@ namespace DenwaMate
             Listen("menu", () => { SetForegroundWindow(ui.Handle); menu.Show(Cursor.Position); });
             Listen("exit", Exit);
             Listen("fixed", EnableFixedLine);
-            SystemEvents.SessionEnding += (s, e) =>
-            {
-                if (server != null && server.Running)
-                    try { Process.Start(install.StopCommand()); } catch (Exception) { }
-            };
+            // Windows ends processes with a higher level first: this one has to
+            // stop the reception while its wsl.exe (default 0x280) is still there.
+            SetProcessShutdownParameters(0x2FF, 0);
+            SystemEvents.SessionEnded += (s, e) => StopForSessionEnd();
             poll.Interval = 2000;
             poll.Tick += (s, e) => Poll();
             ui.BeginInvoke((Action)Prepare);
@@ -657,6 +661,21 @@ namespace DenwaMate
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr window);
+
+        [DllImport("kernel32.dll")]
+        private static extern bool SetProcessShutdownParameters(uint level, uint flags);
+
+        // Sign-out, restart or shutdown. A new wsl.exe cannot start any more
+        // (Windows shows error 0xc0000142), so the running one passes the stop
+        // on to windows_launcher.py. Windows waits about five seconds.
+        private void StopForSessionEnd()
+        {
+            if (server == null || !server.Running) return;
+            stopping = true; // The end of the reception is expected: no error window.
+            poll.Stop();
+            server.Answer("session-end");
+            log.Add("tray: Windows is ending the session, reception " + (server.WaitForExit(4000) ? "stopped" : "still stopping"));
+        }
 
         private void Listen(string kind, Action action)
         {
@@ -752,6 +771,7 @@ namespace DenwaMate
             {
                 ready = true;
                 log.Add("tray: reception screen is answering");
+                ThreadPool.QueueUserWorkItem(_ => RefreshEntry());
                 Notify(ToolTipIcon.Info, "起動しました。タスクトレイのアイコンから受付画面を開けます。");
             }
             SetState(state == "call" ? "通話中" : state == "standby" ? "待受中" : "停止");
@@ -759,6 +779,29 @@ namespace DenwaMate
             {
                 log.Add("tray: " + leftCall.Title);
                 icon.ShowBalloonTip(30000, leftCall.Title, leftCall.Text, ToolTipIcon.Warning);
+            }
+        }
+
+        // The update folder has its own copy of this program (it runs the update,
+        // then starts this one). Keep it at the installed version, icon included.
+        private void RefreshEntry()
+        {
+            string data = Path.GetDirectoryName(install.Root.TrimEnd('\\'));
+            if (!string.Equals(Path.GetFileName(data), ".denwamate", StringComparison.OrdinalIgnoreCase)) return;
+            string folder = Path.GetDirectoryName(data), entry = Path.Combine(folder, "DenwaMate.exe"), copy = entry + ".new";
+            if (!File.Exists(entry) || !File.Exists(Path.Combine(folder, "DenwaMate.cmd"))) return;
+            try
+            {
+                byte[] current = File.ReadAllBytes(Application.ExecutablePath);
+                if (Convert.ToBase64String(File.ReadAllBytes(entry)) == Convert.ToBase64String(current)) return;
+                File.WriteAllBytes(copy, current);
+                File.Replace(copy, entry, null);
+                log.Add("tray: entry program updated");
+            }
+            catch (Exception error)
+            {
+                log.Add("tray: entry program not updated, " + error.Message); // Tried again at the next start.
+                try { File.Delete(copy); } catch (Exception) { }
             }
         }
 
@@ -1079,7 +1122,10 @@ namespace DenwaMate
                 if (!first) return 0;
                 string data = Path.Combine(folder, ".denwamate");
                 Directory.CreateDirectory(data);
-                var window = new ScriptWindow("最新版の確認", "最新版を確認しています...", new Log(data, "update.log", true), false);
+                var window = new ScriptWindow("最新版の確認", "最新版を確認しています...", new Log(data, "update.log", true), true);
+                // Nothing to update: DenwaMate starts without showing this window.
+                window.Routine = line => line.StartsWith("GitHubで最新版を確認しています", StringComparison.Ordinal) ||
+                    (line.StartsWith("最新版 ", StringComparison.Ordinal) && line.EndsWith("が入っています。起動します。", StringComparison.Ordinal));
                 var info = Hidden.StartInfo(Hidden.PowerShell, "-NoProfile -ExecutionPolicy Bypass -Command " +
                     "\"& ([ScriptBlock]::Create([IO.File]::ReadAllText($env:DENWAMATE_LAUNCHER, [Text.Encoding]::UTF8)))\"");
                 info.EnvironmentVariables["DENWAMATE_LAUNCHER"] = launcher;
@@ -1087,6 +1133,12 @@ namespace DenwaMate
                 window.Done += code =>
                 {
                     result = code;
+                    if (!window.Spoke)
+                    {
+                        if (code == 0) { window.Close(); return; }
+                        window.Show();
+                        window.Activate();
+                    }
                     if (code != 0) return;
                     if (window.Warned)
                     {
