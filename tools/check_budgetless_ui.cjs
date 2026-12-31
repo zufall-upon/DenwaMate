@@ -23,7 +23,7 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   const context = vm.createContext({Object, setupPhase: "stopping", setupResult: null, setupToken: "t", setupFailure: false,
     phoneNormal: () => true, fixedSelected: () => false, fixedLine: null, phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null,
     phoneLastSkip: null, phoneHangup: {result: "left-connected", recorded: null}});
-  vm.runInContext(part("phoneHangupText") + part("phoneStatusView"), context);
+  vm.runInContext(part("phoneHangupText") + part("phonePairingView") + part("phoneStatusView"), context);
   const shown = vm.runInContext("phoneStatusView()", context);
   assert.equal(shown.title, "通話がつながったままです");
   assert.match(shown.next, /DenwaMateは電話を切りません/);
@@ -47,7 +47,7 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   const context = vm.createContext({Object, setupPhase: "running", setupResult: null, setupToken: "t", setupFailure: false,
     phoneNormal: () => true, fixedSelected: () => true, fixedLine, phoneCall: null, phoneLastCall: null,
     phoneWaiting: false, phoneRouteCan: null, phoneLastSkip: null, phoneHangup: null});
-  vm.runInContext(part("phoneHangupText") + part("phoneStatusView"), context);
+  vm.runInContext(part("phoneHangupText") + part("phonePairingView") + part("phoneStatusView"), context);
   let shown = vm.runInContext("phoneStatusView()", context);
   assert.equal(shown.title, "AIが止まりました（電話はつながったままです）");
   assert.match(shown.next, /受話器に回す/);
@@ -58,6 +58,50 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
   assert.equal(vm.runInContext("phoneStatusView().title", context), "受話器を呼び出しています");
   console.log("PASS: fixed line names a kept call, a ringing house phone and a house-phone call.");
 }
+
+// v0.3.4: the worker ended because Windows has no phone, or several, for it. The
+// screen says so with the steps, without the alarming "end not confirmed".
+// The headset registration is called outdated only when the server found it so.
+{
+  const part = name => {
+    const start = script.indexOf(`\nfunction ${name}(`), end = script.indexOf("\n}\n", start);
+    assert(start >= 0 && end > start, name);
+    return script.slice(start, end + 3);
+  };
+  const failed = {reason: "cleanup-unconfirmed", finalization: "unconfirmed", connection_attempts: 0};
+  const context = vm.createContext({Object, Number, setupPhase: "finished", setupResult: {...failed, phone_candidates: 0},
+    setupToken: "t", setupFailure: false, phoneNormal: () => true, fixedSelected: () => false, fixedLine: null,
+    phoneCall: null, phoneLastCall: null, phoneWaiting: false, phoneRouteCan: null, phoneLastSkip: null, phoneHangup: null,
+    phoneSessionError: null, phoneLastMedia: null, phoneLastAudio: null, phoneLastOutcome: null,
+    phoneAudioText: () => "", liveErrorText: () => "", phoneMediaText: () => "", phoneTraceLabel: name => name,
+    $: () => ({textContent: ""})});
+  vm.runInContext(part("phoneHangupText") + part("phonePairingView") + part("phoneStatusView") + part("headsetOutdatedText"), context);
+  const view = () => vm.runInContext("phoneStatusView()", context);
+  assert.equal(view().title, "スマホがこのPCとペアリングされていません");
+  for (const step of [/古い登録を削除/, /デバイスの追加/, /番号が同じか/, /「通話」をオン/, /準備の画面に戻る/]) assert.match(view().next, step);
+  assert.match(view().detail, /電話には出ていません/);
+  assert.doesNotMatch(view().next + view().detail, /確認できません|未確認/);
+  context.setupResult = {...failed, phone_candidates: 2};
+  assert.equal(view().title, "電話に使えるスマホが2台つながっています");
+  assert.match(view().next, /1台にしてください/);
+  // One phone, an unclear answer, or another phase: the earlier views stay.
+  for (const result of [{...failed, phone_candidates: 1}, failed]) {
+    context.setupResult = result;
+    assert.equal(view().title, "終了状態を確認できません");
+  }
+  context.setupResult = {...failed, phone_candidates: 0}; context.setupPhase = "stopping";
+  assert.equal(view().title, "停止を確認しています");
+  for (const [state, expected] of [["available", /「ヘッドホンを登録し直す」を押す/], ["requested", /Windowsに出た/],
+    ["standby", /待受を止めると/], ["menu", /タスクトレイ/]]) {
+    context.state = state;
+    const text = vm.runInContext("headsetOutdatedText(state)", context);
+    assert.match(text, /^ヘッドホンの登録が古くなっています。/); assert.match(text, expected);
+  }
+  context.state = null;
+  assert.equal(vm.runInContext("headsetOutdatedText(state)", context), "");
+  console.log("PASS: a missing or second phone and an outdated headset registration are explained with the next step.");
+}
+
 // 12/07 real call: the call ended and was saved, but this PC could not confirm
 // every cleanup step. That is an ordinary end for the person; the facts that
 // could not be confirmed stay in the details, with where the caller's audio went.
@@ -82,7 +126,7 @@ const css = fs.readFileSync(path.join(root, "web", "style.css"), "utf8");
       reads: 2588, writes: 2406, samples: 1242240, seen: 3},
     $: id => elements[id]});
   vm.runInContext(part("phoneHangupText") + part("phoneAudioText") + part("liveErrorText") + part("phoneMediaText") +
-    part("phoneTraceLabel") + part("phoneStatusView"), context);
+    part("phoneTraceLabel") + part("phonePairingView") + part("phoneStatusView"), context);
   const shown = vm.runInContext("phoneStatusView()", context);
   assert.equal(shown.title, "通話は終了しました");
   assert.equal(shown.warning, false);

@@ -31,6 +31,17 @@ class HeadsetSwitch:
     def installed(self):
         return (self.root / "targets.json").is_file()
 
+    def registration(self):
+        """(device ids, identity of targets.json), or None when unreadable."""
+        path = self.root / "targets.json"
+        try:
+            info = path.stat()
+            value = json.loads(path.read_text(encoding="utf-8-sig"))
+            targets = value if isinstance(value, list) else [value]
+            return [item["id"] for item in targets], (info.st_mtime_ns, info.st_size)
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
     def state(self):
         try:
             value = json.loads((self.root / "state.json").read_text(encoding="utf-8-sig"))
@@ -81,6 +92,8 @@ def summary(last):
     return {"active": any(r.get("state") in ACTIVE for r in results),
             "devices": [r.get("name") for r in results if r.get("state") in ACTIVE],
             "not_connected": [r.get("name") for r in results if r.get("state") == "not-connected"],
+            # Registered devices Windows no longer has (for example paired again).
+            "missing": [r.get("name") for r in results if r.get("state") == "missing"],
             "error": None if (last or {}).get("ok", False) else "headset-off-failed"}
 
 

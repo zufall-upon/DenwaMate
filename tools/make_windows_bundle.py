@@ -37,7 +37,7 @@ FILES = (
     'tools/windows_phone/closing.hpp',
     'tools/windows_phone/standby.py',
     'tools/windows_phone/headset_switch.py', 'tools/windows_phone/headset_switch.ps1',
-    'tools/windows_phone/install_headset_switch.ps1',
+    'tools/windows_phone/install_headset_switch.ps1', 'tools/windows_phone/device_check.py',
     'tools/windows_phone/package_status.py',
     'tools/windows_phone/normal_policy.py',
     'tools/windows_phone/normal_release.py',

@@ -56,9 +56,38 @@ function Invoke-DenwaMateHeadsetScript([string]$InstallRoot, [string[]]$Argument
     return $LASTEXITCODE
 }
 
+# The registered headset is gone and another one is there (paired again): after
+# a yes, replace the list of headsets with one administrator approval. The
+# registration keeps its owner. Returns 'renewed', 'declined', 'standby' or 'failed'.
+function Update-DenwaMateHeadsetSwitch($Receipt, [string]$InstallRoot) {
+    Write-Host 'ヘッドホンの登録が古くなっています。上のヘッドホンで登録し直すと、待受中だけハンズフリーを自動でOFFにします。' -ForegroundColor Yellow
+    $busy = { 'standby', 'call' -contains (Get-DenwaMateReceptionState $Receipt.port) }
+    $wait = '待受中のため、ヘッドホンは登録し直していません。待受を止めてから、もう一度「スマホ受付を有効にする」を実行してください。'
+    if (& $busy) { Write-Host $wait -ForegroundColor Yellow; return 'standby' }
+    $renew = @('-Renew')
+    if (Test-DenwaMateGui) {
+        Write-Host '登録し直す場合は、続けて管理者の確認が1回出ます。'
+        if ((Read-DenwaMateAnswer '上のヘッドホンで登録し直しますか') -cne 'yes') {
+            Write-Host 'ヘッドホンは登録し直しませんでした。元の登録を残しています。'
+            return 'declined'
+        }
+        $renew += '-Confirmed'
+    } else {
+        Write-Host '管理者の確認が1回出ます。続けて開く画面で内容を確認し、登録し直す場合は y を入力してください。'
+    }
+    # A standby may have started while the question was open.
+    if (& $busy) { Write-Host $wait -ForegroundColor Yellow; return 'standby' }
+    $code = Invoke-DenwaMateHeadsetScript $InstallRoot $renew
+    if ($code -eq 0) { Write-Host 'ヘッドホンを登録し直しました。' -ForegroundColor Green; return 'renewed' }
+    if ($code -eq 3) { Write-Host 'ヘッドホンは登録し直しませんでした。元の登録を残しています。'; return 'declined' }
+    Write-Host 'ヘッドホンを登録し直せませんでした。元の登録を残しています。もう一度「スマホ受付を有効にする」を実行できます。' -ForegroundColor Yellow
+    return 'failed'
+}
+
 # Registers the standby headset switch with one administrator approval. An
-# existing registration is reused as it is. Returns 'disabled', 'reused',
-# 'partial', 'no-headset', 'installed', 'declined' or 'failed'.
+# existing registration is reused, or renewed when its headset is gone. Returns
+# 'disabled', 'reused', 'partial', 'no-headset', 'installed', 'declined',
+# 'failed', 'renewed' or 'standby'.
 function Add-DenwaMateHeadsetSwitch {
     param(
         [Parameter(Mandatory=$true)]$Receipt,
@@ -72,6 +101,8 @@ function Add-DenwaMateHeadsetSwitch {
     $state = Get-DenwaMateHeadsetSwitchState $SwitchRoot
     if ($state -eq 'present') {
         if (Test-DenwaMateHeadsetOwner $Receipt $SwitchRoot) { Set-DenwaMateReceiptValue $Receipt 'headset_switch_installed' $true }
+        $code = Invoke-DenwaMateHeadsetScript $InstallRoot @('-DetectOutdated')
+        if ($code -eq 0) { return Update-DenwaMateHeadsetSwitch $Receipt $InstallRoot }
         Write-Host 'ヘッドセット切替はこのPCに登録済みです。そのまま使います(上書きしません)。' -ForegroundColor Green
         return 'reused'
     }

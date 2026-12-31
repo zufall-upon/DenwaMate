@@ -254,7 +254,7 @@ body[data-journey-tone="success"] #mode-tag { background:#e9f4ee; border-color:#
 }
 
 .phone-state-card { border:2px solid var(--teal); border-radius:10px; padding:16px; margin:16px 0; background:#eff8f4; }
-.phone-state-card[hidden] { display:none; }
+.phone-state-card[hidden], #fixed-call-actions[hidden] { display:none; }
 .phone-state-card[data-warning="true"] { border-color:#b84b32; background:#fff3ee; }
 .phone-state-card strong { display:block; font-size:20px; }
 .phone-state-card p { margin:8px 0; }
@@ -310,7 +310,7 @@ body[data-view="settings"]:not([data-phone-setup="true"]) #api-result-details { 
 
 /* v0.2.8: the stop button is a full-size button, the status badge stays beside the name on phones, and the phone steps keep their line breaks. */
 .journey #beginner-stop { min-height:48px; padding-left:24px; padding-right:24px; }
-#wizard-phone-help { white-space:pre-line; }
+#wizard-phone-help, #phone-state-next { white-space:pre-line; }
 @media(max-width:700px) {
   header { flex-wrap:nowrap; gap:10px; }
   header .brand { flex:0 0 auto; }

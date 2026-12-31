@@ -43,17 +43,17 @@ AIが応対している途中で自分が出られるようになったら、画
   - 実際のルーターでの動作は、まだ確かめていません（模擬ルーターでの机上確認のみ）。
 - **WSL＋ブラウザー**（Windows版）：WSL側で、ルーターとの通話（Asterisk）と、設定したAIサービスとの音声をやり取りし、[受付履歴](tools/reception_history.py)をこのPCに保存します。名前・用件・会話の文字起こしはブラウザーで読み返せます。Ubuntu版はWSLなしで同じことをします。
 - **スマホ（おまけ・Windows版のみ）**：いつものスマホとPCをBluetoothでつなぎ、[Windowsの通話ワーカー](tools/windows_phone/worker.cpp)が着信と通話音声を扱います。スマホにかかってくるのは知り合いからが多いため、おまけの扱いです。
-  - スマホは、Windowsの「設定」の「Bluetooth」でふつうにペアリングします。
+  - スマホは、Windowsの「設定」の「Bluetooth」でふつうにペアリングします。待受を始められないときにスマホがペアリングされていなければ、受付画面がつなぎ直す手順を表示します。
   - Phone Link（スマホ連携）の通話機能はオフにしておきます。同じ電話回線を2つのアプリで取り合わないためです。Phone Link自体の削除は不要です。
 
 ## 導入
 
-[GitHub Releases（v0.3.3）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.3)から、お使いの環境のファイルを入手してください。
+[GitHub Releases（v0.3.4）](https://github.com/zufall-upon/DenwaMate/releases/tag/v0.3.4)から、お使いの環境のファイルを入手してください。
 
 | 環境 | ファイル | 導入・削除の手順 |
 | --- | --- | --- |
-| Windows 11＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.3.3-windows.zip` | [Windows版](docs/installer-windows.md) |
-| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.3.3-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
+| Windows 11＋WSL2（Ubuntu 26.04） | `DenwaMate-v0.3.4-windows.zip` | [Windows版](docs/installer-windows.md) |
+| Ubuntu 26.04（Kubuntu） | `DenwaMate-v0.3.4-ubuntu.tar.gz` | [Ubuntu版](docs/installer-ubuntu.md) |
 
 固定電話の受付は、Windows版とUbuntu版のどちらでも使えます。スマホの着信受付は、Windows版だけです。Windows版は未署名のため、実行時にWindowsが警告を表示することがあります。入手元がこのリポジトリのReleaseであることを確かめてから実行してください。
 
@@ -96,7 +96,7 @@ AIが応対している途中で自分が出られるようになったら、画
 1. 対象のヘッドホンが見つかると一覧が表示されます。内容を確かめ、登録する場合は「はい」を選びます。
 2. 管理者の確認（UAC）が1回出るので、許可します。
 
-スマホのハンズフリーは対象外です。ヘッドホンが見つからない場合は何も登録せず、管理者の確認も出ません。すでに登録があるPCでは、そのまま使います（上書きしません）。待受中はヘッドホンの通話用マイクが使えません（音楽は聞けます）。この導入で登録した仕組みは、アンインストールで削除します（管理者の確認が出ます）。詳しくは[Windows版の手順](docs/installer-windows.md#headset-switch)を参照してください。
+スマホのハンズフリーは対象外です。ヘッドホンが見つからない場合は何も登録せず、管理者の確認も出ません。すでに登録があるPCでは、そのまま使います。ヘッドホンをペアリングし直して登録が古くなったときは、受付画面に「ヘッドホンを登録し直す」が出ます（確認の「はい」と管理者の確認が1回）。待受中はヘッドホンの通話用マイクが使えません（音楽は聞けます）。この導入で登録した仕組みは、アンインストールで削除します（管理者の確認が出ます）。詳しくは[Windows版の手順](docs/installer-windows.md#headset-switch)を参照してください。
 
 ### 起動と終了（Windows版）
 

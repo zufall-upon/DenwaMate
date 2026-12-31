@@ -1167,7 +1167,7 @@ function renderJourney(s = lastStatus) {
   document.body.dataset.journeyTone = tone;
   $("activity-banner").hidden = !stoppable && !phoneView?.warning;
   $("activity-state").textContent = state;
-  $("activity-detail").textContent = phoneView ? phoneView.next : callerDisconnected || mockPreparationOverlap || handoffFailed || mediaProcessesStopped || preparationUnconfirmed || preparationFailed ||
+  $("activity-detail").textContent = phoneView ? phoneView.brief || phoneView.next : callerDisconnected || mockPreparationOverlap || handoffFailed || mediaProcessesStopped || preparationUnconfirmed || preparationFailed ||
     beginnerCancelRequested || setupPhase === "stopping" || s?.state === "ending" ? next :
     phoneStandbyDisplayed ? `${next} 画面を切り替えても待受は続きます。` :
     setupPhase === "prepared" ? (active ?
@@ -1664,7 +1664,7 @@ let phoneAvailable = false;
 let phoneWaiting = false;
 let phoneLastSkip = null;
 let phoneRouteCan = null;
-let phoneHeadset = null;
+let phoneHeadset = null, phoneHeadsetOutdated = null;
 function phoneHeadsetText() {
   if (!phoneHeadset) return "";
   if (phoneHeadset.error === "headset-off-failed") return "ヘッドセットのハンズフリーを自動でOFFにできませんでした。通話音声がPCに回らない場合があります。";
@@ -1851,9 +1851,29 @@ function phoneTraceLabel(name) {
     closed: "終了", "hang-up-requested": "電話を切る要求", failed: "失敗"};
   return Object.hasOwn(labels, name) ? labels[name] : "その他の処理";
 }
+// The phones Windows has paired are not exactly one: counted by the server after
+// a worker that ended before it could register for or answer any call.
+function phonePairingView() {
+  const count = setupPhase === "finished" ? setupResult?.phone_candidates : null;
+  if (!Number.isInteger(count) || count === 1) return null;
+  const detail = "待受を始める前に止まりました。電話には出ていません。AIにもつないでいません。";
+  const brief = "「受付」の画面で、つなぎ直す手順を確認してください。";
+  return count === 0 ? {title: "スマホがこのPCとペアリングされていません", warning: true, detail, brief,
+    next: "Windowsの「設定」→「Bluetoothとデバイス」で、次の順につなぎ直してください。\n" +
+      "1. Bluetoothがオンか確かめる（オフならオンにして、スマホが一覧にあれば4へ）\n" +
+      "2. スマホのBluetooth設定で、このPCの古い登録を削除する\n" +
+      "3. PCで「デバイスの追加」→「Bluetooth」からスマホを選び、両方に出た番号が同じか確かめて許可する\n" +
+      "4. スマホのBluetooth設定で、このPCの「通話」をオンにする\n" +
+      "終わったら「準備の画面に戻る」を押して、もう一度待受を始めてください。"} :
+    {title: "電話に使えるスマホが" + count + "台つながっています", warning: true, detail, brief,
+      next: "DenwaMateで受けられるスマホは1台です。Windowsの「設定」→「Bluetoothとデバイス」で、使わないスマホの「デバイスの削除」を選び、1台にしてください。\n" +
+        "終わったら「準備の画面に戻る」を押して、もう一度待受を始めてください。"};
+}
 function phoneStatusView() {
   const failed = setupPhase === "finished" && setupResult?.phone_start_failed === true;
   if (!phoneNormal() && !failed) return null;
+  const pairing = phonePairingView();
+  if (pairing) return pairing;
   if (failed) {
     const failure = phoneFailureView(setupResult);
     return {title: "スマホ受付が停止しました", next: "電話はかけ直さず、「詳しく見る」で内容を確認してください。",
@@ -1940,7 +1960,26 @@ function renderFixedCall() {
 }
 for (const [id, action] of [["fixed-handset", "fixed-handset"], ["fixed-handset-cancel", "fixed-handset-cancel"], ["fixed-hangup", "fixed-hangup"]])
   $(id).onclick = () => { if (!$(id).disabled && setupSend(action)) $(id).disabled = true; };
+// The headset registered for the standby switch was paired again: Windows has
+// it as another device. The tray renews the registration after its own yes and
+// administrator approval.
+function headsetOutdatedText(state) {
+  const how = {available: "「ヘッドホンを登録し直す」を押すと、Windowsに確認の画面が出ます。「はい」を選び、続けて出る管理者の確認を許可してください。",
+    requested: "Windowsに出た「スマホ受付を有効にする」の画面で操作してください（ほかの窓の後ろに隠れていることがあります）。",
+    standby: "待受を止めると、この画面から登録し直せます。",
+    menu: "タスクトレイ（画面右下）のDenwaMateのメニューで「スマホ受付を有効にする」を選ぶと、登録し直せます。"};
+  return Object.hasOwn(how, state) ? "ヘッドホンの登録が古くなっています。このままでは、待受中にハンズフリーを自動でOFFにできず、通話の音声がこのPCに届かないことがあります。" + how[state] : "";
+}
+function renderHeadsetOutdated() {
+  const text = receptionLine === "smartphone" ? headsetOutdatedText(phoneHeadsetOutdated) : "";
+  $("headset-outdated").hidden = !text;
+  $("headset-outdated-text").textContent = text;
+  $("headset-renew").hidden = phoneHeadsetOutdated !== "available";
+  $("headset-renew").disabled = setupBusy || !setupToken;
+}
+$("headset-renew").onclick = () => { if (!$("headset-renew").disabled && setupSend("enable-phone-reception")) $("headset-renew").disabled = true; };
 function renderPhoneStatus() {
+  renderHeadsetOutdated();
   renderFixedCall();
   const view = phoneStatusView();
   $("phone-state-card").hidden = !view;
@@ -2226,6 +2265,7 @@ function setupRender(status, ok = true) {
   phoneLastSkip = status.phone_last_skip && typeof status.phone_last_skip === "object" ? status.phone_last_skip : null;
   phoneRouteCan = typeof status.phone_route_can === "boolean" ? status.phone_route_can : null;
 phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" && Array.isArray(status.phone_headset.devices) ? status.phone_headset : null;
+  if (Object.hasOwn(status, "phone_headset_outdated")) phoneHeadsetOutdated = typeof status.phone_headset_outdated === "string" ? status.phone_headset_outdated : null;
   phoneLastMedia = status.phone_last_media && typeof status.phone_last_media === "object" ? status.phone_last_media : null;
   phoneSessionError = status.phone_session_error && typeof status.phone_session_error === "object" ? status.phone_session_error : null;
   phoneLastOutcome = status.phone_last_outcome && typeof status.phone_last_outcome === "object" ? status.phone_last_outcome : null;
@@ -2349,6 +2389,8 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
       "通話は終了し、受付履歴に保存しました。PC側の後片付けの一部は確認できていません（詳しくは「詳しく見る」）。" :
       "停止や所有資源の回収を確認できません。終了したとは限りません。";
   if (phoneStartFailed) $("phone-availability").textContent = "受付が停止しました。開始ボタン付近の停止情報を確認してください。";
+  const pairing = phoneSelected ? phonePairingView() : null;
+  if (pairing) $("phone-availability").textContent = pairing.title + "。" + pairing.detail;
   const shortUnsupported = live && $("api-source").value === "browser-pcm" && !setupTestBackend;
   if (editable && shortUnsupported) {
     $("api-technical-short").checked = false;
@@ -2460,8 +2502,9 @@ phoneHeadset = status.phone_headset && typeof status.phone_headset === "object" 
   if (phoneStartFailed)
     output = phoneRefusal || (phoneCleanupConfirmed ? "待受の開始または継続に失敗しました。今回の所有登録の解除と回収は確認しました。" :
       "待受の開始または継続に失敗し、停止や所有資源の回収も未確認です。");
+  if (pairing) output = pairing.title + "。" + pairing.detail;
   if (!ok) output = "操作を拒否しました。入力・許可・現在の試験状態を確認してください。 " + output;
-  if (status.result) {
+  if (status.result && !pairing) {
     const r = status.result;
     const reasons = {completed: "通常の終了", error: "エラー", interrupted: "中断", "incoming-timeout": "時間切れ",
       "incoming-fault": "通話の異常", "cleanup-unconfirmed": "後片付けを確認できない", "phone-start-failed": "待受を開始できない",

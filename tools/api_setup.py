@@ -117,6 +117,10 @@ class TrialSetup:
         from windows_phone import headset_switch
         self.headset_switch = headset_switch.default()
         self.phone_headset = None
+        # Identity of the headset registration found outdated; it stays valid
+        # until the registration changes or a later check finds it in order.
+        self.headset_outdated = None
+        self.headset_checked = False
         self.phone_test_ledger = None  # Explicit isolated nonbilling integration tests only.
         self.phone_capability = None
         self.phone_active_owner = None
@@ -263,10 +267,46 @@ class TrialSetup:
             return "available"
         return None
 
+    def _headset_outdated_state(self):
+        """None, or how an outdated headset registration can be renewed (lock held).
+
+        'available' and 'requested' go through the tray's "スマホ受付を有効にする",
+        'standby' has to end the standby first, 'menu' means no tray is polling.
+        """
+        if self.headset_outdated is None or self.headset_switch is None:
+            return None
+        registration = self.headset_switch.registration()
+        if registration is None or registration[1] != self.headset_outdated:
+            self.headset_outdated = None  # Renewed or removed since the check.
+            return None
+        if self.phase not in {"idle", "prepared", "finished"}:
+            return "standby"
+        if self.phone_enable_request > self.phone_enable_taken:
+            return "requested"
+        if self.tray_seen is not None and time.monotonic() - self.tray_seen < self.TRAY_FRESH_SECONDS:
+            return "available"
+        return "menu"
+
+    def _check_headset_registration(self):
+        """Ask Windows (read-only) whether the registered headset was replaced by another."""
+        from windows_phone import device_check
+        switch = self.headset_switch
+        registration = switch.registration() if switch is not None else None
+        outdated = device_check.headset_outdated(registration[0]) if registration else None
+        with self.lock:
+            if outdated is not None:
+                self.headset_outdated = registration[1] if outdated else None
+
+    def _check_headset_later(self, missing):
+        """Windows is asked only when the switch's last run missed a registered device."""
+        if missing:
+            threading.Thread(target=self._check_headset_registration, name="headset-check", daemon=True).start()
+
     def request_phone_enable(self, owner):
         """Ask the Windows tray to open its phone worker registration."""
         with self.lock:
-            if not owner or self._phone_enable_state() not in {"available", "opened"}:
+            if not owner or (self._phone_enable_state() not in {"available", "opened"} and
+                             self._headset_outdated_state() != "available"):
                 raise ValueError("phone enable unavailable")
             self.phone_enable_request += 1
 
@@ -274,6 +314,15 @@ class TrialSetup:
         """The latest registration request for the tray; marks the tray as present."""
         with self.lock:
             self.tray_seen = time.monotonic()
+            if not self.headset_checked:
+                self.headset_checked = True
+                if self.headset_switch is not None:
+                    from windows_phone.headset_switch import summary
+                    try:
+                        missing = summary(self.headset_switch.state().get("last"))["missing"]
+                    except (OSError, ValueError, AttributeError):
+                        missing = []
+                    self._check_headset_later(missing)
             if self.phone_enable_request > self.phone_enable_taken:
                 self.phone_enable_taken = self.phone_enable_request
                 self.phone_enable_deadline = time.monotonic() + self.PHONE_RECHECK_LIMIT_SECONDS
@@ -440,6 +489,7 @@ class TrialSetup:
                     "rearmed_binding": self.rearmed_binding if self.phase == "idle" else None,
                     "phone_last_skip": self.phone_last_skip,
                     "phone_headset": self.phone_headset if self.phase == "starting" else None,
+                    "phone_headset_outdated": self._headset_outdated_state(),
                     "phone_route_can": (getattr(self.phone_session, "route_can", None)
                                         if self.phone_session is not None and self.phase == "starting" else None),
                     "phone_session_error": getattr(self.phone_last_session, "error", None),
@@ -1203,8 +1253,27 @@ class TrialSetup:
         def report(state):
             with self.lock:
                 self.phone_headset = state
+                if state is not None and state["error"] is None:
+                    if not state["missing"]:
+                        self.headset_outdated = None
+                    self._check_headset_later(state["missing"])
         with headset_switch.standby_guard(switch, report):
             return self._run_phone_standby_calls(args, key_input, connector, *options)
+
+    @staticmethod
+    def _phone_candidates_after(factory, session, stop):
+        """Paired phones after a worker that found not exactly one, or None.
+
+        Worker exit 2 has several reasons, all before it registers for or
+        answers a call. So the phones are counted (read-only) as well.
+        """
+        from windows_phone.normal_policy import NormalWorker
+        owner = session.owner
+        if (not isinstance(factory, NormalWorker) or stop.is_set() or session.admitted.is_set() or
+                owner is None or not owner.exit_confirmed or owner.child.returncode != 2):
+            return None
+        from windows_phone import device_check
+        return device_check.phone_candidates()
 
     def _run_phone_standby_calls(self, args, key_input, connector, *options):
         # Only the active owner's thread retains the submitted key until standby ends.
@@ -1240,6 +1309,7 @@ class TrialSetup:
                     break
             if stop.is_set() or not session.admitted.is_set():
                 released = session.finalize()
+                candidates = self._phone_candidates_after(factory, session, stop)
                 with self.lock:
                     if released:
                         self.phone_session = None
@@ -1277,6 +1347,8 @@ class TrialSetup:
                         self.result.update(phone_start_failed=True, phone_cleanup_confirmed=released)
                     if phone_start_reason:
                         self.result["phone_start_reason"] = phone_start_reason
+                    if candidates is not None and candidates != 1:
+                        self.result["phone_candidates"] = candidates
                     if isinstance(factory, NormalWorker) and session.owner is not None:
                         detail = getattr(getattr(session.owner, "retention", None), "failure", None)
                         if detail is not None:

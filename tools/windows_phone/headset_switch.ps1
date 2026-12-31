@@ -29,7 +29,9 @@ try {
         return $null
     }
     try {
-        $targets = @(Get-Content -Raw -LiteralPath (Join-Path $root 'targets.json') | ConvertFrom-Json)
+        # Windows PowerShell 5.1 passes a JSON array through a pipeline as one object.
+        $targets = Get-Content -Raw -LiteralPath (Join-Path $root 'targets.json') | ConvertFrom-Json
+        $targets = @($targets)
         if ($Action -eq 'Off') {
             foreach ($t in $targets) {
                 $id = [string]$t.id

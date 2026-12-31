@@ -1,9 +1,15 @@
 """Desk checks for headset_switch.py. No scheduled task or device is touched."""
 import json
+import os
+import re
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import device_check
 import headset_switch as hs
 
 
@@ -52,7 +58,7 @@ class HeadsetSwitchTest(unittest.TestCase):
         self.assertTrue(switch.installed())
         self.assertIsNone(switch.restore())  # Nothing disabled yet: no task run.
         self.assertEqual(task.calls, [])
-        self.assertEqual(hs.summary(switch.off()), {"active": True, "devices": ["Bose"], "not_connected": [], "error": None})
+        self.assertEqual(hs.summary(switch.off()), {"active": True, "devices": ["Bose"], "not_connected": [], "missing": [], "error": None})
         self.assertEqual(switch.restore()["action"], "on")
         self.assertEqual(task.calls, [hs.TASKS["off"], hs.TASKS["on"]])
         self.assertIsNone(switch.restore())
@@ -104,6 +110,67 @@ class HeadsetSwitchTest(unittest.TestCase):
             if old is None: os.environ.pop("DENWAMATE_HEADSET_SWITCH")
             else: os.environ["DENWAMATE_HEADSET_SWITCH"] = old
 
+
+class DeviceCheckTests(unittest.TestCase):
+    """The read-only device questions; Windows is replaced by its answer."""
+    IDS = ["BTHENUM\\{0000111E-0000-1000-8000-00805F9B34FB}_X\\1&0&AA"]
+
+    def answer(self, output, error=None):
+        def run(command, **options):
+            self.asked.append((command, json.loads(options["input"])))
+            if error is not None:
+                raise error
+            return SimpleNamespace(stdout=output)
+        self.asked = []
+        return run
+
+    def test_phone_candidates_are_counted_or_unknown(self):
+        for output, expected in ((b'{"phones":0}\r\n', 0), (b'{"phones":1}', 1), (b'{"phones":2}', 2),
+                                 (b'{"phones":-1}', None), (b'{"phones":true}', None), (b'{"phones":"0"}', None),
+                                 (b"{}", None), (b"[0]", None), (b"", None), (b"\x81\x40", None)):
+            self.assertIs(device_check.phone_candidates(run=self.answer(output)), expected, output)
+        for error in (OSError("no interop"), subprocess.TimeoutExpired("x", 1), subprocess.CalledProcessError(1, "x")):
+            self.assertIsNone(device_check.phone_candidates(run=self.answer(b"", error)))
+
+    def test_only_a_missing_headset_with_another_one_present_is_outdated(self):
+        for output, expected in ((b'{"missing":1,"new":1}', True),
+                                 (b'{"missing":0,"new":0}', False),   # In order, or only not connected.
+                                 (b'{"missing":1,"new":0}', False),   # Nothing to register instead.
+                                 (b'{"missing":1}', None), (b"", None)):
+            self.assertIs(device_check.headset_outdated(self.IDS, run=self.answer(output)), expected, output)
+            self.assertEqual(self.asked[0][1], {"ids": self.IDS})
+        run = self.answer(b'{"missing":1,"new":1}')
+        for ids in ([], [None], [""]):
+            self.assertIsNone(device_check.headset_outdated(ids, run=run))
+        self.assertEqual(self.asked, [])
+
+    def test_the_questions_only_read_and_leave_the_phone_out(self):
+        for script in (device_check._PHONES, device_check._HEADSETS):
+            self.assertIsNone(re.search(r"(?i)pnputil|(Set|Remove|New|Register|Start|Enable|Disable)-(Item|Pnp|Scheduled|Process)|RegisterApp|RequestAccess", script))
+        self.assertIn("{0000111E-*", device_check._HEADSETS)
+        self.assertIn("microsoft_bluetooth_hfp_ag.inf", device_check._HEADSETS)
+        self.assertNotIn("111F", device_check._HEADSETS)
+
+    def test_nothing_is_started_while_windows_shuts_down(self):
+        with tempfile.NamedTemporaryFile() as marker, patch.dict(os.environ, {"DENWAMATE_SESSION_END": marker.name}):
+            run = self.answer(b'{"phones":0}')
+            self.assertIsNone(device_check.phone_candidates(run=run))
+            self.assertEqual(self.asked, [])
+
+    def test_registration_identity_follows_the_target_list(self):
+        with tempfile.TemporaryDirectory() as folder:
+            switch = hs.HeadsetSwitch(folder)
+            self.assertIsNone(switch.registration())
+            path = Path(folder, "targets.json")
+            path.write_text(json.dumps([{"id": "a", "name": "A"}]), encoding="utf-8")
+            ids, first = switch.registration()
+            self.assertEqual(ids, ["a"])
+            path.write_text(json.dumps([{"id": "b", "name": "B"}, {"id": "c", "name": "C"}]), encoding="utf-8")
+            ids, second = switch.registration()
+            self.assertEqual(ids, ["b", "c"])
+            self.assertNotEqual(first, second)
+            path.write_text("{", encoding="utf-8")
+            self.assertIsNone(switch.registration())
 
 if __name__ == "__main__":
     unittest.main()

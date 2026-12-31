@@ -5520,6 +5520,94 @@ if __name__ == "__main__":
                     thread.join(3)
                     self.assertFalse(thread.is_alive())
 
+        def test_outdated_headset_registration_is_renewed_through_the_tray(self):
+            # The registered headset was paired again: Windows has another device.
+            # The screen only passes the request on; the tray asks the person.
+            from windows_phone import device_check, headset_switch
+            folder = self.root / "headset"
+            folder.mkdir()
+            targets = folder / "targets.json"
+            def register(name):
+                targets.write_text(json.dumps([{"id": name, "name": name}]), encoding="utf-8")
+            register("old-headset")
+            (folder / "state.json").write_text(json.dumps({"serial": 3, "disabled": [], "last": {
+                "action": "off", "ok": True, "results": [{"name": "old-headset", "state": "missing"}]}}), encoding="utf-8")
+            started = []
+            switch = headset_switch.HeadsetSwitch(folder, run=started.append)
+            asked, answers = [], [True]
+            def outdated(ids):
+                asked.append(ids)
+                return answers[0]
+            setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store)
+            setup.headset_switch, setup.phone_worker_factory = switch, object()
+            def state():
+                return setup.snapshot()["phone_headset_outdated"]
+            def checked(count):
+                app.lab.wait_for(lambda: len(asked) == count and not any(
+                    t.name == "headset-check" for t in threading.enumerate()), 5, "headset registration not checked")
+            with patch.object(device_check, "headset_outdated", outdated):
+                self.assertIsNone(state())
+                self.assertRaises(ValueError, setup.request_phone_enable, "owner")
+                self.assertEqual(setup.tray_phone_enable(), 0)  # The tray is there: checked once.
+                checked(1)
+                setup.tray_phone_enable()
+                checked(1)
+                self.assertEqual(asked, [["old-headset"]])
+                self.assertEqual(state(), "available")
+                setup.phase = "starting"
+                self.assertEqual(state(), "standby")
+                self.assertRaises(ValueError, setup.request_phone_enable, "owner")
+                setup.phase = "idle"
+                self.assertRaises(ValueError, setup.request_phone_enable, None)
+                setup.request_phone_enable("owner")
+                self.assertEqual(state(), "requested")
+                self.assertEqual(setup.tray_phone_enable(), 1)
+                # Refused or failed: the registration is the same, so it can be asked again.
+                self.assertEqual(state(), "available")
+                setup.tray_seen = None
+                self.assertEqual(state(), "menu")
+                # Renewed: the notice is gone without asking Windows again.
+                register("new-headset-name")
+                self.assertIsNone(state())
+                checked(1)
+                # Not connected, in order, or no clear answer: no notice.
+                for answers[0] in (False, None):
+                    setup._check_headset_registration()
+                    self.assertIsNone(state())
+                # A registered headset that is only not connected never asks Windows.
+                setup._check_headset_later([])
+                checked(3)
+            self.assertEqual(started, [])
+
+        def test_missing_or_second_phone_is_named_only_after_counting(self):
+            from windows_phone import device_check, supervisor
+            from windows_phone.normal_policy import NormalWorker
+            counted = []
+            for code, count, expected in ((2, 0, 0), (2, 1, None), (2, 2, 2), (2, None, None), (24, 0, None), (3, 0, None)):
+                with self.subTest(code=code, count=count):
+                    counted.clear()
+                    class EndedSession:
+                        def __init__(self, launch, seconds, stop):
+                            self.admitted, self.finished = threading.Event(), threading.Event()
+                            self.finished.set()
+                            self.owner = SimpleNamespace(outcome=None, exit_confirmed=True, proxy_failure=False,
+                                retention=None, child=SimpleNamespace(returncode=code))
+                        def finalize(self):
+                            return False
+                    setup = api_setup.TrialSetup(self.mock_console(), key_store=self.store)
+                    setup.budget_ledger = SimpleNamespace(phone_standby_allowed=lambda: True)
+                    setup.stop_event, setup.phase, setup.phone_active_owner = threading.Event(), "starting", "owner"
+                    args = SimpleNamespace(incoming_phone_factory=NormalWorker("fixture-only", ()), max_elapsed=None,
+                                           incoming_conversation_timed=False, incoming_wait=5)
+                    with patch.object(supervisor, "Session", EndedSession), \
+                            patch.object(device_check, "phone_candidates", lambda: (counted.append(True), count)[1]):
+                        setup._run_phone_standby_calls(args, api_setup.KeyInput("synthetic-key"), None)
+                    self.assertEqual(setup.phase, "finished")
+                    # The recorded reason stays what it was; the count is only added.
+                    self.assertEqual((setup.result["reason"], setup.result["finalization"], setup.result["connection_attempts"]),
+                                     ("cleanup-unconfirmed", "unconfirmed", 0))
+                    self.assertEqual(setup.result.get("phone_candidates"), expected)
+                    self.assertEqual(len(counted), int(code == 2))
         def test_reception_screen_icons_are_served_and_linked(self):
             """favicon.ico and apple-touch-icon.png come from make_icons.py and are linked by the page."""
             port = app.lab.reserve_port(socket.SOCK_STREAM)
